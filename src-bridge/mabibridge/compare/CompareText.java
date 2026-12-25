@@ -91,7 +91,7 @@ final class CompareText {
 		// (2) 화음
 		if (refLoaded) {
 			String src = (r.chordsFrom() == null) ? "" : "참조 " + joinInts(r.chordsFrom()) + "번 기준으로 ";
-			//: "1마디 4박 중"(1번 마디로 읽힘) 대신 "27~34마디(32박)"처럼 범위와 박 수를 함께 쓴다.
+			// "1마디 4박 중"(1번 마디로 읽힘) 대신 "27~34마디(32박)"처럼 범위와 박 수를 함께 쓴다.
 			String span = rangeLabel(from, to, off) + "(" + s.chordBeats() + "박)";
 			if (s.chordBeats() == 0) {
 				sent.add("화음: 비교할 박이 없습니다");
@@ -153,8 +153,9 @@ final class CompareText {
 		for (String n : r.notesSkipped()) {
 			if (n.contains("박자 구성")) {
 				sent.add("주의: 악보와 참조의 박자 구성이 달라 마디 위치가 어긋날 수 있습니다");
-			} else if (n.startsWith("measure_offset auto: ")) {
-				// auto가 아무것도 못 찾았거나 범위 끝·악보 끝에 걸림
+			} else if (n.startsWith("measure_offset auto: ") || n.startsWith(Comparer.NOTE_BEFORE_SCORE)
+					|| n.startsWith(Comparer.NOTE_MIXED_OFFSET)) {
+				// auto가 아무것도 못 찾았거나 범위 끝·악보 끝에 걸림, 악보 시작 전 마디를 뺌, 트랙마다 다른 마디 차
 				sent.add("주의: " + n);
 			}
 		}
@@ -456,18 +457,23 @@ final class CompareText {
 	// ======================================================================
 
 	static String brief(List<Integer> measures, Summary s, String reason) {
-		return brief(measures, s, reason, Comparer.WRITTEN, 0);
+		return brief(measures, s, reason, Comparer.WRITTEN, 0, null);
 	}
 
-	/** 바뀐 마디는 악보 마디. sounding이면 "(들리는 음 기준)", 마디 차가 있으면 "(참조 = 악보 − n)"을 덧붙인다. */
-	static String brief(List<Integer> measures, Summary s, String reason, String pitchMode, int off) {
+	/**
+	 * 바뀐 마디는 악보 마디. sounding이면 "(들리는 음 기준)", 마디 차가 있으면 "(참조 = 악보 − n)"을 덧붙인다. offs는 매핑 항목마다
+	 * 마디 차가 다를 때만(트랙 → 마디 차), 아니면 null.
+	 */
+	static String brief(List<Integer> measures, Summary s, String reason, String pitchMode, int off, Map<Integer, Integer> offs) {
 		String label = measuresLabel(measures);
 		StringBuilder sb = new StringBuilder(label);
 		List<String> basis = new ArrayList<>();
 		if (Comparer.SOUNDING.equals(pitchMode)) {
 			basis.add("들리는 음 기준");
 		}
-		if (off != 0) {
+		if (offs != null) {
+			basis.add("악보 마디, 마디 차는 트랙마다 다름: " + offsetsLabel(offs));
+		} else if (off != 0) {
 			basis.add("악보 마디, 참조 = 악보 " + signed(-off));
 		}
 		if (!basis.isEmpty()) {
@@ -544,6 +550,22 @@ final class CompareText {
 	/** "참조 27마디(악보 29마디)". 마디 차가 0이면 "27마디". */
 	static String measureLabel(int m, int off) {
 		return off == 0 ? m + "마디" : "참조 " + m + "마디(악보 " + (m + off) + "마디)";
+	}
+
+	/** 마디 차마다 트랙을 모아 "+2: 트랙 1·4, 0: 트랙 2". 처음 나온 트랙 순. */
+	static String offsetsLabel(Map<Integer, Integer> offs) {
+		Map<Integer, List<Integer>> by = new java.util.LinkedHashMap<>();
+		offs.forEach((t, off) -> by.computeIfAbsent(off, k -> new ArrayList<>()).add(t));
+		List<String> l = new ArrayList<>();
+		by.forEach((off, t) -> l.add(signed(off) + ": 트랙 " + joinInts(t)));
+		return String.join(", ", l);
+	}
+
+	/** 응답에 넣는 {트랙: 마디 차}. */
+	static Map<String, Integer> offsetKeys(Map<Integer, Integer> offs) {
+		Map<String, Integer> m = new java.util.LinkedHashMap<>();
+		offs.forEach((t, off) -> m.put(String.valueOf(t), off));
+		return m;
 	}
 
 	static String signed(int v) {

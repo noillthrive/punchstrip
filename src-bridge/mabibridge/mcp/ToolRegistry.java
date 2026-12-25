@@ -12,8 +12,7 @@ import com.google.gson.JsonObject;
 
 /**
  * MCP 도구 목록. 도구마다 이름, 한국어 설명, 입력 스키마(JSON Schema object), 처리기.
- * {@link #standard()}가 도구 23개와 render_wav·compare_suggest_mapping·score_profile·project_set,
- * score_transform·score_fit_suggest·score_split_sheets, reference_voice_draft를 등록한다(31개).
+ * {@link #standard()}가 도구 47개를 등록한다(늘어난 차례는 {@link #standard()}의 주석).
  */
 public final class ToolRegistry {
 
@@ -70,19 +69,23 @@ public final class ToolRegistry {
 		return a;
 	}
 
-	/** 도구 23개 + compare_suggest_mapping(a4)·render_wav·score_profile·project_set
-	 * + score_transform·score_fit_suggest·score_split_sheets + reference_voice_draft
-	 * + project_set_time_signatures·project_set_tempos + score_copy_range
-	 * + reference_regrid·reference_cleanup + score_merge_tracks·track_import_mml + score_finalize = 39개. */
+	/**
+	 * The standard tool set: 47 tools including score_pack_parts ({@code McpServerTest} and {@code McpSmoke} check the count). 0.7.0 had 39;
+	 * 0.8.0 added score_swap_parts, score_close_gaps, score_audit, track_delete and omr_pdf, and later score_edit_notes and
+	 * score_diff.
+	 */
 	public static ToolRegistry standard() {
 		ToolRegistry r = new ToolRegistry();
 		ProjectTools.register(r);
 		ReferenceTools.register(r);
+		OmrTools.register(r);
 		ReferenceRegridTools.register(r);
 		ScoreTools.register(r);
+		NoteEditTools.register(r);
 		TrackTools.register(r);
 		FitTools.register(r);
 		FinalizeTools.register(r);
+		HygieneTools.register(r);
 		CompareTools.register(r);
 		RenderTools.register(r);
 		ProfileTools.register(r);
@@ -100,6 +103,11 @@ public final class ToolRegistry {
 		public Props add(String name, JsonObject schema) {
 			props.add(name, schema);
 			return this;
+		}
+
+		/** True when a property of that name was added. */
+		public boolean has(String name) {
+			return props.has(name);
 		}
 
 		/** type: object 스키마. required는 속성 이름 중에서. */
@@ -195,10 +203,10 @@ public final class ToolRegistry {
 	/** 입력 음표 스키마. */
 	public static JsonObject noteSchema() {
 		return props()
-				.add("tick", integer("시작 틱(MML 틱, 4분음표 = 96, 6의 배수 또는 마디 시작 기준 16의 배수 = 셋잇단 격자). pos와 둘 중 하나만", 0, null))
-				.add("pos", string("시작 위치 \"마디:박:틱\"(마디·박 1부터, 예 \"28:3:48\"). tick과 둘 중 하나만"))
-				.add("len", intOrString("길이: 정수 틱(6의 배수 또는 16의 배수 — 4분 셋잇단 64, 8분 셋잇단 32) 또는 MML 길이 \"4\", \"8.\", \"4&16\", 셋잇단 \"6\"·\"12\""))
-				.add("pitch", intOrString("음높이: MIDI 번호(60 = C4) 또는 이름 \"C4\", \"F#4\", \"Bb3\""))
+				.add("tick", integer("시작 틱(4분음표 = 96; 6의 배수, 셋잇단은 마디 시작부터 16의 배수). pos와 둘 중 하나", 0, null))
+				.add("pos", string("시작 \"마디:박:틱\"(1부터, 예 \"28:3:48\")"))
+				.add("len", intOrString("길이: 틱(6이나 16의 배수) 또는 MML 길이 \"4\", \"8.\", \"4&16\", 셋잇단 \"6\"·\"12\""))
+				.add("pitch", intOrString("MIDI 번호(60 = C4) 또는 \"C4\", \"F#4\", \"Bb3\""))
 				.add("vel", integer("세기 0~15(기본 8)", 0, 15))
 				.object("len", "pitch");
 	}

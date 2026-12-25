@@ -1,8 +1,7 @@
 """Repeat structure of a song on a fixed measure grid (``structure_repeats``).
 
-Port of two earlier survey scripts of this project (structure and harmony-copy detection; rules
-only). Grid: measure m (tool number, from ``measure_offset``) starts at ``first_downbeat_sec + (m - offset) x measure``,
-one tempo, one time signature.
+Finds repeated sections and passages with the same harmony (rules only). Grid: measure m (tool number, from
+``measure_offset``) starts at ``first_downbeat_sec + (m - offset) x measure``, one tempo, one time signature.
 
 Features (22.05 kHz mono, hop 512): chroma signal = the sum of the given files except drum stems (file name contains
 "drum", case-insensitive; with a single mix: its HPSS harmonic part); texture signal = the sum of all files.
@@ -14,9 +13,9 @@ transposed up by r semitones. ``S_mfcc(i, j)`` = cosine of the MFCC vectors.
 
 Thresholds (``thresholds: "auto"``, default): relative to the song's own distribution of ``S_0`` over measure pairs at
 least 2 apart (both measures active): ``chroma = median + 0.45 x (p99 - median)``, clipped to [0.80, 0.97];
-``mfcc = median + 0.68 x (p99 - median)`` of ``S_mfcc``, clipped to [0.30, 0.80] (about 0.6 on a typical song, the survey's value). On such a song (median 0.75) this gives
-about 0.86 (the survey's fixed 0.85); on a song whose measures all sound alike (median 0.83), about 0.90. Or give
-``{"chroma": x, "mfcc": y}``.
+``mfcc = median + 0.68 x (p99 - median)`` of ``S_mfcc``, clipped to [0.30, 0.80]. On a typical song (median
+0.75) this gives about 0.86 and 0.6; on a song whose measures all sound alike (median 0.83), about 0.90 for the chroma.
+Or give ``{"chroma": x, "mfcc": y}``.
 
 Runs: on every diagonal (lag = i - j >= 2) the longest stretches of consecutive measures with ``S_0 >= chroma`` of at
 least ``min_run_measures``; inside one, the stretches that also have ``S_mfcc >= mfcc`` for ``min_run_measures`` are

@@ -143,8 +143,7 @@ public final class OfflineRenderer {
 				}
 				InstClass inst = dls.getInstByProgram(p);
 				if (inst == null || inst.getInstrument() == null) {
-					warnings.add("트랙 " + (ti + 1) + ": 악기 " + p + "를 DLS에서 찾지 못함(그 파트는 소리가 나지 않을 수 있음)");
-					continue;
+					continue; // WavRender.notLoaded says which notes that costs
 				}
 				if (loaded.add(inst.getInstrument()) && !synth.loadInstrument(inst.getInstrument())) {
 					warnings.add("트랙 " + (ti + 1) + ": 악기 " + p + " 적재 실패");

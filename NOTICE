@@ -52,6 +52,25 @@ Source: https://github.com/google/gson (artifact com.google.code.gson:gson:2.14.
 - FlatLaf and Apache Commons Compress, as shipped with MabiIcco under their own licenses
 
 ================================================================================
+= punchstrip-draft (optional, draft/): models and packages downloaded by the user's machine
+================================================================================
+None of these files is part of this repository or of the release zip. They are downloaded only when the user sets
+up the optional draft component (draft/setup-draft.cmd, draft/fetch-models.cmd, and GAME by hand), from their
+publishers, under their own licenses: the GAME weights are noncommercial (CC BY-NC-SA 4.0), the Demucs weights
+state no license and are used for noncommercial purposes only, Beat This! is MIT. Details: draft/AGENTS.md.
+- Demucs htdemucs_ft weights (Alexandre Defossez et al., https://github.com/adefossez/demucs; fetched from
+  huggingface.co/adefossez/HTDemucs-ft): code MIT; the weights state no license, so they are used for noncommercial
+  purposes only and are not redistributed.
+- Beat This! final0 weights (CPJKU, https://github.com/CPJKU/beat_this; fetched from the authors' server): code and
+  weights under the MIT License.
+- GAME 1.0 large (openvpi, https://github.com/openvpi/GAME, release v1.0.0; installed by the user in its own folder):
+  code MIT; weights CC BY-NC-SA 4.0 (attribution, noncommercial, ShareAlike).
+- The pinned Python packages in draft/requirements*.txt (among them torch and torchaudio, demucs, beat_this, librosa,
+  numpy, scipy, soundfile, mido, PyAV with its FFmpeg libraries, lameenc, soxr) are downloaded by pip under their
+  own licenses: from PyPI and download.pytorch.org, except beat_this, which is installed from the source archive
+  of its official GitHub release (github.com/CPJKU/beat_this, tag v1.1.0, MIT).
+
+================================================================================
 = Installed by mabi-ear's first run from PyPI (not part of this repository)
 ================================================================================
 The pinned packages in analysis/requirements.txt (among them mcp, numpy, scipy, librosa, soundfile, numba,

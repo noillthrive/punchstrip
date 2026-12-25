@@ -16,7 +16,10 @@ import java.util.List;
 
 import mabibridge.engine.BridgeEngine;
 import mabibridge.engine.DlsLocator;
+import mabibridge.engine.PathGuard;
+import mabibridge.engine.PathSetting;
 import mabibridge.engine.ProjectConfig;
+import mabibridge.engine.WorkDir;
 import mabibridge.mcp.CompareHook;
 import mabibridge.mcp.CompareHooks;
 import mabibridge.mcp.McpServer;
@@ -32,13 +35,15 @@ import mabibridge.mcp.ToolRegistry;
  *
  * <pre>
  * MabiIccoBridge --version
- * MabiIccoBridge --selfcheck [--dls a.dls,b.dls | --dls folder] [--no-dls]
- * MabiIccoBridge [serve] [--dls a.dls,b.dls] [--protect dir]... [--snapshots dir] [--log file] [--render-dir dir]
+ * MabiIccoBridge --selfcheck [--dls C:\dls\a.dls,C:\dls\b.dls | --dls C:\Nexon\Mabinogi\mp3] [--no-dls]
+ * MabiIccoBridge [serve] [--dls C:\Nexon\Mabinogi\mp3] [--protect C:\Songs\originals]... [--snapshots C:\mabi-out\snapshots]
+ *                [--log C:\mabi-out\bridge.log] [--render-dir C:\mabi-out\render] [--allow-network-paths]
+ * (every path a full path)
  * </pre>
  */
 public final class Main {
 
-	public static final String VERSION = "0.7.0";
+	public static final String VERSION = "0.8.0";
 	/** The MabiIcco version this bridge was built and tested against (not the detected one, see {@link #mabiIccoVersion()}). */
 	public static final String MMLTOOLS_VERSION = "1.5.12";
 
@@ -113,7 +118,15 @@ public final class Main {
 				if ("--no-dls".equals(args[i])) {
 					noDls = true;
 				} else if ("--dls".equals(args[i]) && i + 1 < args.length) {
-					dls = splitPaths(args[++i]);
+					try {
+						dls = splitPaths(args[++i]);
+					} catch (NotFullPath e) {
+						System.err.println("[bridge] " + e.getMessage());
+						return 2;
+					} catch (IllegalArgumentException | mabibridge.engine.EngineException e) {
+						System.err.println("[bridge] --dls: " + e.getMessage());
+						return 2;
+					}
 				} else {
 					System.err.println("[bridge] unknown --selfcheck argument: " + args[i]);
 					usage();
@@ -125,7 +138,10 @@ public final class Main {
 		Options o;
 		try {
 			o = Options.parse(args);
-		} catch (IllegalArgumentException e) {
+		} catch (NotFullPath e) {
+			System.err.println("[bridge] " + e.getMessage()); // one line, like a relative environment value
+			return 2;
+		} catch (IllegalArgumentException | mabibridge.engine.EngineException e) {
 			System.err.println("[bridge] " + e.getMessage());
 			usage();
 			return 2;
@@ -135,13 +151,20 @@ public final class Main {
 
 	// ---------------------------------------------------------------- options
 
-	/** Start-up options. Paths here are expected to be ASCII (the Windows launcher may mangle others). */
+	/**
+	 * Start-up options. Paths here are expected to be ASCII (the Windows launcher may mangle others) and must be full
+	 * paths: a relative value used to resolve against the folder the server was started in, which is
+	 * whatever folder the agent app opened, so a relative {@code --protect} protected a different folder from one
+	 * start to the next. Relative values are refused with one line, as the same settings in environment variables are.
+	 */
 	static final class Options {
 		List<Path> dls;
 		final List<Path> protect = new ArrayList<>();
 		Path snapshots;
 		Path log;
 		Path renderDir;
+		/** {@value PathGuard#FLAG}: tool arguments may name network (UNC) paths. */
+		boolean allowNetworkPaths;
 
 		static Options parse(String[] args) {
 			Options o = new Options();
@@ -156,16 +179,19 @@ public final class Main {
 					o.dls = splitPaths(value(args, ++i, a));
 					break;
 				case "--protect":
-					o.protect.add(Path.of(value(args, ++i, a)));
+					o.protect.add(fullPath(a, value(args, ++i, a)));
 					break;
 				case "--snapshots":
-					o.snapshots = Path.of(value(args, ++i, a));
+					o.snapshots = fullPath(a, value(args, ++i, a));
 					break;
 				case "--log":
-					o.log = Path.of(value(args, ++i, a));
+					o.log = fullPath(a, value(args, ++i, a));
 					break;
 				case "--render-dir":
-					o.renderDir = Path.of(value(args, ++i, a));
+					o.renderDir = fullPath(a, value(args, ++i, a));
+					break;
+				case PathGuard.FLAG:
+					o.allowNetworkPaths = true;
 					break;
 				default:
 					throw new IllegalArgumentException("unknown argument: " + a);
@@ -207,15 +233,60 @@ public final class Main {
 		return baseDir().resolve("bridge").resolve("runtime").resolve("log").resolve("bridge.log");
 	}
 
-	/** Comma/semicolon separated paths (blank entries dropped). */
+	/**
+	 * Comma/semicolon separated paths (blank entries dropped), each a full path ({@link #fullPath}), as for every path
+	 * option.
+	 */
 	static List<Path> splitPaths(String v) {
 		List<Path> l = new ArrayList<>();
 		for (String p : v.split("[,;]")) {
 			if (!p.isBlank()) {
-				l.add(Path.of(p.trim()));
+				l.add(fullPath("--dls", p));
 			}
 		}
+		if (l.isEmpty()) {
+			throw new NotFullPath("--dls names no file or folder, got: [" + v + "]");
+		}
 		return l;
+	}
+
+	/** A path option's value that is not a full path (one line on stderr, exit 2). */
+	static final class NotFullPath extends IllegalArgumentException {
+		private static final long serialVersionUID = 1L;
+
+		NotFullPath(String message) {
+			super(message);
+		}
+	}
+
+	/**
+	 * The value of a path option as a full path, through {@link PathSetting} (the one normalisation of every path
+	 * setting: spaces and quotes around the value, slashes, trailing dots and spaces of names). A relative value,
+	 * {@code \folder} (no drive), {@code C:folder} (no backslash after the drive), an empty value and a quote left inside
+	 * are refused with {@link NotFullPath} (one line, exit 2).
+	 */
+	static Path fullPath(String option, String value) {
+		try {
+			return PathSetting.full(option, value, example(option));
+		} catch (PathSetting.Bad e) {
+			throw new NotFullPath(e.getMessage());
+		}
+	}
+
+	/** A full path that fits the option, for its refusal message. */
+	static String example(String option) {
+		switch (option) {
+		case "--dls":
+			return "C:\\Nexon\\Mabinogi\\mp3";
+		case "--protect":
+			return "C:\\Songs\\originals";
+		case "--snapshots":
+			return "C:\\mabi-out\\snapshots";
+		case "--log":
+			return "C:\\mabi-out\\bridge.log";
+		default:
+			return "C:\\mabi-out\\render";
+		}
 	}
 
 	/** Environment variable for the output base folder: renders go to {@code <MABIBRIDGE_OUT>\render}. */
@@ -243,14 +314,13 @@ public final class Main {
 
 	/** {@value #OUT_ENV} must be absolute (a relative value would depend on the client's working directory). */
 	static String checkOutEnv(String outEnv) {
-		String v = outEnv.trim();
-		if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
-			v = v.substring(1, v.length() - 1);
+		try {
+			return PathSetting.full(OUT_ENV, outEnv, "C:\\mabi-out").toString();
+		} catch (PathSetting.Bad e) {
+			throw new IllegalArgumentException(e.relative()
+					? OUT_ENV + " must be an absolute path (for example C:\\mabi-out), got: " + outEnv
+					: e.getMessage());
 		}
-		if (!Path.of(v).isAbsolute()) {
-			throw new IllegalArgumentException(OUT_ENV + " must be an absolute path (for example C:\\mabi-out), got: " + outEnv);
-		}
-		return v;
 	}
 
 	/** Non-ASCII characters in the install path can be mangled by the Windows java launcher (ANSI code page). */
@@ -267,7 +337,34 @@ public final class Main {
 
 	// ---------------------------------------------------------------- serve
 
+	/**
+	 * The first environment value that cannot be used, or null: {@value #OUT_ENV}, {@value ProjectConfig#ENV} and
+	 * {@value DlsLocator#ENV} must be full paths (a relative one would depend on whatever folder an agent app opened),
+	 * and every protect entry of the project file must name a usable folder.
+	 */
+	static String envProblem() {
+		String out = System.getenv(OUT_ENV);
+		if (out != null && !out.isBlank()) {
+			try {
+				checkOutEnv(out);
+			} catch (IllegalArgumentException e) {
+				return e.getMessage();
+			}
+		}
+		String p = ProjectConfig.explicitProblem();
+		if (p == null) {
+			p = DlsLocator.envProblem();
+		}
+		// a protect entry of the project file that names no usable folder
+		return p != null ? p : ProjectConfig.startProblem();
+	}
+
 	private static int serve(Options o) {
+		String envProblem = envProblem();
+		if (envProblem != null) {
+			System.err.println("[bridge] ERROR: " + envProblem);
+			return 2;
+		}
 		Path logFile = (o.log != null ? o.log : defaultLog()).toAbsolutePath().normalize();
 		Path snapshots = (o.snapshots != null ? o.snapshots : defaultSnapshots()).toAbsolutePath().normalize();
 		Path renderDir;
@@ -297,6 +394,7 @@ public final class Main {
 			}
 		}
 		openLog(logFile);
+		System.err.println("[bridge] starting folder (base of relative paths in tool arguments): " + WorkDir.describe());
 		ProjectConfig.Loaded project = ProjectConfig.find();
 		System.err.println("[bridge] project file: " + (project == null ? "none"
 				: project.file() + " (found " + ProjectConfig.foundVia(project) + ")"));
@@ -329,16 +427,30 @@ public final class Main {
 			System.err.println("[bridge] 엔진 시작 실패: " + e.getMessage());
 			return 1;
 		}
+		if (o.allowNetworkPaths) {
+			engine.setAllowNetworkPaths(true);
+		}
+		System.err.println("[bridge] network (UNC) paths in tool arguments: "
+				+ (engine.allowNetworkPaths() ? "allowed (" + (o.allowNetworkPaths ? PathGuard.FLAG : PathGuard.ENV)
+						+ "); protected folders are still compared by file identity"
+						: "refused (opt in with " + PathGuard.FLAG + " or " + PathGuard.ENV + "=1)"));
 		CompareHook hook = CompareHooks.discover(engine);
 		System.err.println("[bridge] compare 연결: " + (hook == null ? "없음(NOT_WIRED)" : hook.getClass().getName()));
 		ServerState state = new ServerState(engine, hook);
 		try {
 			engine.checkNotProtected(renderDir);
 		} catch (RuntimeException e) {
-			System.err.println("[bridge] 경고: --render-dir가 보호 폴더 안이라 out_dir 없는 render_wav는 PROTECTED_PATH로 거절됨: "
+			System.err.println("[bridge] 경고: --render-dir를 쓸 수 없어 out_dir 없는 render_wav는 거절됨(" + e.getMessage() + "): "
 					+ renderDir);
 		}
 		state.setRenderDir(renderDir);
+		// a project file that 0.7 would have read near the starting folder is not used any more; say so, and keep
+		// the tools that write files from running until the user opts in or dismisses it (its protect list is dropped)
+		Path legacy = ProjectConfig.unusedLegacyFile();
+		if (legacy != null) {
+			System.err.println("[bridge] NOTICE: " + ProjectConfig.legacyLogLine(legacy));
+			engine.setUnusedProjectFile(legacy);
+		}
 		ToolRegistry tools = ToolRegistry.standard();
 		new McpServer(state, tools, System.in, protocolOut, VERSION).run();
 		return 0;
@@ -460,6 +572,17 @@ public final class Main {
 			ok &= found;
 			System.err.println("[selfcheck] " + (found ? "OK  " : "FAIL") + " resource " + r);
 		}
+		String envProblem = envProblem();
+		if (envProblem != null) {
+			System.err.println("[selfcheck] FAIL " + envProblem);
+			System.err.println("[selfcheck] FAIL (stopped: fix the environment value above)");
+			return 1;
+		}
+		System.err.println("[selfcheck] info starting folder " + WorkDir.describe());
+		Path legacy = ProjectConfig.unusedLegacyFile();
+		if (legacy != null) {
+			System.err.println("[selfcheck] WARN " + ProjectConfig.legacyLogLine(legacy));
+		}
 		ProjectConfig.Loaded project = ProjectConfig.find();
 		System.err.println("[selfcheck] info project file " + (project == null
 				? "none (nothing is protected except --protect)"
@@ -512,7 +635,7 @@ public final class Main {
 					+ dls.paths() + ").");
 			System.err.println("[selfcheck]      hint: set MABI_DLS to your Mabinogi mp3 folder (the one with"
 					+ " MSXspirit01.dls ... MSXspirit05.dls), e.g. set MABI_DLS=D:\\Games\\Mabinogi\\mp3, or pass"
-					+ " --dls <folder or files>. Use --selfcheck --no-dls to check everything except sound.");
+					+ " --dls <full path of the folder or files>. Use --selfcheck --no-dls to check everything except sound.");
 			return false;
 		}
 		BridgeEngine.Config cfg = BridgeEngine.Config.defaults().withSnapshots(defaultSnapshots()).withDls(dls.paths());
@@ -540,9 +663,12 @@ public final class Main {
 		}
 	}
 
-	private static void usage() {
+	static void usage() {
 		System.err.println("Usage: MabiIccoBridge --version");
-		System.err.println("       MabiIccoBridge --selfcheck [--dls a.dls,b.dls | --dls folder] [--no-dls]");
-		System.err.println("       MabiIccoBridge [serve] [--dls a.dls,b.dls] [--protect dir]... [--snapshots dir] [--log file] [--render-dir dir]");
+		System.err.println("       MabiIccoBridge --selfcheck [--dls C:\\dls\\a.dls,C:\\dls\\b.dls | --dls C:\\Nexon\\Mabinogi\\mp3] [--no-dls]");
+		System.err.println("       MabiIccoBridge [serve] [--dls C:\\Nexon\\Mabinogi\\mp3] [--protect C:\\Songs\\originals]..."
+				+ " [--snapshots C:\\mabi-out\\snapshots] [--log C:\\mabi-out\\bridge.log] [--render-dir C:\\mabi-out\\render]"
+				+ " [--allow-network-paths]");
+		System.err.println("       (every path a full path)");
 	}
 }

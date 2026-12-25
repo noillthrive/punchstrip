@@ -214,25 +214,22 @@ public class SnapshotSaveTest {
 		}
 	}
 
-	/** Lookup order: code folder ancestors first, then the working directory; unknown keys warn. */
+	/** Lookup: the explicit setting, else code folder ancestors only (never the working directory); unknown keys warn. */
 	@Test
 	public void projectLookupOrderAndWarnings() throws Exception {
 		Path a = EngineTestSupport.tmpDir("look-a");
 		Path b = EngineTestSupport.tmpDir("look-b");
 		Path codeDir = a.resolve("x").resolve("y");
-		Path cwd = b.resolve("z");
 		Files.createDirectories(codeDir);
-		Files.createDirectories(cwd);
-		Path outer = ProjectConfig.locate(null, null, codeDir, cwd); // a project file further up (or none)
-		assertTrue(String.valueOf(outer), outer == null || (!outer.startsWith(a) && !outer.startsWith(b)));
-		// a file above the code folder (e.g. when the repository itself sits inside a project) always wins over cwd
-		Path codeOuter = ProjectConfig.locate(null, null, codeDir, codeDir);
+		Path outer = ProjectConfig.locate(null, null, codeDir); // a project file further up (or none)
+		assertTrue(String.valueOf(outer), outer == null || !outer.startsWith(a));
+		// a project file in another folder (say, the folder an MCP client started the server in) is never found
 		Files.writeString(b.resolve(ProjectConfig.FILE), "colour = red\nprotect = q\n", StandardCharsets.UTF_8);
-		assertEquals(codeOuter != null ? codeOuter : b.resolve(ProjectConfig.FILE),
-				ProjectConfig.locate(null, null, codeDir, cwd));
+		assertEquals(outer, ProjectConfig.locate(null, null, codeDir));
 		Files.writeString(a.resolve(ProjectConfig.FILE), "protect = p\n", StandardCharsets.UTF_8);
-		assertEquals(a.resolve(ProjectConfig.FILE), ProjectConfig.locate(null, null, codeDir, cwd));
-		assertEquals(b.resolve("f.properties"), ProjectConfig.locate(null, b.resolve("f.properties").toString(), codeDir, cwd));
+		assertEquals(a.resolve(ProjectConfig.FILE), ProjectConfig.locate(null, null, codeDir));
+		assertEquals(b.resolve("f.properties"), ProjectConfig.locate(null, b.resolve("f.properties").toString(), codeDir));
+		assertEquals(null, ProjectConfig.locate("none", b.resolve("f.properties").toString(), codeDir));
 		ProjectConfig.Loaded l = ProjectConfig.load(b.resolve(ProjectConfig.FILE));
 		assertEquals(1, l.warnings().size());
 		assertEquals(List.of(b.resolve("q")), l.protect());

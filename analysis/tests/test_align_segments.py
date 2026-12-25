@@ -181,7 +181,7 @@ def test_align_segments_invalid(tmp_path, cut_case, bad):
                           segments=[{"render_from_sec": 0, "render_to_sec": 8}], name="bad2")
 
 
-# ---------------------------------------------------------------- 2차: 검증에서 나온 결함
+# ---------------------------------------------------------------- 짧은 탐색 구간, 구간 밖 후보, 경고의 숫자
 
 def test_align_short_window_no_false_candidates(tmp_path, long_orig):
     """search_sec이 렌더보다 짧아도 원곡 밖·구간 밖을 가리키는 건너뜀 후보를 내지 않는다, 경고 숫자는 옮긴 범위 기준."""

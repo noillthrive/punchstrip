@@ -508,7 +508,7 @@ public class CompareTest {
 	}
 
 	// ======================================================================
-	//·a2·a3·a4
+	// zero-length notes, match_parts, wording, mapping suggestions
 	// ======================================================================
 
 	/** 합성 참조 + 트랙 3(채널 3): 길이 0 음 A4(2박), 트랙 1 C4와 같은 시작·같은 음의 길이 0 C4(1박). */
@@ -532,7 +532,7 @@ public class CompareTest {
 		return ReferenceMidi.load(out);
 	}
 
-	/** a1: 원본 길이 0 음은 멜로디 짝짓기와 화음 비교에서 빠지고 ignored_zero_length로 센다. */
+	/** 원본 길이 0 음은 멜로디 짝짓기와 화음 비교에서 빠지고 ignored_zero_length로 센다. */
 	@Test
 	public void zeroLengthNotesAreIgnored() throws Exception {
 		ReferenceMidi z = zeroLengthRef();
@@ -559,7 +559,7 @@ public class CompareTest {
 		assertEquals(0, s.summary().melody().missing());
 	}
 
-	/** a2: match_parts "any"면 멜로디가 아닌 파트의 같은 음·같은 시작도 matched. 다른 파트는 wrong·extra로 세지 않는다. */
+	/** match_parts "any"면 멜로디가 아닌 파트의 같은 음·같은 시작도 matched. 다른 파트는 wrong·extra로 세지 않는다. */
 	@Test
 	public void matchPartsAny() {
 		Project p = engine.newProject("cmp", "", "4/4", 120);
@@ -604,7 +604,7 @@ public class CompareTest {
 		}
 	}
 
-	/** a3: 마디 수와 박 수를 함께 쓸 때 "27~34마디(32박)" 형식. */
+	/** 마디 수와 박 수를 함께 쓸 때 "27~34마디(32박)" 형식. */
 	@Test
 	public void chordSentenceWording() {
 		CompareReport r = cmp(score(0, MELODY_OK, CHORD_OK), ref, MAP, 1, 2);
@@ -612,7 +612,7 @@ public class CompareTest {
 		assertFalse(r.text(), r.text().contains("2마디 8박"));
 	}
 
-	/** a4: 악보 트랙마다 일치율 상위 참조 트랙을 제안한다. */
+	/** 악보 트랙마다 일치율 상위 참조 트랙을 제안한다. */
 	@Test
 	public void suggestMapping() {
 		Project p = engine.newProject("cmp", "", "4/4", 120);
@@ -662,7 +662,7 @@ public class CompareTest {
 		assertEquals(2, only2.tracks().get(0).track());
 	}
 
-	/** a4: 길이 0 음은 total에서 빠진다(제안 쪽도 a1 규칙). */
+	/** 길이 0 음은 제안에서도 total에서 빠진다(비교와 같은 규칙). */
 	@Test
 	public void suggestMappingIgnoresZeroLength() throws Exception {
 		ReferenceMidi z = zeroLengthRef();

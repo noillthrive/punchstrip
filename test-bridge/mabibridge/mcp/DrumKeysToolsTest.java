@@ -45,7 +45,7 @@ public class DrumKeysToolsTest {
 	private JsonObject ok(String tool, JsonObject args) {
 		JsonObject p = new JsonObject();
 		p.addProperty("name", tool);
-		p.add("arguments", args);
+		p.add("arguments", McpTestCalls.full(tool, args));
 		JsonObject m = new JsonObject();
 		m.addProperty("jsonrpc", "2.0");
 		m.addProperty("id", 1);
@@ -151,6 +151,40 @@ public class DrumKeysToolsTest {
 		assertTrue(drum.get("drum_in_game").getAsString().contains("41"));
 		// 표는 한 곳(리소스)에서만: 도구 응답과 DrumKeyTable이 같다
 		assertEquals(DrumKeyTable.keys(), keys);
+	}
+
+	/**
+	 * The translation of General MIDI keys: each key once, only to keys of the set, and the same as MabiIcco's own table
+	 * wherever that one leads to a key with a sound, except the two short hats (59 closed, 57 pedal here).
+	 */
+	@Test
+	public void generalMidiKeysOfTheSet() {
+		Map<Integer, Integer> gm = new HashMap<>();
+		for (JsonElement e : DrumKeyTable.keys()) {
+			JsonObject k = e.getAsJsonObject();
+			for (JsonElement g : k.getAsJsonArray("gm")) {
+				assertNull("General MIDI key " + g + " twice", gm.put(g.getAsInt(), k.get("key").getAsInt()));
+			}
+		}
+		assertEquals(gm.keySet(), DrumKeyTable.fromGm().keySet());
+		DrumKeyTable.fromGm().forEach((g, key) -> assertEquals(gm.get(g).intValue(), key.key()));
+		assertEquals(Map.ofEntries(Map.entry(35, 41), Map.entry(36, 41), Map.entry(37, 48), Map.entry(38, 45), Map.entry(40, 47), Map.entry(41, 43),
+				Map.entry(42, 59), Map.entry(43, 43), Map.entry(44, 57), Map.entry(45, 43), Map.entry(46, 55), Map.entry(47, 52), Map.entry(48, 52),
+				Map.entry(49, 60), Map.entry(50, 53), Map.entry(51, 64), Map.entry(52, 62), Map.entry(53, 65), Map.entry(57, 60), Map.entry(59, 64)),
+				gm);
+		Set<Integer> set = new HashSet<>();
+		DrumKeyTable.keys().forEach(k -> set.add(k.getAsJsonObject().get("key").getAsInt()));
+		java.util.ResourceBundle theirs = java.util.ResourceBundle.getBundle("midDrum_mabiDrum", new jp.fourthline.mmlTools.core.ResourceLoader());
+		int same = 0;
+		for (String g : theirs.keySet()) {
+			String[] row = theirs.getString(g).split("\t"); // name, (empty), octave, note, name in the game
+			int key = mabibridge.engine.NoteSpec.parsePitch(row[3] + row[2], 0);
+			if (set.contains(key) && !Set.of("42", "44").contains(g)) {
+				assertEquals("General MIDI key " + g, Integer.valueOf(key), gm.get(Integer.valueOf(g)));
+				same++;
+			}
+		}
+		assertEquals(12, same);
 	}
 
 	@Test

@@ -62,7 +62,7 @@ public final class ReferenceHints {
 	/**
 	 * 역할 판단 근거.
 	 *
-	 * @param notesUsed 계산에 쓴 음 수(길이 0 음 제외)
+	 * @param notesUsed 계산에 쓴 음 수(길이 0 음 제외, 드럼과 다른 채널이 섞인 트랙은 드럼 음도 제외)
 	 * @param topLineNotes 맨 윗선 음 수(= 서로 다른 시작 틱 수)
 	 * @param meanPitch 모든 음의 평균 음높이(MIDI, 참조 MIDI 음 = 들리는 음)
 	 * @param topLineMeanPitch 맨 윗선 평균 음높이
@@ -95,7 +95,9 @@ public final class ReferenceHints {
 	/**
 	 * 트랙마다 멜로디 점수와 역할 추정(번호 순).
 	 *
-	 * <p>역할 순서: ① 드럼 채널 → drums ② 울리는 음이 없거나 음이 있는 마디가 너무 적음 → unknown
+	 * <p>한 트랙에 드럼 채널(10) 음과 다른 채널 음이 섞여 있으면 드럼을 뺀 음으로 계산한다.</p>
+	 *
+	 * <p>역할 순서: ① 드럼 음뿐 → drums ② 울리는 음이 없거나 음이 있는 마디가 너무 적음 → unknown
 	 * ③ 평균 음 &lt; 48·단선율 &gt; 0.8 → bass ④ 남은 트랙 중 묶음 평균 &lt; 2.5이고 멜로디 점수 1위·0.5 이상 → melody
 	 * ⑤ 시작점의 절반 넘게 2음 이상·평균 길이 ≥ 1박 → pad ⑥ 시작점의 절반 넘게 2음 이상 → chords ⑦ 그 밖 unknown.</p>
 	 */
@@ -113,13 +115,16 @@ public final class ReferenceHints {
 					ns.add(n);
 				}
 			}
+			if (info.drum() && ns.stream().anyMatch(n -> !n.isDrum())) {
+				ns.removeIf(Note::isDrum);
+			}
 			stats.add(new Stat(info, ns, measures, tol, m.resolution()));
 		}
 		String[] role = new String[count];
 		String[] reason = new String[count];
 		for (int i = 0; i < count; i++) {
 			Stat s = stats.get(i);
-			if (s.info.drum()) {
+			if (s.drums) {
 				role[i] = "drums";
 				reason[i] = "드럼 채널(10)에서 소리를 냄";
 			} else if (s.notes.isEmpty()) {
@@ -137,7 +142,7 @@ public final class ReferenceHints {
 		// 순위(드럼 아님, 음 있음)
 		List<Integer> ranked = new ArrayList<>();
 		for (int i = 0; i < count; i++) {
-			if (!stats.get(i).info.drum() && !stats.get(i).notes.isEmpty()) {
+			if (!stats.get(i).drums && !stats.get(i).notes.isEmpty()) {
 				ranked.add(i);
 			}
 		}
@@ -184,7 +189,7 @@ public final class ReferenceHints {
 		List<TrackHint> out = new ArrayList<>();
 		for (int i = 0; i < count; i++) {
 			Stat s = stats.get(i);
-			boolean zero = s.info.drum() || s.notes.isEmpty();
+			boolean zero = s.drums || s.notes.isEmpty();
 			boolean has = !s.notes.isEmpty();
 			Components c = zero ? new Components(0, 0, 0, s.nameKeyword) : new Components(r3(s.height), r3(s.monophony),
 					r3(s.coverage), s.nameKeyword);
@@ -198,9 +203,11 @@ public final class ReferenceHints {
 	}
 
 	/** 한 트랙의 계산값. */
-	private static final class Stat {
+	static final class Stat {
 		final TrackInfo info;
 		final List<Note> notes;
+		/** 드럼 음뿐인 트랙. */
+		final boolean drums;
 		double meanPitch;
 		double topMeanPitch;
 		double meanLenBeats;
@@ -220,7 +227,8 @@ public final class ReferenceHints {
 		Stat(TrackInfo info, List<Note> notes, int measures, long tol, int resolution) {
 			this.info = info;
 			this.notes = notes;
-			instrument = instrumentName(info);
+			this.drums = info.drum() && notes.stream().allMatch(Note::isDrum);
+			instrument = drums ? null : instrumentName(info);
 			keyword = keyword(info.name());
 			if (keyword == null && instrument != null) {
 				keyword = keyword(instrument);
@@ -259,25 +267,37 @@ public final class ReferenceHints {
 			height = clamp01((topMeanPitch - HEIGHT_LOW) / (HEIGHT_HIGH - HEIGHT_LOW));
 			monophony = monophony(top, tol);
 			noteMonophony = monophony(ns, tol);
-			// 동시 발음: 서로 다른 시작 틱마다 그 순간 울리는 음 수(그 틱에 시작한 음 + 앞에서 시작해 tol 넘게 이어지는 음)
+			polyRatio = (double) polyOnsets(top, ns, tol) / top.size();
+			score = W_HEIGHT * height + W_MONOPHONY * monophony + W_COVERAGE * coverage + W_NAME * nameKeyword;
+		}
+
+		/**
+		 * 동시 발음: 서로 다른 시작 틱(top, 시작 순)마다 그 순간 울리는 음 수(그 틱에 시작한 음 + 앞에서 시작해 끝이 t + tol보다 뒤인 음)가
+		 * 2 이상인 시작 틱의 수. ns는 시작 순. 한 번 훑기: 앞에서 시작한 음의 끝을 최소 힙에 두고, t + tol 이하인 끝은 버린다(t는
+		 * 커지기만 하므로 버린 음은 뒤의 t에서도 세지 않는다). 예전의 이중 반복(시작 틱마다 처음부터 셈)과 같은 값, O(n log n).
+		 */
+		static int polyOnsets(List<Note> top, List<Note> ns, long tol) {
+			java.util.PriorityQueue<Long> ends = new java.util.PriorityQueue<>();
 			int poly = 0;
+			int k = 0;
 			for (Note t0 : top) {
 				long t = t0.srcTick();
-				int c = 0;
-				for (Note n : ns) {
-					if (n.srcTick() > t) {
-						break;
-					}
-					if (n.srcTick() == t || n.srcEnd() > t + tol) {
-						c++;
-					}
+				while (k < ns.size() && ns.get(k).srcTick() < t) {
+					ends.add(ns.get(k).srcEnd());
+					k++;
+				}
+				while (!ends.isEmpty() && ends.peek() <= t + tol) {
+					ends.poll();
+				}
+				int c = ends.size();
+				for (int j = k; j < ns.size() && ns.get(j).srcTick() == t && c < 2; j++) {
+					c++;
 				}
 				if (c >= 2) {
 					poly++;
 				}
 			}
-			polyRatio = (double) poly / top.size();
-			score = W_HEIGHT * height + W_MONOPHONY * monophony + W_COVERAGE * coverage + W_NAME * nameKeyword;
+			return poly;
 		}
 
 		/** 다른 음과 tol보다 길게 겹치지 않는 음의 비율(ns는 시작 순). */
@@ -307,18 +327,18 @@ public final class ReferenceHints {
 		}
 	}
 
-	/** 트랙 이름·악기 이름 검사에 쓸 GM 악기 이름(첫 음 시점 프로그램, 없으면 마지막 프로그램). */
+	/** 트랙 이름·악기 이름 검사에 쓸 GM 악기 이름(드럼이 아닌 채널의 첫 음 시점 프로그램, 없으면 마지막 프로그램). */
 	static String instrumentName(TrackInfo info) {
-		if (info.drum()) {
-			return null;
-		}
 		for (TrackInfo.ChannelProgram cp : info.channelPrograms()) {
+			if (cp.channel() == 10) {
+				continue;
+			}
 			Integer p = cp.programAtFirstNote() != null ? cp.programAtFirstNote() : cp.finalProgram();
 			if (p != null) {
 				return MidiNames.gmName(p);
 			}
 		}
-		return info.mabiImportProgram() == null ? null : MidiNames.gmName(info.mabiImportProgram());
+		return info.mabiImportProgram() == null || info.mabiImportDrum() ? null : MidiNames.gmName(info.mabiImportProgram());
 	}
 
 	/** 이름에 든 첫 열쇠말(대소문자 무시). 없으면 null. */

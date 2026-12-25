@@ -9,8 +9,8 @@ Method (rules only, numpy/scipy/librosa):
 1. Original at 22.05 kHz. Full mix (``source: "mix"``, stereo): mid/side enhancement
    ``A = max(|STFT(mid)| - k |STFT(side)|, 0)``; ``side_k`` "auto" (default) tries k = 0, 0.3, 0.5, 0.8, 1.0 on the
    densest 40 s of notes and keeps the k under which the most score notes lead their octave window (q >= 0.85, see 5;
-   then the smallest k within 0.05 of the best share: deterministic, and a larger k must clearly pay). On the
-   evaluation mix 0.8 was much worse than 0.3-0.5 (the voice has a wide stereo part).
+   then the smallest k within 0.05 of the best share: deterministic, and a larger k must clearly pay). A large k
+   can be much worse than a middle one: a voice with a wide stereo part is removed with the side.
    A stem (``source: "stem"``) or a mono file uses ``|STFT(mono)|``. STFT 4096 / hop 128 (5.8 ms), Hann.
 2. Whitening: ``W = log1p(A / (median of A over 31 frequency bins + eps))`` (removes the spectral envelope, so the
    harmonic peaks of the voice stand out of a dense mix), then a 3-bin maximum (small detuning / vibrato).
@@ -42,8 +42,11 @@ Method (rules only, numpy/scipy/librosa):
 6. Optional pYIN on a stem (``pyin``): per note the share of confident pYIN frames on each class; it confirms or
    breaks a tie (uncertain -> agree/wrong only when >= 70 % of >= 6 confident frames agree) and downgrades a verdict
    it contradicts to uncertain (``pyin_disagrees``).
-7. Optional REPET-like background removal (``repet``, off): the median of the 30 most similar frames >= 1 s away is
-   removed with a soft mask. It removed too much of the voice on the evaluation mix, so it stays off by default.
+7. Time (``leadtiming``, stem only): the verdict says nothing about when the voice reaches and leaves the pitch. Short
+   frames measure that per note (``timing``); a note that agrees can carry the flags late / early / start_pitch /
+   overhang / extra_attack and is then counted as doubtful in time. A flag never changes a verdict.
+8. Optional REPET-like background removal (``repet``, off): the median of the 30 most similar frames >= 1 s away is
+   removed with a soft mask. It can remove too much of the voice, so it is off by default.
 """
 from __future__ import annotations
 
@@ -76,8 +79,9 @@ LIMITS = [
     "Pitch class only: the octave of the original is reported (heard_midi) but never counted as an error.",
     "One line: when two voices sing (harmony, doubled lead) the stronger one decides; a harmony note under the melody "
     "can make a correct note 'wrong' or 'uncertain'.",
-    "Rhythm, chords and balance are not checked; a note is judged only while it sounds (attack and release margins "
-    "removed), so an early or late note is not an error unless its pitch disagrees.",
+    "'agree' speaks of the pitch class near the middle of the note only (attack and release margins removed). Notes that "
+    "start or end at another time than the voice carry timing flags (stem only); a flag is a doubt to listen to, not a "
+    "correction, and a note without a flag is not proven right. Chords and balance are not checked.",
     "A full mix needs a centre-panned lead (mid/side); a lead panned to one side or doubled by a loud centred "
     "instrument is weak evidence. A stem is better when available.",
     "The time map must be right to within about one sixteenth; check align / first_downbeat_sec first.",
@@ -435,8 +439,8 @@ def judge(e1, e2, share, voiced, n_frames: int, level_rel, exp: int,
         conf = 0.5 + 0.3 * min(1.0, margin / 0.4) + 0.2 * min(1.0, share[heard] / 0.6)
         return "wrong", heard, float(min(1.0, conf)), reasons
     if ridge_other and q[rtop] >= 0.95 and float(q[rtop]) - qe >= params["wrong_margin"]:
-        # between the thresholds the ridge alone is not enough: on a dense mix it follows chord tones (a full-song
-        # check had 25 false 'wrong' from this rule and no planted note needed it), so this stays uncertain
+        # between the thresholds the ridge alone is not enough: on a dense mix it follows chord tones and
+        # would call many right notes 'wrong', so this stays uncertain
         return "uncertain", rtop, 0.4, reasons + ["ridge_other"]
     reasons.append("small_margin")
     if e1.argmax() != e2.argmax():
@@ -454,8 +458,7 @@ def note_window(tmap, n: dict, t, pr: dict, dt: float | None = None):
     import numpy as np
 
     dt = float(n.get("dt", 0.0) if dt is None else dt)
-    s = float(tmap.sec(n["tick"])) + dt
-    e = float(tmap.sec(n["tick"] + n["len"])) + dt
+    s, e = (x + dt for x in tmap.span(n["tick"], n["len"]))
     dur = max(1e-3, e - s)
     # the stable middle: 15 % (at least 30 ms) after the start, 20 % (at least 30 ms) before the end, so a small timing
     # error in either direction stays inside the note
@@ -551,11 +554,12 @@ def fit_offsets(sp: dict, notes: list[dict], tmap, pr: dict, shift: int, tuning:
     allrows = np.nonzero(ok)[0]
     jg = best_of(allrows, range(ds.size), 0.0, GLOBAL_PULL) if allrows.size else int(np.argmin(np.abs(ds)))
     g = float(ds[jg]) if jg is not None else 0.0
-    starts = [float(tmap.sec(n["tick"])) for n in notes]
-    ends = [float(tmap.sec(n["tick"] + n["len"])) for n in notes]
+    starts, ends = zip(*(tmap.span(n["tick"], n["len"]) for n in notes))
+    parts = [tmap.part(n["tick"]) for n in notes]  # no phrase runs over a cut: the two sides are apart in the recording
     phrases, cur = [], [0]
     for i in range(1, len(notes)):
-        if starts[i] - ends[i - 1] > PHRASE_GAP_SEC or starts[i] - starts[cur[0]] > PHRASE_MAX_SEC:
+        if (parts[i] != parts[i - 1] or starts[i] - ends[i - 1] > PHRASE_GAP_SEC
+                or starts[i] - starts[cur[0]] > PHRASE_MAX_SEC):
             phrases.append(cur)
             cur = []
         cur.append(i)
@@ -758,6 +762,134 @@ def apply_transcription(rows: list[dict], trans: list[dict], head_sec: float = 1
     return {"notes_with_transcription": with_t, "wrong_to_uncertain": w2u, "uncertain_to_wrong": u2w}
 
 
+# rows of the md per kind, 40 together; the JSON holds all. Each kind has its own cap, so a frequent one hides no other.
+DOUBTFUL_SHOWN = {"late": 10, "early": 10, "overhang": 10, "extra_attack": 5, "start_pitch": 5}
+# the places named first, in the reply and on top of the md, and how many of them a singer's slides take when there are any
+PLACES, SLIDE_PLACES = 5, 2
+SLIDE_TEXT = ("가수가 다른 높이에서 시작해 제 음으로 미끄러져 들어온 자리다. 두 음으로 나눠 적으면 음마다 소리를 새로 내는 악기, "
+              "특히 마이크에서는 원곡에 없는 음절이 하나 더 들린다.")
+
+
+def doubtful_rows(rows: list[dict]) -> list[dict]:
+    """The notes that agree in pitch and carry a timing flag, by kind (the order of FLAGS, slides last), in each kind the
+    most severe first. A note with two flags stands once, under the first of its kinds; ``worst`` ranks a single flag."""
+    from .leadtiming import FLAGS
+
+    keys = ("index", "pos", "measure", "sec", "name")
+    more = ("flags", "numbers", "severity", "severity_by_flag", "start_other_note", "start_other_semitones")
+    out = [{**{k: x[k] for k in keys}, "kind": min(x["timing"]["flags"], key=FLAGS.index), **{k: x["timing"][k] for k in more}}
+           for x in rows if x["verdict"] == "agree" and x.get("timing") and x["timing"]["flags"]]
+    return sorted(out, key=lambda x: (FLAGS.index(x["kind"]), -x["severity_by_flag"][x["kind"]], x["index"]))
+
+
+def worst(doubt: list[dict], flag: str) -> list[dict]:
+    """All notes that carry this flag, also as their second, most severe in it first."""
+    return sorted((x for x in doubt if flag in x["flags"]), key=lambda x: (-x["severity_by_flag"][flag], x["index"]))
+
+
+def short_list(doubt: list[dict]) -> list[tuple[str, dict]]:
+    """The places to listen to first, as (flag, note), each note once: the reply names them and the md opens with them.
+
+    The most severe slides come first, up to SLIDE_PLACES: an instrument that starts every note anew, the microphone above
+    all, makes a slide written as two notes into one syllable too many. The other places are for notes without a slide,
+    whatever else a third slide is flagged for: the worst of each other kind, then, while PLACES are free, the next in the
+    order of ``doubtful``. Without any slide: the worst of each kind."""
+    from .leadtiming import FLAGS
+
+    out = [("start_pitch", x) for x in worst(doubt, "start_pitch")[:SLIDE_PLACES]]
+    others = [x for x in doubt if "start_pitch" not in x["flags"]]
+    rest = [(f, x) for f in FLAGS for x in worst(others, f)[:1]]
+    if out:
+        rest += [(x["kind"], x) for x in others]
+    for f, x in rest:
+        if len(out) < PLACES and all(x["index"] != y["index"] for _, y in out):
+            out.append((f, x))
+    return out
+
+
+def timing_summary(rows: list[dict], info: dict | None) -> dict:
+    from .leadtiming import FLAGS
+
+    if info is None:
+        return {"measured": False, "reason": "박자는 노래·리드 스템(source 'stem')에서만 잰다"}
+    doubt = doubtful_rows(rows)
+    agree = [x for x in rows if x["verdict"] == "agree"]
+    missing = [x["pos"] for x in agree if "unmeasured" in x["timing"]]
+    outside = [x["pos"] for x in agree if x["timing"].get("unmeasured") == "outside"]
+    groups = [{"offset_ms": g["offset_ms"], "notes": len(g["notes"]), "from": rows[g["notes"][0] - 1]["pos"],
+               "to": rows[g["notes"][-1] - 1]["pos"]} for g in info.get("offset_groups") or []]
+    return {"measured": True, "agree_doubtful": len(doubt), "agree_not_measured": len(missing), "not_measured_at": missing,
+            "outside_recording_at": outside, "offset_groups": groups,
+            "by_flag": {f: sum(f in x["flags"] for x in doubt) for f in FLAGS},
+            **{k: info[k] for k in ("constant_offset_ms", "limit_ms", "at_search_edge")}}
+
+
+def flag_text(x: dict) -> str:
+    """'늦게 닿음 +168 ms' for the row of the list."""
+    from .leadtiming import FLAG_NAMES, FLAGS
+
+    out = []
+    for f in sorted(x["flags"], key=FLAGS.index):
+        v = x["numbers"][f]
+        out.append(f"{FLAG_NAMES[f]} " + (f"(꺼짐 {v:g} dB)" if f == "extra_attack" else f"{v:+d} ms" if f in ("late", "early")
+                                          else f"{v} ms" + (f" ({x['start_other_note']})" if f == "start_pitch" else "")))
+    return ", ".join(out)
+
+
+def doubtful_table(doubt: list[dict]) -> list[str]:
+    """The md of the flagged notes: with slides what a slide is and the ``short_list`` first; then the notes by kind."""
+    from .leadtiming import FLAG_NAMES, FLAGS
+
+    def table(rows):
+        return ["", "| 마디 | 위치 | 원곡 초 | 우리 음 | 의심 | 기준의 몇 배 |", "|---:|---|---:|---|---|---:|"] + [
+            f"| {x['measure']} | {x['pos']} | {x['sec']:.3f} | {x['name']} | {flag_text(x)} | "
+            f"{x['severity_by_flag'][f]:.1f} |" for f, x in rows]
+
+    kinds = {f: worst(doubt, f) for f in FLAGS}
+    slides, out, seen = kinds["start_pitch"], [], set()
+    if slides:
+        low = sum(x["start_other_semitones"] < 0 for x in slides)
+        first = short_list(doubt)
+        seen = {x["index"] for _, x in first}
+        out += ["", f"{FLAG_NAMES['start_pitch']} {len(slides)}개(아래에서 {low}, 위에서 {len(slides) - low})는 {SLIDE_TEXT}",
+                "", "먼저 들어 볼 곳:"] + table(first)
+    # each flag ranks all notes that carry it; a note chosen twice is written once, at its first place
+    rows = []
+    for f, xs in kinds.items():
+        more = [(f, x) for x in xs[:DOUBTFUL_SHOWN[f]] if x["index"] not in seen]
+        seen |= {x["index"] for _, x in more}
+        rows += more
+    if rows:
+        out += (["", "그다음:"] if slides else []) + table(rows)
+    cut = [f"{FLAG_NAMES[f]} {len(xs)}개 중 {DOUBTFUL_SHOWN[f]}개" for f, xs in kinds.items() if len(xs) > DOUBTFUL_SHOWN[f]]
+    if cut:
+        out += ["", f"종류마다 심한 순서로 적었다({', '.join(cut)}). 나머지는 JSON의 doubtful에 있다."]
+    if any(len(x["flags"]) > 1 for x in doubt):
+        out += ["", "의심이 둘인 음은 한 번만 적었다."]
+    return out
+
+
+def no_constant(tm: dict) -> str:
+    """What stands in place of the constant offset when the starts share none."""
+    return ("목소리와 악보의 시간 차이가 한 값으로 모이지 않아 늦게·먼저 닿음은 표시하지 않음: "
+            + ", ".join(f"{g['notes']}음 {g['offset_ms']:+d} ms({g['from']}부터 {g['to']} 사이)" for g in tm["offset_groups"]))
+
+
+def timing_line(tm: dict, doubt: list[dict]) -> str:
+    """The one line of the reply: how many of each kind, and the ``short_list``."""
+    from .leadtiming import FLAG_NAMES
+
+    if not tm["measured"]:
+        return tm["reason"]
+    kinds = " · ".join(f"{FLAG_NAMES[f]} {n}" for f, n in tm["by_flag"].items() if n)
+    top = [x for _, x in short_list(doubt)]
+    shift = f"전체 치우침 {tm['constant_offset_ms']:+d} ms는 뺌" if tm["constant_offset_ms"] is not None else no_constant(tm)
+    return (f"일치 중 박자 의심 {tm['agree_doubtful']}음(" + (kinds + "; " if kinds else "") + shift
+            + (", 찾는 범위 끝이라 믿기 어려움" if tm["at_search_edge"] else "") + ")"
+            + (": " + ", ".join(f"{x['pos']} {flag_text(x)}" for x in top) + (" …" if len(doubt) > len(top) else "")
+               if doubt else ""))
+
+
 def summarise(rows: list[dict], sections: list[dict]) -> dict:
     def cnt(xs):
         c = {v: 0 for v in VERDICTS}
@@ -771,7 +903,8 @@ def summarise(rows: list[dict], sections: list[dict]) -> dict:
         xs = [x for x in rows if s["from_measure"] <= x["measure"] <= s["to_measure"]]
         secs.append({"name": s["name"], "from_measure": s["from_measure"], "to_measure": s["to_measure"], **cnt(xs),
                      "wrong_at": [x["pos"] for x in xs if x["verdict"] == "wrong"],
-                     "uncertain_at": [x["pos"] for x in xs if x["verdict"] == "uncertain"]})
+                     "uncertain_at": [x["pos"] for x in xs if x["verdict"] == "uncertain"],
+                     "doubtful_at": [x["pos"] for x in sorted(doubtful_rows(xs), key=lambda x: x["index"])]})
     return {"counts": cnt(rows), "sections": secs}
 
 
@@ -785,16 +918,38 @@ def auto_sections(rows: list[dict]) -> list[dict]:
 
 def markdown(doc: dict) -> str:
     c = doc["summary"]["counts"]
+    tm, doubt = doc["summary"]["timing"], doc["doubtful"]
     lines = [f"# 리드 음 대조 (lead_check)", "",
              f"원곡: `{Path(doc['inputs']['original_audio']).name}` ({doc['inputs']['source']}), "
-             f"음 {c['notes']}개: **일치 {c['agree']} · 틀림 {c['wrong']} · 보류 {c['uncertain']}** "
+             f"음 {c['notes']}개: **일치 {c['agree']}"
+             + (f"(그중 박자 의심 {tm['agree_doubtful']})" if tm["measured"] else "")
+             + f" · 틀림 {c['wrong']} · 보류 {c['uncertain']}** "
              f"(음이름만 비교, 옥타브 무시). {doc['timing_sec']['total']:.1f}초 걸림.", "",
              "> 숫자로 잰 것이고 귀로 들은 것이 아니다. '틀림'은 원곡의 같은 시각에 다른 음이 뚜렷하다는 뜻이다.", ""]
-    lines += [f"- 경고: {w}" for w in doc.get("warnings") or []] + ([""] if doc.get("warnings") else [])
+    warns = [*(doc.get("warnings") or []), *([doc["stereo"]["warning"]] if doc.get("stereo") else [])]
+    lines += [f"- 경고: {w}" for w in warns] + ([""] if warns else [])
     lines += ["## 구간별", "", "| 구간 | 마디 | 음 | 일치 | 틀림 | 보류 | 틀린 자리 |", "|---|---|---:|---:|---:|---:|---|"]
     for s in doc["summary"]["sections"]:
         lines.append(f"| {s['name']} | {s['from_measure']}–{s['to_measure']} | {s['notes']} | {s['agree']} | "
                      f"{s['wrong']} | {s['uncertain']} | {', '.join(s['wrong_at'])} |")
+    lines += ["", "## 박자가 의심스러운 음", ""]
+    if not tm["measured"]:
+        lines.append(tm["reason"] + ".")
+    else:
+        lim = tm["limit_ms"]
+        lost = [p for p in tm["not_measured_at"] if p not in tm["outside_recording_at"]]
+        lines += [f"음높이는 맞지만 목소리와 박자가 어긋나는 음 {len(doubt)}개다. 들어 볼 곳이고, 고치라는 뜻이 아니다. "
+                  + (f"곡 전체의 치우침 {tm['constant_offset_ms']:+d} ms(+ = 목소리가 늦음)는 빼고 쟀다. "
+                     if tm["constant_offset_ms"] is not None else
+                     no_constant(tm) + ". 음마다의 시각은 시간 지도 그대로 잰 값이다. 시간 지도(align)가 이 자리들에서 맞는지 먼저 본다. ")
+                  + f"표시하는 기준은 시작 {lim['start']} ms(16분음표 절반), 끝은 다른 음으로 옮겼으면 {lim['end_to_other_pitch']} ms, 소리가 꺼졌으면 "
+                  f"{lim['end_to_silence']} ms다." + (f" 일치한 음 가운데 {len(lost)}개는 목소리가 그 음높이에 머문 때를 찾지 "
+                                                   f"못해 재지 못했다. 음높이부터 들어 본다: {', '.join(lost)}." if lost else "")
+                  + (f" {len(tm['outside_recording_at'])}개는 녹음 밖에 걸려 재지 못했다: {', '.join(tm['outside_recording_at'])}."
+                     if tm["outside_recording_at"] else "")]
+        if tm["at_search_edge"]:
+            lines += ["", "치우침이 찾는 범위 끝에 닿아 이 표는 믿기 어렵다. 시간 지도를 먼저 고친다."]
+        lines += doubtful_table(doubt)
     lines += ["", "## 음마다", "", "| # | 위치 | 원곡 초 | 우리 음 | 원곡에서 들린 음 | 판정 | 확신 | 이유 |",
               "|---:|---|---:|---|---|---|---:|---|"]
     names = {"agree": "일치", "wrong": "**틀림**", "uncertain": "보류"}
@@ -813,8 +968,7 @@ def run_lead_check(original: Path, notes: list[dict], tmap, source: str, side_k:
 
     t_start = time.perf_counter()
     pr = {**DEFAULT_PARAMS, **(params or {})}
-    starts = np.array([float(tmap.sec(n["tick"])) for n in notes])
-    ends = np.array([float(tmap.sec(n["tick"] + n["len"])) for n in notes])
+    starts, ends = np.array([tmap.span(n["tick"], n["len"]) for n in notes]).T
     info = io.probe(original)
     if ends.max() <= 0 or starts.min() >= info["duration_sec"]:
         raise EarError("BAD_ARGUMENT", "음들의 원곡 시각이 오디오 밖입니다(시간 지도를 확인).",
@@ -900,6 +1054,15 @@ def run_lead_check(original: Path, notes: list[dict], tmap, source: str, side_k:
         if transcription is not None else None
     if tr_info is not None:
         tr_info.update({k: v for k, v in transcription.items() if k not in ("notes",)})
+    # the time side: only where one voice can be tracked, that is on a stem
+    if source == "stem":
+        from . import leadtiming
+
+        times, time_info = leadtiming.measure(original, notes, tmap, shift)
+        for x, tm in zip(rows, times):
+            x["timing"] = tm
+    else:
+        time_info = None
     secs = sections or auto_sections(rows)
     summ = summarise(rows, secs)
     outside = int(np.sum((starts < 0) | (starts >= info["duration_sec"])))
@@ -926,17 +1089,20 @@ def run_lead_check(original: Path, notes: list[dict], tmap, source: str, side_k:
                          "도구가 고칠 수 있는 것보다 더 틀렸을 수 있다 — align으로 다시 맞추거나 first_downbeat_sec를 고쳐 다시 본다")
     if tr_info is not None and tr_info["notes_with_transcription"] == 0:
         warns.append("transcription의 음이 악보 리드 음과 하나도 겹치지 않는다(파일·시간 지도를 확인)")
-    return {"notes": rows, "summary": {**summ, "sections_auto": not sections, "transcription": tr_info},
+    return {"notes": rows, "summary": {**summ, "sections_auto": not sections, "transcription": tr_info,
+                                         "timing": timing_summary(rows, time_info)},
             "warnings": warns,
             "wrong": [{k: x[k] for k in ("index", "pos", "sec", "name", "heard_note", "confidence", "heard_confidence",
                                          "heard_alternatives", "reasons", "time_offset_ms")}
                       for x in rows if x["verdict"] == "wrong"],
             "uncertain": [{k: x[k] for k in ("index", "pos", "sec", "name", "heard_note", "reasons")}
                           for x in rows if x["verdict"] == "uncertain"],
+            "doubtful": doubtful_rows(rows),
             "analysis": {"mode_used": mode, "side_k": side_k if mode == "mix" else None,
                          "side_k_fit_scores": k_scores, "sr": SR, "n_fft": NFFT,
                          "hop": sp["hop"], "pitch_grid_bins_per_semitone": BPS, "range_low": lo_, "range_high": hi_,
                          "octave_shift": shift, "octave_shift_scores": by_shift, "time_offset": offset_info,
+                         "timing": time_info,
                          "octave_shift_meaning": "original lead = score pitch + this many semitones (centre of the "
                                                  "octave window that is judged)",
                          "tuning_cents": r(100 * tuning, 1), "ridge_tuning_cents": r(100 * sp["ridge_tuning"], 1),

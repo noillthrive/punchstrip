@@ -31,6 +31,8 @@ import mabibridge.engine.NoteView;
  * @param pitchCompareSkipped 음높이 비교를 하지 않은 악보 트랙(고정음·음높이 없음·효과음 악기, sounding일 때).
  *                      타악기 트랙(D·P·M)은 비교 방식과 무관하게 kind "drum"으로 넣는다
  * @param soundingWarnings 무음 구간에 적힌 음(silent_note), 구간 악기의 두 세트를 섞어 쓴 트랙(timbre_mix)
+ * @param measureOffsetByTrack 매핑 항목마다 마디 차가 다를 때만: 검사한 악보 트랙 → 그 트랙에 쓴 마디 차(멜로디·화음·겹침·교차·음역 모두).
+ *                      그때 measureOffsetUsed·scoreRange·scoreMeasure는 값을 적지 않은 트랙의 마디 차 0 기준이다. 하나면 null
  * @param text          사람이 읽는 한국어 요약 문단
  */
 public record CompareReport(List<Integer> range, Map<String, MappingView> mappingUsed, List<Integer> chordsFrom,
@@ -38,7 +40,7 @@ public record CompareReport(List<Integer> range, Map<String, MappingView> mappin
 		List<MeasureDetail> measures, List<RangeCheck> rangeChecks, List<CharsTrack> chars, List<String> notesSkipped,
 		String pitchMode, int measureOffsetUsed, boolean measureOffsetAuto, Map<String, Integer> measureOffsetScores,
 		List<Integer> scoreRange, boolean octaveTolerant, List<PitchSkip> pitchCompareSkipped,
-		List<SoundingWarning> soundingWarnings, String text) {
+		List<SoundingWarning> soundingWarnings, Map<String, Integer> measureOffsetByTrack, String text) {
 
 	/**
 	 * 대응표 한 줄. chordsFrom은 번호 목록 또는 문자열 "all". matchParts는 "melody" 또는 "any".
@@ -95,6 +97,11 @@ public record CompareReport(List<Integer> range, Map<String, MappingView> mappin
 				int crossings, int rangeViolations, CharsOver charsOver, int ignoredZeroLength, int chordIgnoredZeroLength) {
 			this(melody, chordBeats, chordMissingBeats, chordExtraBeats, overlaps, crossings, rangeViolations, charsOver,
 					ignoredZeroLength, chordIgnoredZeroLength, 0, null);
+		}
+
+		Summary withSilentNotes(int n) {
+			return new Summary(melody, chordBeats, chordMissingBeats, chordExtraBeats, overlaps, crossings,
+					rangeViolations, charsOver, ignoredZeroLength, chordIgnoredZeroLength, n, union);
 		}
 
 		Summary withUnion(Union u) {
@@ -156,7 +163,7 @@ public record CompareReport(List<Integer> range, Map<String, MappingView> mappin
 	 * 멜로디를 비교한 악보 트랙 하나의 합계.
 	 *
 	 * @param refNotes    센 참조 음 수(길이 0 음은 빼고)
-	 * @param scoreNotes  범위 안 악보 멜로디 파트 음 수
+	 * @param scoreNotes  범위 안 악보 멜로디 파트 음 수(소리 나지 않아 비교에서 뺀 음은 세지 않음)
 	 * @param wrongOctave wrong 중 음이름은 같고 옥타브만 다른 것의 수(정보)
 	 * @param matchParts  "melody"(멜로디 파트만) 또는 "any"(모든 파트와 짝)
 	 * @param ignoredZeroLength 짝짓기에서 뺀 원곡의 길이 0 음 수

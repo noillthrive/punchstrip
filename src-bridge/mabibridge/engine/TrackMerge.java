@@ -94,7 +94,9 @@ public final class TrackMerge {
 	}
 
 	static Result run(Project p, List<Integer> tracksArg, Integer targetArg, String strategyArg, List<OrderEntry> order,
-			String rank, String songRule, boolean dryRun, Integer maxLen, boolean keepSources) {
+			Project.WriteOptions options, boolean dryRun, Integer maxLen, boolean keepSources) {
+		String rank = options.rank();
+		String songRule = options.songRule();
 		String strategy = strategy(strategyArg);
 		if (tracksArg == null || tracksArg.size() < 2) {
 			throw new EngineException(BAD_ARGUMENT, "tracks는 트랙 번호 2개 이상", details("tracks", tracksArg));
@@ -248,17 +250,23 @@ public final class TrackMerge {
 			}
 		}
 		removed.sort(null);
-		Snapshots.SnapshotInfo snap = null;
-		byte[] state = null;
-		boolean dirtyBefore = p.dirty();
-		Map<Integer, String> rulesBefore = p.trackRulesCopy();
-		if (dryRun) {
-			state = p.state();
-		} else {
-			snap = p.engine().snapshots().snapshot(p.score(), "auto: score_merge_tracks " + tracks + " → " + target + " "
-					+ strategy);
-		}
-		p.mutate(() -> {
+		// a dry run is undone by Project.dryRun around this method
+		String label = dryRun ? null : "auto: score_merge_tracks " + tracks + " → " + target + " " + strategy;
+		int before = p.trackCount();
+		int resultTrack = renumber(target, removed);
+		java.util.function.IntFunction<List<Integer>> origin = n -> {
+			if (n == resultTrack) {
+				return tracks;
+			}
+			for (int o = 1; o <= before; o++) {
+				if (renumber(o, removed) == n) {
+					return List.of(o);
+				}
+			}
+			return List.of();
+		};
+		Project.Write write = new Project.Write(() -> label, false, false, origin, () -> p.remapTrackRules(n -> renumber(n, removed)));
+		Project.Written done = p.writeNotes(new FinishedGuard(p, tracks, options), write, () -> {
 			MMLTrack t = p.score().getTrack(target - 1);
 			for (int i = 0; i < VOICES; i++) {
 				List<MMLNoteEvent> dst = t.getMMLEventAtIndex(i).getMMLNoteEventList();
@@ -271,16 +279,15 @@ public final class TrackMerge {
 				p.score().removeTrack(removed.get(k) - 1);
 			}
 		});
+		Snapshots.SnapshotInfo snap = done.snapshot();
+		warnings.addAll(done.cut());
 		Map<String, Integer> renumbered = new LinkedHashMap<>();
-		int before = p.trackCount() + removed.size();
 		for (int n = 1; n <= before; n++) {
 			int nn = renumber(n, removed);
 			if (nn != n) {
 				renumbered.put(String.valueOf(n), nn == 0 ? null : nn);
 			}
 		}
-		p.remapTrackRules(n -> renumber(n, removed));
-		int resultTrack = renumber(target, removed);
 		MMLTrack rt = p.trackRef(resultTrack);
 		CharLimits.Evaluation ev = p.rankCheck(resultTrack, rank, songRule);
 		Map<String, PartOut> parts = new LinkedHashMap<>();
@@ -310,16 +317,10 @@ public final class TrackMerge {
 		if (inst != null && !inst.allowsPart(Part.CHORD1)) {
 			warnings.add("악기 " + program + "(" + inst.name() + ", 타입 " + inst.type() + ")는 화음 파트를 쓰지 않음");
 		}
-		Result r = new Result(true, dryRun, strategy, tracks, target, resultTrack, rt.getTrackName(), program,
+		return new Result(true, dryRun, strategy, tracks, target, resultTrack, rt.getTrackName(), program,
 				inst == null ? null : inst.name(), sources, parts, ev.fits(), ev.over(), ev, mapping, notesIn, notesOut,
 				dropped.size(), droppedBy, droppedList, dup[0], capped, gaps, maxLen, keepSources, removed, renumbered,
 				snap == null ? null : snap.id(), snap, warnings);
-		if (dryRun) {
-			p.restoreState(state);
-			p.setDirty(dirtyBefore);
-			p.setTrackRules(rulesBefore);
-		}
-		return r;
 	}
 
 	/** New number of track n after removing {@code removed} (sorted); 0 if n itself was removed. */

@@ -1,8 +1,8 @@
 """Lead transcription from a stem with the octave decided by harmonic evidence (``stem_melody_notes``,
 ``method: "ridge"``).
 
-For instrumental solos (a synth or guitar lead in an Other / Guitar stem) where the plain salience method put some
-notes an octave low and turned accompaniment bleed into notes. Rules only:
+For instrumental solos (a synth or guitar lead in an Other / Guitar stem) where the plain salience method can put
+notes an octave low and turn accompaniment bleed into notes. Rules only:
 
 1. Pitch line: the ``salience`` frame track and note cutting of ``stem_melody_notes`` (CQT harmonic salience, Viterbi
    with octave-leap cost, cuts at pitch changes and onsets) give raw notes with their seconds.
@@ -12,12 +12,12 @@ notes an octave low and turned accompaniment bleed into notes. Rules only:
    harmonics 1, 3, 5, 7, even = at 2, 4, 6, 8. A sub-octave candidate has empty odd harmonics (they fall between the
    real partials); the real fundamental and the octaves above it have both, so a candidate **passes** when
    odd / even >= ``odd_even_min`` (0.6) and its harmonic level (odd + even) is >= 0.5 of the best candidate's.
-3. Register: the duration-weighted median pitch of the first-pass notes with confidence >= 0.6. Among the passing
-   candidates the one nearest to the register wins (a real tone an octave below the lead — accompaniment bleed — also
-   passes, so "lowest passing" would pick the bleed). ``octave_ambiguous`` when another candidate passes and is
-   nearer to the register than 7 semitones, or none passes.
-4. Bleed: a note >= 10 semitones from the register with no passing candidate near it is bleed when the previous note's
-   pitch still sounds through it (its excess >= 0.6 of its own level: the lead is holding) -> the previous note is
+3. Register: the duration-weighted 70th percentile of the pitch of the first-pass notes with confidence >= 0.6.
+   Among the passing candidates the one nearest to the register wins (a real tone an octave below the lead —
+   accompaniment bleed — also passes, so "lowest passing" would pick the bleed). ``octave_ambiguous`` when another
+   candidate passes and is nearer to the register than 7 semitones, or none passes.
+4. Bleed: a note 9 or more semitones below the register with no passing candidate near it is bleed when the previous
+   note's pitch still sounds through it (its excess >= 0.6 of its own level: the lead is holding) -> the previous note is
    extended; or when its harmonic level is below 0.4 of the median note -> dropped (``dropped_bleed``).
 5. Grid: onsets and ends to the grid (16th = 24 ticks, 32nd = 12; ``triplets`` = the nearer of the 16th and the
    eighth-triplet grid, 24 / 32 ticks), one line, same-pitch neighbours merged unless a spectral-flux onset of the stem

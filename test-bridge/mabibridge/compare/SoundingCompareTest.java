@@ -186,7 +186,10 @@ public class SoundingCompareTest {
 		for (Map.Entry<String, Integer> e : r.measureOffsetScores().entrySet()) {
 			assertTrue(e.toString(), e.getValue() <= best);
 		}
-		assertFalse(r.measureOffsetScores().containsKey("-1")); // 참조 1마디 − 1 < 1
+		assertTrue(r.measureOffsetScores().containsKey("-1")); // 참조 2마디 ↔ 악보 1마디부터 센다
+		assertFalse(r.measureOffsetScores().containsKey("-2")); // 참조 1~2마디가 모두 악보 시작 전
+		assertTrue(String.valueOf(r.notesSkipped()), r.notesSkipped().stream()
+				.anyMatch(s -> s.contains("시험하지 않은 마디 차") && s.contains("-4") && s.contains("-2")));
 		assertEquals(8, r.summary().melody().matched());
 		assertTrue(r.text(), r.text().contains("auto로 찾음"));
 		// 매핑 없이(제안 방식으로 점수)

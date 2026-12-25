@@ -8,8 +8,9 @@ Used by ``lead_check`` and ``vocal_agreement``. Notes come from a file the calle
 - a list of such responses (several tracks), or ``{"tracks": [<response>, ...]}``.
 
 A note needs ``tick`` and ``len`` (ticks) and ``pitch``; ``sounding_pitch`` is used when present and
-``pitch_mode`` is "sounding" (default; notes marked ``silent: true`` are skipped). ``vel`` is optional (needed only
-for the ``velocities`` filter). Overlapping notes are allowed (the lead may be split over two tracks).
+``pitch_mode`` is "sounding" (default). ``vel`` is optional (needed for the ``velocities`` filter). A note that makes no
+sound - ``vel`` 0 (the end padding of a finished score, a spacer) or marked ``silent: true`` - is never judged: it is left
+out and counted in ``skipped.silent``. Overlapping notes are allowed (the lead may be split over two tracks).
 
 Time map (one of):
 
@@ -17,7 +18,8 @@ Time map (one of):
   tool measure ``measure_offset`` starts at ``first_downbeat_sec`` of the original, one constant tempo;
 - ``render_meta`` + ``align_json``: the score tick of each render measure (meta ``measures[].tick``) and its
   original-time beats from the align result (``measures[].beats_orig``, ``orig_end_sec``), piecewise linear between
-  beats (so a path or segment mapping of ``align`` is followed), linear extrapolation outside.
+  beats (so a path mapping of ``align`` is followed), linear extrapolation outside. An align made with ``segments`` is
+  several such maps (``align.map_pieces``): at a cut the recording jumps, and a note belongs to the piece it starts in.
 """
 from __future__ import annotations
 
@@ -76,7 +78,7 @@ def load_notes(path: Path, arg: str = "notes_json", pitch_mode: str = "sounding"
             ln = int(n["len"])
         except (KeyError, TypeError, ValueError):
             raise EarError("BAD_ARGUMENT", f"음 {i}에 tick/len이 없습니다.", {"arg": arg, "index": i})
-        if n.get("silent") is True:
+        if n.get("silent") is True or n.get("vel") == 0:
             skipped["silent"] += 1
             continue
         p = n.get("sounding_pitch") if pitch_mode == "sounding" and n.get("sounding_pitch") is not None else n.get("pitch")
@@ -95,48 +97,86 @@ def load_notes(path: Path, arg: str = "notes_json", pitch_mode: str = "sounding"
                     "written_pos": n.get("pos")})
     out.sort(key=lambda x: (x["tick"], x["pitch"]))
     if not out:
-        raise EarError("BAD_ARGUMENT", "고른 조건에 맞는 음이 없습니다(velocities·범위·pitch_mode를 확인).",
+        raise EarError("BAD_ARGUMENT", "고른 조건에 맞는 음이 없습니다(velocities·범위·pitch_mode를 확인)."
+                       + (f" 소리 없는 음 {skipped['silent']}개는 판정하지 않습니다." if skipped["silent"] else ""),
                        {"arg": arg, "skipped": skipped})
     return out, {"notes_in_file": len(rows), "notes_used": len(out), "skipped": skipped, "pitch_mode": pitch_mode,
                  "velocities": None if vset is None else sorted(vset), "tick_shift": int(tick_shift)}
 
 
 class TickMap:
-    """Score tick -> original seconds, and tick -> (pos, measure)."""
+    """Score tick -> original seconds, and tick -> (pos, measure). One continuous map, or several pieces (align.Piece with
+    x = ticks) when the align result has segments: the recording jumps where a piece starts."""
 
-    def __init__(self, knots_tick, knots_sec, measures: list[tuple[int, int, int, int]], kind: str, info: dict):
-        import numpy as np
-
-        self.kt = np.asarray(knots_tick, dtype=float)
-        self.ks = np.asarray(knots_sec, dtype=float)
+    def __init__(self, pieces: list, measures: list[tuple[int, int, int, int]], kind: str, info: dict):
+        self.pieces = pieces
         self.measures = measures  # (measure, tick0, tpm, beat_ticks) sorted
         self.kind = kind
         self.info = info
+        self.align = None  # the align result it was made from (its doubts are passed on by the tools)
 
     def sec(self, tick):
-        import numpy as np
+        """Original second at which something that starts at this tick starts (at a cut: the piece that begins there)."""
+        from .align import pieces_orig
 
-        t = np.asarray(tick, dtype=float)
-        v = np.interp(t, self.kt, self.ks)
-        if self.kt.size >= 2:
-            s0 = (self.ks[1] - self.ks[0]) / (self.kt[1] - self.kt[0])
-            s1 = (self.ks[-1] - self.ks[-2]) / (self.kt[-1] - self.kt[-2])
-            v = np.where(t < self.kt[0], self.ks[0] + (t - self.kt[0]) * s0, v)
-            v = np.where(t > self.kt[-1], self.ks[-1] + (t - self.kt[-1]) * s1, v)
-        return v
+        return pieces_orig(self.pieces, tick)
 
-    def tick(self, sec):
-        """Inverse map (seconds -> tick), monotone knots assumed."""
-        import numpy as np
+    def span(self, tick: int, length: int) -> tuple[float, float]:
+        """(start, end) of a note in the recording. A note held over a cut ends at the cut: what follows there in the
+        recording is other music."""
+        from .align import piece_at, piece_orig
 
-        s = np.asarray(sec, dtype=float)
-        v = np.interp(s, self.ks, self.kt)
-        if self.kt.size >= 2:
-            s0 = (self.kt[1] - self.kt[0]) / (self.ks[1] - self.ks[0])
-            s1 = (self.kt[-1] - self.kt[-2]) / (self.ks[-1] - self.ks[-2])
-            v = np.where(s < self.ks[0], self.kt[0] + (s - self.ks[0]) * s0, v)
-            v = np.where(s > self.ks[-1], self.kt[-1] + (s - self.ks[-1]) * s1, v)
-        return v
+        k = int(piece_at(self.pieces, tick))
+        t0, end = float(piece_orig(self.pieces[k], tick)), tick + length
+        while k + 1 < len(self.pieces) and end > self.pieces[k + 1].x[0] and self.pieces[k + 1].linked:
+            k += 1
+        if k + 1 < len(self.pieces):
+            end = min(end, self.pieces[k + 1].x[0])
+        return t0, float(piece_orig(self.pieces[k], end))
+
+    def part(self, tick: int) -> int:
+        """Number of real cuts before this tick: two notes with the same number are in unbroken music."""
+        from .align import piece_at
+
+        return self._part_of(int(piece_at(self.pieces, tick)))
+
+    def _part_of(self, i: int) -> int:
+        return sum(not p.linked for p in self.pieces[1:i + 1])
+
+    def ticks(self, sec: float, early: float) -> tuple[list[tuple[float, int]], list[tuple[float, int]], bool]:
+        """Inverse map (align.places), each place as (tick, part). First the places at which the score plays this moment
+        of the recording: none when the arrangement leaves it out, two when it uses the passage twice. Then the starts of
+        later passages whose first note this could be, sung up to ``early`` ticks ahead. Last, whether the arrangement
+        leaves the recording (``leaves``) at one of the first places."""
+        from .align import places
+
+        ps = self.pieces
+        main, near = places(ps, float(sec), early)
+        whole = all(p.linked for p in ps[1:])
+        at = lambda i, x: (x if whole else max(x, ps[i].x[0]), self._part_of(i))  # noqa: E731
+        first = [at(i, x) for i, x in main]
+        return first, [at(i, x) for i, x in near], any(self.leaves(k, early) for k, _ in first)
+
+    def leaves(self, tick: float, early: float) -> bool:
+        """Whether the arrangement leaves the recording within ``early`` ticks after this tick (a cut, or the end of a map
+        with cuts): what is sung there may already belong to the music that is left out."""
+        from .align import broken_after, piece_at
+
+        i = int(piece_at(self.pieces, tick))
+        return bool(tick >= self.pieces[i].x[-1] - early and broken_after(self.pieces, i))
+
+    def sung_at(self, on: float, off: float, early: float) -> list[tuple[float, int, bool]]:
+        """Where the score plays a note sung from ``on`` to ``off``: (tick, part, leaves), one entry per passage that plays
+        it, each to be judged by its own notes.
+
+        A note that starts up to ``early`` ticks ahead of a passage is that passage's first note when it sounds mostly after
+        the start. Then every passage that starts there plays it, and so does one that runs on through that moment, but not
+        one that ends there. Which passage plays the note is decided by the times alone, never by which one has it."""
+        at, near, _ = self.ticks(on, early)
+        first = [q for q in near if on + off > 2 * float(self.sec(q[0]))]
+        if first:
+            at = [q for q in at if not self.leaves(q[0], early)] + first
+        return [(k, part, not near and self.leaves(k, early)) for k, part in at]
 
     def _measure_row(self, tick: int):
         rows = self.measures
@@ -169,10 +209,14 @@ def grid_map(bpm: float, first: float, num: int, den: int, measure_offset: int) 
     beat_ticks = 4 * TPQ // den
     tpm = num * beat_ticks
     tick0 = (measure_offset - 1) * tpm
+    import numpy as np
+
+    from .align import Piece
+
     q = 60.0 / bpm
-    kt = [tick0, tick0 + 1000 * tpm]
-    ks = [first, first + 1000 * tpm / TPQ * q]
-    return TickMap(kt, ks, [(measure_offset, tick0, tpm, beat_ticks)], "grid",
+    line = Piece(np.array([tick0, tick0 + 1000 * tpm], dtype=float),
+                 np.array([first, first + 1000 * tpm / TPQ * q], dtype=float), 0.0)
+    return TickMap([line], [(measure_offset, tick0, tpm, beat_ticks)], "grid",
                    {"bpm": bpm, "first_downbeat_sec": first, "time_signature": f"{num}/{den}",
                     "measure_offset": measure_offset})
 
@@ -187,48 +231,100 @@ def _sig_ticks(sig: str | None) -> tuple[int, int]:
         return 4 * TPQ, TPQ
 
 
+def tempo_events(meta: dict) -> list[tuple[int, float]]:
+    """The usable entries of a render meta's tempo_map, in order: (tick, bpm)."""
+    return sorted((int(x["tick"]), float(x["bpm"])) for x in meta.get("tempo_map") or []
+                  if isinstance(x, dict) and all(isinstance(x.get(k), (int, float)) and not isinstance(x[k], bool) for k in ("tick", "bpm"))
+                  and x["bpm"] > 0)
+
+
+def score_line(bars: list[dict], events: list[tuple[int, float]], from_tick: int | None = None):
+    """The render's clock as a broken line (score ticks, render seconds), both arrays rising.
+
+    bars: {tick, end_tick, start_sec, end_sec, beats (seconds), sig}, in score order. The knots are the bar lines, the beats and
+    every tempo change in between: a tempo that changes inside a bar and comes out even at the bar line does not show at the bar
+    lines. The tempo map only divides the time between two knots the bar table gives; from_tick before the first bar (a render
+    that starts in the middle) is counted back with it, and is left out when there is no tempo map.
+    """
+    import numpy as np
+
+    known: dict[int, float] = {}
+    for b in bars:
+        beats, length = b.get("beats") or [], b["end_tick"] - b["tick"]
+        unit = next((u for u in (_sig_ticks(b.get("sig"))[1], TPQ) if len(beats) > 1 and -(-length // u) == len(beats)), None)
+        known[b["tick"]] = float(b["start_sec"])
+        if unit:
+            known.update({b["tick"] + k * unit: float(s) for k, s in enumerate(beats) if k})
+        known[b["end_tick"]] = float(b["end_sec"])
+    t = np.array(sorted(known), dtype=float)
+    s = np.maximum.accumulate([known[int(k)] for k in t])
+    if not events:
+        return t, s
+    at, bpm = (np.array(z, dtype=float) for z in zip(*events))
+    lo = t[0] if from_tick is None else min(float(from_tick), t[0])
+    knots = np.unique([lo, *t, *at[(at > lo) & (at < t[-1])]])
+    # quarters / bpm grows with time by the tempo map; between two known knots the known seconds are divided in its proportion
+    edge = np.unique([lo, *at[at > lo], max(t[-1], at[-1]) + 1.0])
+    pace = 1.0 / bpm[np.clip(np.searchsorted(at, edge[:-1], side="right") - 1, 0, None)]
+    clock = lambda k: np.interp(k, edge, np.concatenate([[0.0], np.cumsum(np.diff(edge) * pace)]))  # noqa: E731
+    sec = np.interp(clock(knots), clock(t), s)
+    return knots, np.where(knots < t[0], s[0] - (clock(t[0]) - clock(knots)) / TPQ * 60.0, sec)
+
+
 def meta_align_map(meta_path: Path, align_path: Path) -> TickMap:
+    import numpy as np
+
+    from .align import KNOT_TOL, Piece, map_pieces, repair_loaded
+
     raw = io.read_json(meta_path, "render_meta")
     if raw.get("schema") != io.META_SCHEMA:
         raise EarError("META_INVALID", f"메타 스키마가 '{io.META_SCHEMA}'가 아닙니다.", {"path": str(meta_path)})
     al = io.read_json(align_path, "align_json")
     if not isinstance(al.get("measures"), list) or not al["measures"]:
         raise EarError("BAD_ARGUMENT", "align_json에 measures가 없습니다.", {"path": str(align_path)})
+    al = repair_loaded(al)
     am = {m["measure"]: m for m in al["measures"] if isinstance(m, dict) and "measure" in m}
-    kt, ks, rows = [], [], []
-    for m in raw.get("measures") or []:
-        if not isinstance(m, dict) or "tick" not in m or m.get("measure") not in am:
-            continue
+    ms = [m for m in raw.get("measures") or [] if isinstance(m, dict) and "tick" in m and m.get("measure") in am]
+    ms.sort(key=lambda m: int(m["tick"]))
+    rows, table, rt, tt = [], [], [], []  # rt -> tt: render seconds of the align table -> score ticks
+    events = tempo_events(raw)
+    for i, m in enumerate(ms):
         tpm, bt = _sig_ticks(m.get("sig"))
-        a = am[m["measure"]]
-        bo = [float(x) for x in (a.get("beats_orig") or [a["orig_start_sec"]])]
-        t0 = int(m["tick"])
-        for k, s in enumerate(bo):
-            kt.append(t0 + k * bt)
-            ks.append(s)
-        kt.append(t0 + tpm)
-        ks.append(float(a["orig_end_sec"]))
+        t0, a = int(m["tick"]), dict(am[m["measure"]])
+        t1 = t0 + tpm
+        if i + 1 < len(ms) and ms[i + 1]["measure"] == m["measure"] + 1:
+            t1 = int(ms[i + 1]["tick"])
+        a["render_start_sec"] = r0 = float(a.get("render_start_sec", m["start_sec"]))
+        a["render_end_sec"] = r1 = float(a.get("render_end_sec", m["end_sec"]))
+        a["beats_orig"] = a.get("beats_orig") or [a["orig_start_sec"]]
+        # the render's own clock inside this bar, laid between the bar lines of the align table
+        lt, ls = score_line([{**m, "tick": t0, "end_tick": max(t0 + 1, t1), "start_sec": r0, "end_sec": r1, "beats": [
+            r0 + (float(x) - float(m["start_sec"])) * (r1 - r0) / max(1e-9, float(m["end_sec"]) - float(m["start_sec"]))
+            for x in m.get("beats") or []]}], events)
+        if len(a.get("beats_render") or []) != len(a["beats_orig"]):
+            a["beats_render"] = np.interp([t0 + k * bt for k in range(len(a["beats_orig"]))], lt, ls).tolist()
+        table.append(a)
+        clock = {t0 + k * bt: float(x) for k, x in enumerate(a["beats_render"])}
+        clock = {**dict(zip(lt.astype(int).tolist(), ls.tolist())), **clock, t0: r0, t1: r1}
+        ks = sorted(clock)
+        rt += np.maximum.accumulate([clock[k] for k in ks]).tolist()
+        tt += ks
         rows.append((int(m["measure"]), t0, tpm, bt))
-    if len(kt) < 2:
+    if not rows:
         raise EarError("BAD_ARGUMENT", "render_meta와 align_json의 마디가 맞지 않습니다(같은 렌더의 결과인지 확인).",
                        {"render_meta": str(meta_path), "align_json": str(align_path)})
-    pairs = sorted(set(zip(kt, ks)))
-    # keep one second per tick (measure end = next start), monotone
-    import numpy as np
-
-    t_u, s_u = [], []
-    for t, s in pairs:
-        if t_u and t == t_u[-1]:
-            s_u[-1] = 0.5 * (s_u[-1] + s)
-            continue
-        t_u.append(t)
-        s_u.append(s)
-    s_u = list(np.maximum.accumulate(np.asarray(s_u)))
-    rows.sort(key=lambda x: x[1])
-    return TickMap(t_u, s_u, rows, "render_meta+align_json",
+    pieces = []
+    for p in map_pieces({**al, "measures": table}):  # with the render's knots between the beats of the align table
+        x = np.array(rt)
+        x = np.unique([*p.x, *x[np.abs(x[:, None] - p.x[None, :]).min(axis=1) > KNOT_TOL]])
+        x = x[(x >= p.x[0]) & (x <= p.x[-1])]
+        pieces.append(Piece(np.interp(x, rt, tt), np.interp(x, p.x, p.y), p.jump))
+    tmap = TickMap(pieces, rows, "render_meta+align_json",
                    {"render_meta": str(meta_path), "align_json": str(align_path),
                     "mapping_used": al.get("mapping_used"), "offset_sec": al.get("offset_sec"),
                     "tempo_ratio": al.get("tempo_ratio")})
+    tmap.align = al
+    return tmap
 
 
 def build_map(bpm, first_downbeat_sec, time_signature, measure_offset, render_meta, align_json) -> TickMap:

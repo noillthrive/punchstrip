@@ -1,0 +1,6 @@
+# tests (pytest) and the benchmark scorer's matcher
+pytest==9.2.0
+iniconfig==2.3.1
+pluggy==1.7.0
+Pygments==2.21.0
+mir_eval==0.8.2

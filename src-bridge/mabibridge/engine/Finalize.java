@@ -56,8 +56,6 @@ public final class Finalize {
 	public static final int PAD_LEN = 6;
 	/** Room after the passage inside the lead-in (one quarter). */
 	public static final int LEAD_IN_GAP = 96;
-	/** Sounding pitch classes of the passage: B, D, G, E. */
-	static final int[] PITCH_CLASSES = { 11, 2, 7, 4 };
 	static final String[] PITCH_LETTERS = { "B", "D", "G", "E" };
 
 	/** Arguments. rank / songRule null = defaults (rank "1", the track's default rule). */
@@ -210,7 +208,7 @@ public final class Finalize {
 			}
 			if (!evalBefore.get(i).fits()) {
 				warnings.add("already_over: 트랙 " + (i + 1) + " " + evalBefore.get(i).overText() + " — finalize 전부터 한도를 넘음"
-						+ "(머리 마디가 더하는 글자는 그 트랙의 다른 칸 판정에 쓰지 않음)");
+						+ "(이미 넘은 칸에는 더 넣지 않음)");
 			}
 		}
 
@@ -235,10 +233,7 @@ public final class Finalize {
 			chars.add(new TrackChars(n, p.trackRef(n).getTrackName(), ea.songRule(), charMap(b), charMap(a), charMap(d),
 					evalBefore.get(n - 1).fits(), ea.fits(), ea.over()));
 		}
-		if (o.dryRun()) {
-			p.restoreState(state0);
-			p.setDirty(dirty0);
-		} else if (!changed) {
+		if (!changed) { // a dry run is undone by Project.dryRun around this method
 			p.setDirty(dirty0);
 		}
 		String text = text(o.dryRun(), changed, sig, pad);
@@ -383,13 +378,13 @@ public final class Finalize {
 		return m;
 	}
 
-	/** Slots over the limit that were not over in {@code base} (slot → over_by). */
-	private static Map<String, Integer> newlyOver(CharLimits.Evaluation now, CharLimits.Evaluation base) {
+	/** Slots whose overflow increased from {@code base} (slot → over_by). */
+	static Map<String, Integer> increasedOverflow(CharLimits.Evaluation now, CharLimits.Evaluation base) {
 		Map<String, Integer> m = new LinkedHashMap<>();
 		for (Map.Entry<String, CharLimits.PartLimit> e : now.parts().entrySet()) {
 			int ob = e.getValue().overBy();
 			int was = base == null ? 0 : base.parts().get(e.getKey()).overBy();
-			if (ob > 0 && was == 0) {
+			if (ob > was) {
 				m.put(e.getKey(), ob);
 			}
 		}
@@ -405,7 +400,7 @@ public final class Finalize {
 		Project p = c.p;
 		MMLScore score = c.score();
 		// existing passage
-		List<Map<String, Object>> own = ownSignatures(c);
+		List<Map<String, Object>> own = ownSignatures(p);
 		if (!own.isEmpty()) {
 			java.util.Set<Integer> with = new java.util.TreeSet<>();
 			for (Map<String, Object> m : own) {
@@ -434,7 +429,7 @@ public final class Finalize {
 							null));
 				}
 			}
-			String why = "이 도구의 시그니처가 이미 1마디에 있음 — 다시 넣지 않음"
+			String why = "이 도구의 시그니처가 이미 곡 앞부분에 있음 — 다시 넣지 않음"
 					+ (missing.isEmpty() ? "" : ". 시그니처가 없는 트랙: " + String.join(", ", missing));
 			return new Signature("already_present", why, null, null, null, null, null, null, null, List.of(), own, tracks);
 		}
@@ -463,7 +458,7 @@ public final class Finalize {
 		// shift
 		byte[] pre = p.state();
 		p.mutate(() -> insertLeadIn(score, n));
-		// 1. the lead-in rest alone must fit (every slot that fitted before)
+		// 1. the lead-in rest alone must fit (including no further growth in overfull slots)
 		List<CharLimits.Evaluation> evalRest = c.allEvals();
 		List<Map<String, Object>> leadOver = overList(evalRest, evalBefore);
 		if (!leadOver.isEmpty()) {
@@ -541,11 +536,11 @@ public final class Finalize {
 		return new Signature(status, null, bpm, u, unitName(u), n, shift, sigText, 8 * u, List.of(), tuning, tracks, bpmDefault, leadInTempo);
 	}
 
-	/** Slots over the limit in {@code now} that fitted in {@code before}: {track, slot, chars, limit, over_by}. */
+	/** Slots whose overflow increased from {@code before} to {@code now}: {track, slot, chars, limit, over_by}. */
 	private static List<Map<String, Object>> overList(List<CharLimits.Evaluation> now, List<CharLimits.Evaluation> before) {
 		List<Map<String, Object>> l = new ArrayList<>();
 		for (int t = 1; t <= now.size(); t++) {
-			for (Map.Entry<String, Integer> e : newlyOver(now.get(t - 1), before.get(t - 1)).entrySet()) {
+			for (Map.Entry<String, Integer> e : increasedOverflow(now.get(t - 1), before.get(t - 1)).entrySet()) {
 				CharLimits.PartLimit pl = now.get(t - 1).parts().get(e.getKey());
 				l.add(details("track", t, "slot", e.getKey(), "chars", pl.chars(), "limit", pl.limit(), "over_by", e.getValue()));
 			}
@@ -582,53 +577,63 @@ public final class Finalize {
 		}
 	}
 
-	/** The tool's own passage at tick 0 (any track, any slot). */
-	private static List<Map<String, Object>> ownSignatures(Ctx c) {
-		List<Map<String, Object>> l = new ArrayList<>();
-		int[] keys = drumKeys();
-		for (int t = 1; t <= c.p.trackCount(); t++) {
-			MMLTrack tr = c.track(t);
+	// Inspect the opening 16 measures and the first onset after any longer silent lead-in.
+	// The tempo or the gap may have been edited since finishing, so treat exact contours as suspect.
+	static int openingSignature(List<MMLNoteEvent> notes, int i, MeasureMap map) {
+		int tick = notes.get(i).getTickOffset();
+		if (Hygiene.signatureNotes(notes, i, tick) == 0) return 0;
+		int bar = map.measureOf(tick);
+		return (i == 0 || bar <= 16) && map.measureStart(bar) == tick ? 4 : 0;
+	}
+
+	private static boolean contour(List<MMLNoteEvent> notes, int first, int prog) {
+		int[] pitches = new int[4];
+		for (int i = 0; i < 4; i++) {
+			var n = notes.get(first + i);
+			if (n.getVelocity() == 0) return false;
+			int key = n.getNote() + 12;
+			pitches[i] = prog == 27 ? key : SoundingPitch.soundingOf(prog, key);
+		}
+		if (prog == 27) {
+			int[] keys = drumKeys();
+			return pitches[0] == keys[0] && pitches[1] == keys[0] && pitches[2] == keys[0] && pitches[3] == keys[1];
+		}
+		int b = pitches[0];
+		return b >= 0 && b % 12 == 11 && pitches[1] == b + 3 && pitches[2] == b + 8
+				&& (pitches[3] == b + 17 || pitches[3] == b + 5);
+	}
+
+	/** Track numbers that carry the opening signature of this tool. */
+	static java.util.Set<Integer> signedTracks(Project p) {
+		var l = new java.util.TreeSet<Integer>();
+		ownSignatures(p).forEach(m -> l.add((Integer) m.get("track")));
+		return l;
+	}
+
+	/** Warning for an edit after which a track that had the opening signature no longer has it. */
+	static String signatureLost(int track) {
+		return "signature_lost: 트랙 " + track + " 곡 앞 시그니처(score_finalize의 합주 조율음)가 지워지거나 바뀌어 더는 시그니처로 읽히지 "
+				+ "않음. 뜻한 것이 아니면 restore로 되돌리고 머리 마디를 뺀 범위에 다시 할 것";
+	}
+
+	static List<Map<String, Object>> ownSignatures(Project p) {
+		var matches = new ArrayList<Map<String, Object>>();
+		var map = p.measureMap();
+		for (int t = 1; t <= p.trackCount(); t++) {
 			for (Part pt : Part.values()) {
-				List<MMLNoteEvent> ns = tr.getMMLEventAtIndex(pt.index()).getMMLNoteEventList();
-				if (ns.size() < 4) {
-					continue;
-				}
-				int u = ns.get(0).getTick();
-				if (u != 12 && u != 24 && u != 48) {
-					continue;
-				}
-				boolean shape = true;
-				for (int i = 0; i < 4; i++) {
-					MMLNoteEvent e = ns.get(i);
-					if (e.getTickOffset() != i * u || e.getTick() != (i == 3 ? 5 * u : u)) {
-						shape = false;
+				var notes = p.trackRef(t).getMMLEventAtIndex(pt.index()).getMMLNoteEventList();
+				for (int i = 0; i + 3 < notes.size(); i++) {
+					var n = notes.get(i);
+					if (i > 0 && n.getTickOffset() >= map.measureStart(17)) break;
+					if (openingSignature(notes, i, map) > 0 && contour(notes, i, p.soundingProgram(t, pt))) {
+						matches.add(details("track", t, "slot", pt.key(), "measure", map.measureOf(n.getTickOffset()),
+								"unit_ticks", n.getTick()));
 						break;
 					}
 				}
-				if (!shape || (ns.size() > 4 && ns.get(4).getTickOffset() < 8 * u)) {
-					continue;
-				}
-				int prog = c.p.soundingProgram(t, pt);
-				boolean match;
-				if (prog == 27) {
-					match = ns.get(0).getNote() + 12 == keys[0] && ns.get(1).getNote() + 12 == keys[0]
-							&& ns.get(2).getNote() + 12 == keys[0] && ns.get(3).getNote() + 12 == keys[1];
-				} else {
-					match = true;
-					for (int i = 0; i < 4; i++) {
-						int s = SoundingPitch.soundingOf(prog, ns.get(i).getNote() + 12);
-						if (s < 0 || Math.floorMod(s, 12) != PITCH_CLASSES[i]) {
-							match = false;
-							break;
-						}
-					}
-				}
-				if (match) {
-					l.add(details("track", t, "slot", pt.key(), "unit_ticks", u));
-				}
 			}
 		}
-		return l;
+		return matches;
 	}
 
 	/** MabiIcco tuning notes (tie chains of 4 or more equal notes) starting at tick 0. */
@@ -810,6 +815,10 @@ public final class Finalize {
 		int[] fv = vels;
 		Map<String, Object> tried = new LinkedHashMap<>();
 		for (Part slot : slots) {
+			if (base.parts().get(slot.key()).overBy() > 0) {
+				tried.put(slot.key(), slot.key() + " 이미 한도 초과");
+				continue;
+			}
 			byte[] before = p.state();
 			int[] cb = TrackCopy.mmlChars(tr);
 			try {
@@ -824,7 +833,7 @@ public final class Finalize {
 				continue;
 			}
 			CharLimits.Evaluation ev = c.eval(t);
-			Map<String, Integer> over = newlyOver(ev, base);
+			Map<String, Integer> over = increasedOverflow(ev, base);
 			if (over.isEmpty()) {
 				int[] ca = TrackCopy.mmlChars(c.track(t));
 				List<Integer> wl = new ArrayList<>();
@@ -919,6 +928,10 @@ public final class Finalize {
 			int bestCost = Integer.MAX_VALUE;
 			Map<String, Object> why = new LinkedHashMap<>();
 			for (Part slot : slots) {
+				if (base.parts().get(slot.key()).overBy() > 0) {
+					why.put(slot.key(), slot.key() + " 이미 한도 초과");
+					continue;
+				}
 				byte[] before = p.state();
 				int[] cb = TrackCopy.mmlChars(tr);
 				try {
@@ -930,7 +943,7 @@ public final class Finalize {
 				}
 				int[] ca = TrackCopy.mmlChars(c.track(t));
 				CharLimits.Evaluation ev = c.eval(t);
-				Map<String, Integer> over = newlyOver(ev, base);
+				Map<String, Integer> over = increasedOverflow(ev, base);
 				int d = ca[slot.index()] - cb[slot.index()];
 				p.restoreState(before);
 				if (!over.isEmpty()) {

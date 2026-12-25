@@ -11,10 +11,10 @@ K-가중(ITU-R BS.1770): 고역 쉘프(약 1.7kHz 위 +4dB) + RLB 고역통과(�
   작은 파트. 기준은 buried_mode 로 고른다.
   - "relative"(기본): 쉬지 않는 파트 수 N 에 따라 -(10*log10(N) + buried_margin_db(기본 12)) dB
     (4파트 -18, 8파트 -21, 13파트 -23). 비슷한 크기의 파트 N개는 각각 믹스보다 약 10*log10(N) dB 작기 때문.
-  - "fixed": 예전 방식, -buried_db(기본 12) dB 고정.
+  - "fixed": 파트 수와 상관없이 -buried_db(기본 12) dB 고정.
   무음높이 파트(드럼 27·북·심벌즈 65~68·type D/M)는 buried_include_unpitched=False(기본)면 경고하지 않는다
   (RMS·rel_mix_db 는 그대로 적고 unpitched: true 로 표시). N 에는 센다(믹스에 들어 있으므로). 실로폰 77(type K)과
-  핸드벨 69~76(type P, 고정음)은 음높이 있는 파트다(예전에는 타악기로 빼서 리드를 덮는 실로폰을 놓쳤다).
+  핸드벨 69~76(type P, 고정음)은 음높이 있는 파트다(타악기로 빼면 리드를 덮는 실로폰을 놓친다).
 - low_crowding(저음 뭉침): 음높이 있는 파트(드럼·타악기·노래 제외)만 세어, 같은 박에서 low_hz(기본 200Hz) 아래
   에너지가 low_min_db(기본 -40dBFS) 이상이고 그중 저음이 가장 센 파트와 low_rel_db(기본 6dB) 안에 드는 파트가
   low_min_parts(기본 3)개 이상
@@ -97,7 +97,7 @@ UNPITCHED_TYPES = {"D", "M"}
 VOCAL_TYPES = {"V", "C"}
 DRUM_PROGRAM = 27
 UNPITCHED_PROGRAMS = {27, 65, 66, 67, 68}
-PERCUSSION_PROGRAMS = range(65, 69)  # 65~68: 음높이 없는 타악기(예전에는 65~76, 핸드벨까지 뺐다)
+PERCUSSION_PROGRAMS = range(65, 69)  # 65~68: 음높이 없는 타악기(핸드벨은 음높이가 있어 넣지 않는다)
 PITCHED_PERCUSSION_PROGRAMS = range(69, 78)  # 핸드벨 69~76(고정음), 실로폰 77(type K)
 MARGIN_BAND = (2.0, 3.5)
 
@@ -193,6 +193,7 @@ def resolve_files(meta: dict, meta_path: Path) -> list[dict]:
     for i, f in enumerate(files):
         if not isinstance(f, dict) or not isinstance(f.get("path"), str):
             raise EarError("META_INVALID", f"files[{i}]에 path가 없습니다.", {"index": i})
+        io.require_local(f["path"], f"files[{i}].path")  # a path read from the meta file: no SMB to a host it names
         p = Path(f["path"])
         if not p.is_absolute():
             p = meta_path.parent / p

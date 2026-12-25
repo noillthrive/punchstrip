@@ -7,7 +7,7 @@ punchstrip에는 MabiIcco의 코드가 들어 있지 않다. 브리지는 **설�
 ## 1. 전제
 
 - JDK 17 이상(64비트). 바이트코드 목표 17, record를 쓰므로 17 이상이 필요하다. Java 21 이상은 시험하지 않았다.
-- Apache Ant 1.10.
+- Apache Ant 1.10. 아래 명령은 `ANT_HOME`(Ant를 푼 폴더)으로 `ant.bat`을 부른다. cmd는 이름만 적은 프로그램을 지금 폴더에서 먼저 찾기 때문이다.
 - 시험(`ant test`)만: JUnit 4.12와 Hamcrest Core 1.3. **들어 있지 않다** — `lib/test/junit-4.12.jar`, `lib/test/hamcrest-core-1.3.jar`로 직접 둔다(받는 곳과 SHA-256은 `lib/test/README.md`). `ant jar`·`ant smoke`·`ant dist`에는 필요 없다.
 - 설치된 MabiIcco의 `app` 폴더(`MabiIcco.jar`, `lib\flatlaf\`, `lib\commons-compress\`가 있는 폴더). 확인한 판: 1.5.12(1.5.11에서도 된다는 사용자 보고가 있다).
 - mabi-ear: Python 3.11(`py` 실행기), `analysis/requirements.txt`(실행), `analysis/requirements-dev.txt`(시험).
@@ -16,17 +16,17 @@ punchstrip에는 MabiIcco의 코드가 들어 있지 않다. 브리지는 **설�
 ## 2. 빌드
 
 ```bat
-ant jar   -Dmabiicco.app=C:\Tools\MabiIcco-1.5.12\app
-ant test  -Dmabiicco.app=C:\Tools\MabiIcco-1.5.12\app
-ant smoke -Dmabiicco.app=C:\Tools\MabiIcco-1.5.12\app
-ant dist  -Dmabiicco.app=C:\Tools\MabiIcco-1.5.12\app
-ant clean
+"%ANT_HOME%\bin\ant.bat" jar   -Dmabiicco.app=C:\Tools\MabiIcco-1.5.12\app
+"%ANT_HOME%\bin\ant.bat" test  -Dmabiicco.app=C:\Tools\MabiIcco-1.5.12\app
+"%ANT_HOME%\bin\ant.bat" smoke -Dmabiicco.app=C:\Tools\MabiIcco-1.5.12\app
+"%ANT_HOME%\bin\ant.bat" dist  -Dmabiicco.app=C:\Tools\MabiIcco-1.5.12\app
+"%ANT_HOME%\bin\ant.bat" clean
 ```
 
 - `-Dmabiicco.app`를 주지 않으면 환경 변수 `MABIICCO_APP`을 쓴다. 둘 다 없거나 그 폴더에 `MabiIcco.jar`·`lib\flatlaf\`·`lib\commons-compress\`가 없으면 빌드가 "MabiIcco is required"로 멈추고 받는 곳을 알려 준다.
-- `jar`: `src-bridge/`를 컴파일해 `build/MabiIccoBridge.jar`(브리지 클래스와 자료 파일 3개 — `sounding_pitch.properties`, `drum27_keys.json`, `signature_home.properties` — 뿐, MabiIcco 엔진 없음)를 만들고 저장소 루트에 사본을 둔다(`bridge\run-bridge.cmd`·`smoke-test.cmd`가 루트의 jar를 쓴다. 릴리스 zip과 같은 배치).
+- `jar`: `src-bridge/`를 컴파일해 `build/MabiIccoBridge.jar`(브리지 클래스와 자료 파일 4개 — `sounding_pitch.properties`, `drum27_keys.json`, `signature_home.properties`, `gap_defaults.properties` — 뿐, MabiIcco 엔진 없음)를 만들고 저장소 루트에 사본을 둔다(`bridge\run-bridge.cmd`·`smoke-test.cmd`가 루트의 jar를 쓴다. 릴리스 zip과 같은 배치).
 - `test`: 아래 6절(시험용 jar 두 개가 없으면 없는 파일 이름과 `lib/test/README.md`를 알리고 바로 멈춘다). `smoke`: `MABIICCO_APP`을 설치 폴더로 두고 `smoke-test.cmd`를 돌린다.
-- `dist`: `dist/punchstrip-0.7.1-win.zip`. zip 맨 위에 `MabiIccoBridge.jar`, `lib/gson/`, `lib/test/README.md`(시험용 jar 안내만), `bridge/`(실행기, 문서, 예 3쌍), `analysis/`(mabi-ear 소스·실행기·requirements·README, 드라이버 스크립트 2개), `smoke-test.cmd`, `README.md`, `INSTALL.md`, `BUILD.md`, `LICENSE`, `NOTICE`. 시험, MabiIcco, DLS 음원, 파이썬 환경은 넣지 않는다.
+- `dist`: `dist/punchstrip-0.8.0-win.zip`. zip 맨 위에 `MabiIccoBridge.jar`, `lib/gson/`, `lib/test/README.md`(시험용 jar 안내만), `bridge/`(실행기, 문서, 예 3쌍), `analysis/`(mabi-ear 소스·실행기·requirements·README, 드라이버 스크립트 2개), `draft/`(선택 도구 punchstrip-draft의 소스·실행기·requirements·문서), `smoke-test.cmd`, `README.md`(사람용, 한국어), `README.en.md`, `AGENTS.md`(에이전트용 첫 문서, 영어), `docs/`(에이전트가 필요할 때 읽는 문서, 영어), `INSTALL.md`, `BUILD.md`, `LICENSE`, `NOTICE`. 시험, MabiIcco, DLS 음원, 파이썬 환경은 넣지 않는다.
 - 실행할 때는 `MABIICCO_APP=<app>`를 준다. `run-bridge.cmd`가 `-cp "<app>\MabiIcco.jar;<app>\lib\flatlaf\*;<app>\lib\commons-compress\*;MabiIccoBridge.jar;lib\gson\*" mabibridge.Main`으로 띄운다.
 - 브리지는 MabiIcco의 JNA와 `LauncherSupport`를 쓰지 않는다(MabiIcco 창 실행기 전용). 브리지 0.6.1에서 시험 전체와 MCP 대화 한 번의 클래스 로드 기록(`-Xlog:class+load`)을 보았을 때 `com.sun.jna.*`·`LauncherSupport`는 한 번도 로드되지 않았다(그 뒤 판에서는 다시 재지 않았다).
 - 브리지 컴파일은 `release="17"` 대신 `source/target=17`을 쓴다(`--release`와 `--add-exports java.desktop/...`는 함께 쓸 수 없다).
@@ -52,9 +52,11 @@ MabiIcco 코드를 돌리는 **모든** 명령(시험용 `java` 실행 포함)�
 
 ```text
 MabiIccoBridge --version
-MabiIccoBridge --selfcheck [--dls a.dls,b.dls | --dls 폴더] [--no-dls]
-MabiIccoBridge [serve] [--dls …] [--protect 폴더]... [--snapshots 폴더] [--log 파일] [--render-dir 폴더]
+MabiIccoBridge --selfcheck [--dls C:\dls\a.dls,C:\dls\b.dls | --dls C:\Nexon\Mabinogi\mp3] [--no-dls]
+MabiIccoBridge [serve] [--dls C:\Nexon\Mabinogi\mp3] [--protect C:\Songs\originals]... [--snapshots C:\mabi-out\snapshots] [--log C:\mabi-out\bridge.log] [--render-dir C:\mabi-out\render]
 ```
+
+경로 옵션(`--dls`, `--protect`, `--snapshots`, `--log`, `--render-dir`)은 전체 경로로 적는다. 상대 경로면 한 줄로 알리고 시작하지 않는다(종료 코드 2). 같은 값을 환경 변수로 줄 때와 같은 규칙이고, 상대 경로는 에이전트 앱이 서버를 띄운 폴더마다 다른 곳을 가리키기 때문이다(0.8.0). mabi-ear의 `--protect`·`--log`도 같다.
 
 | 항목 | 기본값 |
 |---|---|
@@ -63,15 +65,15 @@ MabiIccoBridge [serve] [--dls …] [--protect 폴더]... [--snapshots 폴더] [-
 | 스냅샷 | `<jar 폴더>\bridge\runtime\snapshots` |
 | 로그 | `<jar 폴더>\bridge\runtime\log\bridge.log`(stderr와 같은 내용, UTF-8 이어쓰기) |
 | 보호 폴더(이 안에는 저장·렌더·스냅샷·로그를 쓰지 않음, `PROTECTED_PATH`) | `--protect`로 준 폴더 + 프로젝트 파일의 `protect` 항목(프로젝트 파일이 없으면 `--protect`로 준 폴더만 보호한다). 스냅샷·로그 폴더가 보호 폴더 안이면 시작을 거부하고, 기본 렌더 폴더가 보호 폴더 안이면 경고만 한다 |
-| 프로젝트 파일 `mabibridge-project.properties` | `-Dmabibridge.project` 또는 `MABIBRIDGE_PROJECT`(파일 경로, `none`이면 찾지 않음) → 먼저 설치 폴더(jar 또는 클래스 폴더)에서 위로 올라가며 처음 만나는 파일 → 그다음 작업 폴더에서 위로. 어느 것을 찾았는지 `--selfcheck`와 시작 로그가 `(found above the install folder | above the working directory)`로 찍는다. 형식: UTF-8, `key = value`, `#`·`!` 주석, 이스케이프 없음(역슬래시 그대로), 경로는 파일 기준 상대 또는 절대. 열쇠 `render.dir`, `analysis.dir`, `protect`(`;` 목록), `protect.<이름>`(하나씩). 코드 `mabibridge.engine.ProjectConfig`, mabi-ear는 같은 규칙의 `mabiear.io.locate_project` |
+| 프로젝트 파일 `mabibridge-project.properties` | `-Dmabibridge.project` 또는 `MABIBRIDGE_PROJECT`(파일 경로, `none`이면 찾지 않음) → 설치 폴더(jar 또는 클래스 폴더)에서 위로 올라가며 처음 만나는 파일. 설치 폴더는 실행기가 서버를 띄운 경로 그대로 본다: `subst` 드라이브나 정션을 실제 위치로 풀지 않으므로, `Q:\punchstrip`으로 띄우면 `Q:\`까지만 올라간다(브리지와 mabi-ear가 같은 규칙, 시험 `ProjectNoticeTest.substInstallIsTakenAsStarted`·`test_portable.test_install_folder_is_taken_as_started_not_resolved`). 작업 폴더에서는 찾지 않는다(0.8.0). 이름으로 준 파일(`-Dmabibridge.project`·`MABIBRIDGE_PROJECT`)이 없거나 폴더이거나 UTF-8로 읽히지 않으면 두 서버가 시작을 거절한다(`ProjectConfig.startProblem`·`explicitFileProblem`, mabi-ear `io.find_project`·`explicit_file_problem`, 시험 `PathSettingTest.explicitProjectFileThatCannotBeUsedStopsTheStart`·`test_path_settings.test_explicit_project_file_that_cannot_be_used_*`). 어느 것을 찾았는지 `--selfcheck`와 시작 로그가 `(found above the install folder)` 또는 `(found mabibridge.project / MABIBRIDGE_PROJECT)`로 찍는다. 형식: UTF-8, `key = value`, `#`·`!` 주석, 이스케이프 없음(역슬래시 그대로), 경로는 파일 기준 상대 또는 절대. 열쇠 `render.dir`, `analysis.dir`, `protect`(`;` 목록), `protect.<이름>`(하나씩). 코드 `mabibridge.engine.ProjectConfig`, mabi-ear는 같은 규칙의 `mabiear.io.locate_project` |
 
-`--version`·`--selfcheck`·시작 로그는 `MabiIccoBridge 0.7.0 (MabiIcco 1.5.12 found; built and tested against MabiIcco 1.5.12)`처럼 찍는다: 앞은 클래스 경로에서 찾은 MabiIcco jar의 판(manifest `MabiIcco-Version`, 없으면 `version unknown`), 뒤는 이 브리지를 빌드하고 시험한 MabiIcco 판(고정값). 렌더 메타 JSON의 `engine`도 같은 두 값을 적는다.
+`--version`·`--selfcheck`·시작 로그는 `MabiIccoBridge 0.8.0 (MabiIcco 1.5.12 found; built and tested against MabiIcco 1.5.12)`처럼 찍는다: 앞은 클래스 경로에서 찾은 MabiIcco jar의 판(manifest `MabiIcco-Version`, 없으면 `version unknown`), 뒤는 이 브리지를 빌드하고 시험한 MabiIcco 판(고정값). 렌더 메타 JSON의 `engine`도 같은 두 값을 적는다.
 
 `--selfcheck`는 클래스마다 어느 jar에서 읽었는지, 자료 파일, 기본 위치, 찾은 DLS 파일을 찍고 1초짜리 메모리 렌더를 한다. DLS가 없으면 `FAIL`과 설정 안내(`--no-dls`면 렌더만 SKIP).
 
 명령줄의 경로는 ASCII를 기대한다(Windows 자바 실행기가 ANSI 코드 페이지로 바꾸며 다른 글자를 깨뜨릴 수 있다). 도구 인자는 JSON(UTF-8)이라 한글·일본어 경로도 된다. 설치 경로에 ASCII 아닌 글자가 있으면 시작할 때 경고한다.
 
-mabi-ear(`analysis\run-ear.cmd`, `python -I -X utf8 run_ear.py`)의 기본 출력 폴더: `--out-dir` → `%MABIBRIDGE_OUT%\analysis`(절대 경로) → 프로젝트 파일의 `analysis.dir` → `<설치>\output\analysis`. 보호 폴더는 브리지와 같은 프로젝트 파일 + `--protect`, 경로 비교는 정션·심볼릭 링크를 푼 실제 경로로 한다(브리지와 같음). `--log`가 보호 폴더 안이면 시작하지 않는다(시작 오류는 `[run-ear] ERROR: …` 한 줄, 종료 코드 1). 캐시·임시 파일은 모두 `analysis\.cache` 아래(사용자 홈에 쓰지 않음). 처음 실행 때 `analysis\.venv`를 `py -3.11`로 만들고 `requirements.txt`를 설치하며(약 120 MB 내려받기, 디스크 약 620 MB, 1분 안팎), 끝까지 성공하면 `.venv\mabiear-deps.ok`를 남긴다. venv의 파이썬이 3.11이 아니거나 pip을 못 읽으면 지우고 다시 만든다. `MABIEAR_PYTHON=<python.exe>`면 그 파이썬을 쓴다. 패키지는 편집 설치 없이 `run_ear.py`가 옆 폴더에서 읽는다.
+mabi-ear(`analysis\run-ear.cmd`, `<python.exe> -I -X utf8 <설치>\analysis\run_ear.py`)의 기본 출력 폴더: `--out-dir` → `%MABIBRIDGE_OUT%\analysis`(절대 경로) → 프로젝트 파일의 `analysis.dir` → `<설치>\output\analysis`. 보호 폴더는 브리지와 같은 프로젝트 파일 + `--protect`, 경로 비교는 정션·심볼릭 링크를 푼 실제 경로로 한다(브리지와 같음). `--log`가 보호 폴더 안이면 시작하지 않는다(시작 오류는 `[run-ear] ERROR: …` 한 줄, 종료 코드 1). 캐시·임시 파일은 모두 `analysis\.cache` 아래(사용자 홈에 쓰지 않음). 처음 실행 때 `analysis\.venv`를 `py -3.11`로 만들고 `requirements.txt`를 설치하며(약 120 MB 내려받기, 디스크 약 620 MB, 1분 안팎), 끝까지 성공하면 `.venv\mabiear-deps.ok`를 남긴다. venv의 파이썬이 3.11이 아니거나 pip을 못 읽으면 지우고 다시 만든다. `MABIEAR_PYTHON=<python.exe>`면 그 파이썬을 쓴다. 패키지는 편집 설치 없이 `run_ear.py`가 옆 폴더에서 읽는다.
 
 ## 5. 서버 다시 띄우기
 
@@ -79,10 +81,12 @@ mabi-ear(`analysis\run-ear.cmd`, `python -I -X utf8 run_ear.py`)의 기본 출�
 
 ## 6. 시험
 
+JUnit·Hamcrest는 시험용 의존성으로 `lib/test/README.md`에 따라 따로 준비하세요.
+
 - `ant test -Dmabiicco.app=<app>`: `test-bridge/**/*Test.java`(JUnit 4, 직접 둔 `lib/test/junit-4.12.jar`·`lib/test/hamcrest-core-1.3.jar` — `lib/test/README.md`)를 한 번 포크한 JVM에서. 플래그는 3절과 같고 `user.home`·`java.io.tmpdir`는 `build/test/home`·`tmp`. 결과는 콘솔 요약과 `build/test/reports/`. 시험은 모두 합성 자료만 쓴다.
 - DLS가 없으면 렌더·DLS 시험은 건너뛴다(stderr `[SKIP]`).
 - 선택: 자기 자료(악보·MIDI)로 돌리는 시험을 `test-bridge-local/`에 두면 `ant test`가 함께 컴파일하고 돌린다(`.gitignore`가 제외한다. 자료 위치는 `-Dmabibridge.testdata.map=<파일>` 또는 환경 변수 `MABIBRIDGE_TESTDATA`로 넘긴다).
-- pytest(mabi-ear): `analysis`에서 `requirements-dev.txt`를 깐 파이썬 3.11로 `python -X utf8 -m pytest -q`. 요구 파일은 ASCII라 UTF-8 모드 없이도 `pip install -r`이 된다.
+- pytest(mabi-ear): `analysis`에서 `requirements-dev.txt`를 깐 파이썬 3.11로 `<python.exe> -X utf8 -m pytest -q`(파이썬은 전체 경로로). 요구 파일은 ASCII라 UTF-8 모드 없이도 `pip install -r`이 된다.
 - 스모크: `smoke-test.cmd`(설치 확인, `INSTALL.md`) 또는 `ant smoke`. 또는 `java -Dmabiicco.test_mode -Duser.home=bridge\runtime\home -cp "MabiIccoBridge.jar;lib\gson\*" mabibridge.mcp.McpSmoke` — 브리지를 `bridge\run-bridge.cmd`로 자식 프로세스로 띄워 initialize부터 렌더·저장·ping까지 주고받고, 자식 stdout에 JSON-RPC 아닌 줄이나 CRLF가 하나도 없는지 본다. `-Dmabibridge.smoke.midi=<file.mid>`면 참조 MIDI 단계도 돈다.
 
 ## 7. 오프라인 WAV 렌더 `render_wav`

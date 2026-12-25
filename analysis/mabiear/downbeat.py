@@ -4,8 +4,8 @@ Method
 1. Onset curve. band "low" (default, kick): 4th-order Butterworth low-pass at 150 Hz (zero phase), RMS envelope
    (frame 512 = 23 ms, hop 64 = 2.9 ms at 22.05 kHz), curve = positive rise of the envelope over 3 hops (8.7 ms).
    band "full": librosa spectral-flux onset strength (n_fft 2048, hop 128) on the whole signal. Divided by p99.5.
-   (A mel-flux restricted to < 300 Hz was tried first: on a real drum stem its peaks were spread evenly over all
-   16th positions, i.e. it did not isolate the kick.)
+   (Band "low" is an envelope and not a mel flux below 300 Hz: that does not isolate the kick, its peaks spread over
+   all 16th positions.)
 2. Peaks: librosa.util.peak_pick (±30 ms local max, ±100 ms mean + delta 0.05, at least 70 ms apart). "Strong" peaks
    are those with strength ≥ 0.5 × the 90th percentile of all peak strengths.
 3. For each candidate measure-1 time c the predicted downbeats are c + k·measure_sec for every integer k inside the

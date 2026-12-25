@@ -119,6 +119,34 @@ def test_drum_hits_tempo_warning_and_min_confidence(drum_wav):
     assert R2["dropped"]["below_min_confidence"] > 0
 
 
+def test_drum_hits_before_the_start_are_counted_and_kept_on_request(drum_wav, tmp_path):
+    """Hits more than half a 16th before first_downbeat_sec were left out of the result and of every count. The default
+    still leaves them out (a score that starts there has no place for them) and counts them; keep_before_start (for a
+    component with its own bars before that point) returns them, at ticks before the start, and nothing else moves."""
+    wav, truth = drum_wav
+    start = 0.5 + 4 * 0.5                                         # the stem's second measure
+    res = server.tool_stem_drum_hits(str(wav), 120, start, low_tom_layer=True)
+    R = res["result"]
+    K = server.tool_stem_drum_hits(str(wav), 120, start, low_tom_layer=True, keep_before_start=True)["result"]
+    before = [h for h in K["hits"] if h["tick"] < 0]
+    n = R["dropped"]["before_start"]
+    assert n == len(before) == len(K["hits"]) - len(R["hits"]) > 0 and K["dropped"]["before_start"] == 0
+    assert f"앞선 타격 {n}개" in res["summary_text"]
+    assert {h["pos"] for h in before if h["class"] == "kick"} == {"0:1:0", "0:3:0"}
+    assert {h["pos"] for h in before if h["class"] == "snare"} == {"0:2:0", "0:4:0"}
+    key = [(h["pos"], h["class"], h["sec"], h["confidence"], h.get("would")) for h in R["hits"]]
+    assert [(h["pos"], h["class"], h["sec"], h["confidence"], h.get("would")) for h in K["hits"]
+            if h["tick"] >= 0] == key and min(h["tick"] for h in R["hits"]) == 0
+    assert all(p["tick"] >= 0 for p in K["placements"]) and K["low_tom_layer_added"] == R["low_tom_layer_added"] == 14
+    # with a measure before the start the kept hits stand in it; a stem that starts on the downbeat loses nothing
+    K = server.tool_stem_drum_hits(str(wav), 120, start, measure_offset=2, keep_before_start=True)["result"]
+    assert {h["pos"] for h in K["hits"] if h["class"] == "kick" and h["measure"] == 1} == {"1:1:0", "1:3:0"}
+    plain = server.tool_stem_drum_hits(str(wav), 120, 0.5)
+    assert plain["result"]["dropped"]["before_start"] == 0 and "앞선 타격" not in plain["summary_text"]
+    out = server.tool_stem_drum_hits(str(wav), 120, start, out_json=str(tmp_path / "d.json"))
+    assert out["summary"]["dropped"]["before_start"] == n                      # also when the result goes to a file
+
+
 def test_drum_hits_out_json(tmp_path, drum_wav):
     wav, _ = drum_wav
     out = tmp_path / "out" / "drums_hits.json"
@@ -193,6 +221,42 @@ def test_bass_notes_range_min_len_offset(bass_wav):
     R = server.tool_stem_bass_notes(str(bass_wav), 120, 0.5, min_note_ticks=200)["result"]
     assert [n["pitch"] for n in R["notes"]] == [39], R["notes"]
     assert R["counts"]["dropped_short"] == 5
+
+
+def test_bass_notes_before_the_start_are_counted(bass_wav):
+    """As for the drum hits (stem_melody_notes already did): notes before first_downbeat_sec are left out and counted."""
+    R = server.tool_stem_bass_notes(str(bass_wav), 120, 0.5)["result"]
+    late = server.tool_stem_bass_notes(str(bass_wav), 120, 0.5 + 4 * 0.5)["result"]
+    assert R["counts"]["dropped_before_start"] == 0 and late["counts"]["dropped_before_start"] >= 2
+    assert [n["pitch"] for n in late["notes"]] == [n["pitch"] for n in R["notes"]][2:]
+
+
+def test_bass_notes_sec_public_entry(bass_wav):
+    """stems.bass_notes_sec (public, used by punchstrip-draft): the same notes in seconds, before any grid."""
+    R = stems.bass_notes_sec(str(bass_wav))
+    # raw pYIN notes: one sustained note may come in several pieces (the grid placement merges them later)
+    firsts = [n for i, n in enumerate(R["notes"]) if i == 0 or n["pitch"] != R["notes"][i - 1]["pitch"]]
+    assert [n["pitch"] for n in firsts] == [28, 35, 36, 31, 30, 39], R["notes"]
+    truth = [0.5 + s * 0.5 for s, _, _ in BASS]
+    assert all(abs(n["t0"] - t) < 0.06 for n, t in zip(firsts, truth)), R["notes"]
+    assert all(a["t1"] <= b["t0"] + 1e-6 for a, b in zip(R["notes"], R["notes"][1:]))
+    keys = {"t0", "t1", "pitch", "peak_db", "stable", "voiced", "onset", "confidence", "conf_label",
+            "octave_ambiguous", "octave_reasons"}
+    assert all(set(n) == keys for n in R["notes"])
+    assert R["frames"]["hop_s"] == 256 / stems.BASS_SR and set(R["frames"]["voiced"]) <= {0, 1}
+    assert R["pyin"]["range_low"] == 23 and R["pyin"]["range_high"] == 71
+    R = stems.bass_notes_sec(str(bass_wav), range_low=33, range_high=71)
+    assert sorted({n["pitch"] for n in R["notes"]}) == [35, 36, 39]
+
+
+def test_bass_notes_sec_keeps_restruck_repeats(tmp_path):
+    """Eighth-note repeats of one pitch: stem_bass_notes merges them, bass_notes_sec keeps every attack."""
+    wav = synth.write_wav(tmp_path / "eighths.wav",
+                          synth.bass_stem([(i * 0.5, 0.5, 33) for i in range(8)], gate=0.85))
+    raw = stems.bass_notes_sec(str(wav))["notes"]
+    merged = server.tool_stem_bass_notes(str(wav), 120, 0.5)["result"]["notes"]
+    assert all(n["pitch"] == 33 for n in raw) and len(raw) >= 6, raw
+    assert len(merged) < len(raw), (merged, raw)
 
 
 def test_bass_octave_ambiguous_weak_fundamental(tmp_path):

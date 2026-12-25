@@ -238,7 +238,7 @@ public class ReferenceHintsTest {
 		note(b, 1, 48, 100, 480, 960);
 		ReferenceMidi m = load(seq);
 		List<Note> all = new ArrayList<>(m.notesAll(1, 1));
-		VoiceDraft.Result r = VoiceDraft.draft(all, m.measureMap96(), 3, VoiceDraft.DEFAULT_HOMES_3, 2000, false);
+		VoiceDraft.Result r = VoiceDraft.draft(all, m.measureMap96(), m.resolution(), 3, VoiceDraft.DEFAULT_HOMES_3, 2000, false);
 		assertEquals(2, r.groups());
 		assertEquals(3, r.voices().size());
 		List<VoiceDraft.DraftNote> v1 = r.voices().get(0).notes();
@@ -275,10 +275,10 @@ public class ReferenceHintsTest {
 		assertFalse(r.truncated());
 
 		// 성부 1개: 가장 높은 음만
-		VoiceDraft.Result one = VoiceDraft.draft(all, m.measureMap96(), 1, VoiceDraft.DEFAULT_HOMES_1, 2000, false);
+		VoiceDraft.Result one = VoiceDraft.draft(all, m.measureMap96(), m.resolution(), 1, VoiceDraft.DEFAULT_HOMES_1, 2000, false);
 		assertEquals(List.of(72, 79), one.voices().get(0).notes().stream().map(VoiceDraft.DraftNote::pitch).toList());
 		// 최대 음 수: 늦은 묶음부터 자른다
-		VoiceDraft.Result cut = VoiceDraft.draft(all, m.measureMap96(), 3, VoiceDraft.DEFAULT_HOMES_3, 4, false);
+		VoiceDraft.Result cut = VoiceDraft.draft(all, m.measureMap96(), m.resolution(), 3, VoiceDraft.DEFAULT_HOMES_3, 4, false);
 		assertTrue(cut.truncated());
 		assertEquals(Long.valueOf(96), cut.truncatedFromTick());
 		int total = 0;
@@ -294,5 +294,82 @@ public class ReferenceHintsTest {
 		assertEquals(1, cut.groups());
 		assertEquals(5, cut.inputNotes());
 		assertEquals("3성부 초안: 멜로디 1음, 화음1 1음, 화음2 1음, 버린 음 2, 최대 음 수 4를 넘어 틱 96부터 자름", cut.summaryText());
+	}
+
+	// ------------------------------------------------------------------ linear polyphony count
+
+	/** The polyphony count written out plainly (O(onsets x notes)): the reference for the fast one. */
+	static int polyOnsetsOld(List<Note> top, List<Note> ns, long tol) {
+		int poly = 0;
+		for (Note t0 : top) {
+			long t = t0.srcTick();
+			int c = 0;
+			for (Note n : ns) {
+				if (n.srcTick() > t) {
+					break;
+				}
+				if (n.srcTick() == t || n.srcEnd() > t + tol) {
+					c++;
+				}
+			}
+			if (c >= 2) {
+				poly++;
+			}
+		}
+		return poly;
+	}
+
+	/** Notes sorted like Stat does (start, then higher pitch first) and the top line (first note of each start tick). */
+	static List<List<Note>> sortedAndTop(List<Note> notes) {
+		List<Note> ns = new ArrayList<>(notes);
+		ns.sort(java.util.Comparator.comparingLong(Note::srcTick)
+				.thenComparing(java.util.Comparator.comparingInt(Note::pitch).reversed()));
+		List<Note> top = new ArrayList<>();
+		long last = Long.MIN_VALUE;
+		for (Note n : ns) {
+			if (n.srcTick() != last) {
+				top.add(n);
+				last = n.srcTick();
+			}
+		}
+		return List.of(ns, top);
+	}
+
+	static Note note(int pitch, long tick, long len) {
+		return new Note(1, 1, pitch, "x", 80, 10, tick, len, tick, len, "1:1:0", 1);
+	}
+
+	@Test
+	public void polyphonyCountIsLinearAndEqualsTheOldCount() {
+		java.util.Random r = new java.util.Random(20261213L);
+		for (int round = 0; round < 40; round++) {
+			List<Note> notes = new ArrayList<>();
+			long tick = 0;
+			int n = 200 + r.nextInt(3000);
+			for (int i = 0; i < n; i++) {
+				tick += r.nextInt(4) == 0 ? 0 : r.nextInt(240); // chords, gaps and repeated starts
+				long len = 1 + switch (r.nextInt(4)) {
+					case 0 -> r.nextInt(30); // shorter than or close to tol
+					case 1 -> r.nextInt(480);
+					case 2 -> r.nextInt(4000); // held notes over many onsets
+					default -> 60;
+				};
+				notes.add(note(40 + r.nextInt(50), tick, len));
+			}
+			List<List<Note>> st = sortedAndTop(notes);
+			for (long tol : new long[] { 1, 30, 60, 120 }) {
+				assertEquals("round " + round + " tol " + tol, polyOnsetsOld(st.get(1), st.get(0), tol),
+						ReferenceHints.Stat.polyOnsets(st.get(1), st.get(0), tol));
+			}
+		}
+		// the shape that blocked the server: 380k short notes one after another, counted at once
+		List<Note> dense = new ArrayList<>();
+		for (int i = 0; i < 380_000; i++) {
+			dense.add(note(60 + i % 12, i * 120L, 120));
+		}
+		List<List<Note>> st = sortedAndTop(dense);
+		long t0 = System.nanoTime();
+		assertEquals(0, ReferenceHints.Stat.polyOnsets(st.get(1), st.get(0), 60));
+		assertTrue("took " + (System.nanoTime() - t0) / 1_000_000 + " ms", System.nanoTime() - t0 < 5_000_000_000L);
 	}
 }

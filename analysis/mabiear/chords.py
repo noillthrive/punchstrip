@@ -16,7 +16,11 @@ Templates (``qualities``, default all): maj (0 4 7), min (0 3 7), dim (0 3 6), a
 beat chroma minus a quality price (7ths 0.03, sus 0.04, dim/aug 0.05: a 4-note or suspended template fits any extra
 melody tone). Key prior: Krumhansl-Kessler on the whole song's chroma (or the given ``key``); a chord whose tones are
 all in the key's scale (minor: natural + raised 7th) gets +0.04, on the tonic/dominant/subdominant +0.02 more. Bass
-prior: + 0.4 x bass chroma at the root (0..1). A beat 30 dB under the 95th-percentile beat level is "N" (no chord).
+prior: + 0.4 x bass chroma at the root (0..1). A beat 30 dB under the 95th-percentile beat level, or whose mean RMS
+is under -65 dBFS (digital silence or residue: the relative rule alone would give chords to an all-silent file), is "N" (no
+chord). Quiet bass: the bass chroma of a beat is normalised to max 1, so even a residue 70 dB down would steer the
+root (and name inversions) at full weight. So a beat whose bass signal is 40 dB under that signal's 95th percentile of
+100 ms windows, or under -65 dBFS, gets no bass prior and no bass name (``bass_gated_beats`` counts them).
 
 Beat sequence: Viterbi over the template scores with a change cost (0.08); measure chord = the chord with the highest
 summed score over the measure's beats (the downbeat counts 1.5x). Confidence 0..1 = (best - second best with a
@@ -52,6 +56,10 @@ CHANGE_COST = 0.08
 BASS_W = 0.4
 KEY_IN = 0.04
 KEY_FUNC = 0.02
+SILENT_REL_DB = 30.0     # a beat this far under the 95th-percentile beat level is "N"
+SILENT_ABS_DBFS = -65.0  # ... and so is any beat under this mean RMS (an all-silent file has no loud reference)
+BASS_GATE_DB = 40.0      # a beat's bass this far under the bass signal's 95th percentile (100 ms windows) is ignored
+BASS_WIN_SEC = 0.100
 # simpler chords first: a 4-note or suspended template fits any extra melody tone, so it pays a small price
 QUAL_PEN = {"maj": 0.0, "min": 0.0, "7": 0.03, "m7": 0.03, "maj7": 0.03, "sus2": 0.04, "sus4": 0.04, "dim": 0.05,
             "aug": 0.05}
@@ -224,6 +232,43 @@ def _beat_chroma(C, t, beats):
     return out
 
 
+def _beat_power_db(y, beats):
+    """Mean power (dB re full scale) of y between consecutive beat times."""
+    import numpy as np
+
+    c = np.concatenate([[0.0], np.cumsum(y.astype(np.float64) ** 2)])
+    idx = np.clip(np.round(np.asarray(beats) * SR).astype(int), 0, y.size)
+    a, b = idx[:-1], idx[1:]
+    p = (c[b] - c[a]) / np.maximum(1, b - a)
+    return 10 * np.log10(np.maximum(p, 1e-20))
+
+
+def bass_gate(yb, beats):
+    """True for the beats whose bass is too quiet to steer the chord: BASS_GATE_DB under the 95th percentile of the
+    signal's non-overlapping 100 ms windows, or under SILENT_ABS_DBFS. Returns (gate, beat dB, reference dB)."""
+    import numpy as np
+
+    w = int(BASS_WIN_SEC * SR)
+    n = yb.size // w
+    if n:
+        win = (yb[:n * w].astype(np.float64) ** 2).reshape(n, w).mean(1)
+        ref = float(10 * np.log10(max(float(np.percentile(win, 95)), 1e-20)))
+    else:
+        ref = -200.0
+    bdb = _beat_power_db(yb, beats)
+    return (bdb < ref - BASS_GATE_DB) | (bdb < SILENT_ABS_DBFS), bdb, ref
+
+
+def whole_units(span: float, unit: float, sr: int = SR) -> int:
+    """How many whole `unit`s fit in `span` (seconds). A span that ends within one sample of a unit boundary counts
+    that unit: (8 s at 150 BPM) / 0.4 s is 19.999999999999996 in floats, and a plain floor would lose the last bar."""
+    import math
+
+    if unit <= 0:
+        return 0
+    return max(0, int(math.floor(span / unit + 1.0 / (sr * unit))))
+
+
 def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | None, bpm: float, first: float, num: int,
                    den: int, measure_offset: int, key, quals: list[str], vrange: tuple[int, int], vsize: int,
                    per_beat: bool, params: dict | None = None) -> dict:
@@ -241,7 +286,7 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
                        {"first_downbeat_sec": first, "duration_sec": r(dur, 3)})
     g = Grid(bpm, first, num, den, measure_offset)
     beat_sec = g.beat_ticks / 96 * g.quarter_sec
-    n_beats = int((dur - first) // beat_sec)
+    n_beats = whole_units(dur - first, beat_sec)
     n_beats -= n_beats % num
     if n_beats < num:
         raise EarError("BAD_ARGUMENT", "한 마디도 들어가지 않습니다(first_downbeat_sec 뒤가 너무 짧음).", {})
@@ -253,7 +298,7 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
     edb_f = 20 * np.log10(rms + 1e-9)
     edb = np.array([edb_f[(tch >= beats[k]) & (tch < beats[k + 1])].mean() if np.any((tch >= beats[k]) & (tch < beats[k + 1]))
                     else -120.0 for k in range(n_beats)])
-    silent = edb < np.percentile(edb, 95) - 30
+    silent = (edb < np.percentile(edb, 95) - SILENT_REL_DB) | (edb < SILENT_ABS_DBFS)
     B = _beat_chroma(ch, tch, beats)
     Bn = B / (B.max(1, keepdims=True) + 1e-9)
     # bass chroma
@@ -288,6 +333,8 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
         for i in range(nb_b):
             bc[(lo_b + i) % 12] += Cb[i]
     BB = _beat_chroma(bc, tb, beats)
+    gated, _, bass_ref_db = bass_gate(yb, beats)
+    BB[gated] = 0.0                                  # a residue must not steer the root at full weight
     BBn = BB / (BB.max(1, keepdims=True) + 1e-9)
     # key
     prof = B[~silent].sum(0) if np.any(~silent) else B.sum(0)
@@ -385,5 +432,7 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
             "counts": {"measures": n_meas, "no_chord_measures": sum(1 for m in measures if m["chord"] == "N"),
                        "low_confidence_measures": sum(1 for m in measures if m["chord"] != "N" and m["confidence"] < 0.3),
                        "qualities": qc,
-                       "bass_agree_pct": r(100 * sum(agree) / len(agree), 1) if agree else None},
+                       "bass_agree_pct": r(100 * sum(agree) / len(agree), 1) if agree else None,
+                       "bass_gated_beats": int(np.sum(gated & ~silent)), "silent_beats": int(np.sum(silent)),
+                       "bass_ref_db": r(bass_ref_db, 1)},
             "limits": CHORD_NOTES}

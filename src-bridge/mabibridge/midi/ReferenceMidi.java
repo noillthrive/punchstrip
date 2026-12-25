@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -72,6 +73,7 @@ public final class ReferenceMidi {
 	private final List<List<Note>> notesByTrack;
 	private final List<Note> allNotes;
 	private final Warnings warnings;
+	private final List<Integer> splitChannels;
 
 	private static final Comparator<Note> NOTE_ORDER = Comparator.comparingLong(Note::srcTick)
 			.thenComparing(Comparator.comparingInt(Note::pitch).reversed())
@@ -99,6 +101,7 @@ public final class ReferenceMidi {
 		this.notesByTrack = Collections.unmodifiableList(byTrack);
 		this.allNotes = List.copyOf(b.allNotes);
 		this.warnings = b.warnings;
+		this.splitChannels = b.split == null ? null : b.split.channels();
 	}
 
 	// ------------------------------------------------------------------ 열기
@@ -154,7 +157,7 @@ public final class ReferenceMidi {
 					+ " — 원인: SMPTE 타임코드 해상도(division type " + seq.getDivisionType()
 					+ ")는 마디를 계산할 수 없어 지원하지 않음", file, null, null);
 		}
-		return new Builder(file, fileFormat.getType(), seq, MidiByteScanner.scan(bytes)).build();
+		return new Builder(file, fileFormat.getType(), seq, ChannelSplit.of(fileFormat.getType(), seq), MidiByteScanner.scan(bytes)).build();
 	}
 
 	private static String describe(Throwable e) {
@@ -192,7 +195,15 @@ public final class ReferenceMidi {
 		return format;
 	}
 
-	/** 트랙 수. */
+	/**
+	 * 한 트랙에 여러 채널의 음이 섞인 형식 0 파일이라 채널마다 트랙으로 나눠 읽었으면 그 채널들(트랙 1부터 차례로), 아니면 null.
+	 * {@link ChannelSplit} 참고.
+	 */
+	public List<Integer> splitChannels() {
+		return splitChannels;
+	}
+
+	/** 트랙 수(파일을 채널로 나눴으면 나눈 뒤의 수). */
 	public int trackCount() {
 		return tracks.size();
 	}
@@ -222,9 +233,18 @@ public final class ReferenceMidi {
 		return tempos;
 	}
 
-	/** 첫 템포(BPM). 없으면 120. */
+	/** 0틱에서 울리는 템포(BPM). 0틱에 템포가 여럿이면 {@link #tempoPlays 적용되는 것}, 하나도 없으면 120. */
 	public double initialBpm() {
-		return (!tempos.isEmpty() && tempos.get(0).srcTick() == 0) ? tempos.get(0).bpm() : 120.0;
+		double bpm = 120.0;
+		for (int i = 0; i < tempos.size() && tempos.get(i).srcTick() == 0; i++) {
+			bpm = tempos.get(i).bpm();
+		}
+		return bpm;
+	}
+
+	/** {@link #tempos}의 i번째(0부터)가 실제로 적용되는가: 같은 틱에 템포가 여럿이면 마지막 것만 적용된다({@link #secondsAt}과 같은 규칙). */
+	public boolean tempoPlays(int i) {
+		return i + 1 >= tempos.size() || tempos.get(i + 1).srcTick() != tempos.get(i).srcTick();
 	}
 
 	/** 박자 목록(실제로 적용되는 것, 틱 순). 파일에 없으면 4/4 하나. */
@@ -327,6 +347,16 @@ public final class ReferenceMidi {
 	public List<Note> notesAll(int fromMeasure, int toMeasure) {
 		checkRange(fromMeasure, toMeasure);
 		return filter(allNotes, fromMeasure, toMeasure);
+	}
+
+	/** 드럼 채널(10)이 아닌 채널의 음 수. */
+	public int pitchedNoteCount(int track) {
+		checkTrack(track);
+		return pitchedNotes(notesByTrack.get(track - 1));
+	}
+
+	private static int pitchedNotes(List<Note> notes) {
+		return (int) notes.stream().filter(n -> !n.isDrum()).count();
 	}
 
 	private static List<Note> filter(List<Note> src, int from, int to) {
@@ -439,7 +469,7 @@ public final class ReferenceMidi {
 		final int format;
 		final int resolution;
 		final long tickLength;
-		final long microsecondLength;
+		long microsecondLength;
 		final List<Tempo> tempos = new ArrayList<>();
 		final List<TimeSignature> timeSignatures = new ArrayList<>();
 		final List<KeySignature> keySignatures = new ArrayList<>();
@@ -453,6 +483,8 @@ public final class ReferenceMidi {
 		Warnings warnings;
 
 		private final Sequence seq;
+		private final ChannelSplit split;
+		private final int tracksInFile;
 		private final MidiByteScanner.Result scan;
 		private final Warnings.Builder w = new Warnings.Builder();
 
@@ -673,14 +705,15 @@ public final class ReferenceMidi {
 			}
 		}
 
-		Builder(Path file, int format, Sequence seq, MidiByteScanner.Result scan) {
+		Builder(Path file, int format, Sequence inFile, ChannelSplit split, MidiByteScanner.Result scan) {
 			this.file = file;
 			this.format = format;
-			this.seq = seq;
+			this.split = split;
+			this.tracksInFile = inFile.getTracks().length;
+			this.seq = split == null ? inFile : split.sequence();
 			this.scan = scan;
 			this.resolution = seq.getResolution();
 			this.tickLength = seq.getTickLength();
-			this.microsecondLength = seq.getMicrosecondLength();
 		}
 
 		ReferenceMidi build() throws ReferenceMidiException {
@@ -692,8 +725,17 @@ public final class ReferenceMidi {
 			if (format == 2) {
 				w.add("format 2 파일: 트랙마다 독립된 패턴이라 템포·박자·마디 계산이 전 트랙에 맞지 않을 수 있음");
 			}
-			if (format == 0 && trs.length != 1) {
-				w.add("format 0인데 트랙이 " + trs.length + "개");
+			if (format == 0 && tracksInFile != 1) {
+				w.add("format 0인데 트랙이 " + tracksInFile + "개");
+			}
+			if (split != null) {
+				List<String> l = new ArrayList<>();
+				for (int i = 0; i < split.channels().size(); i++) {
+					l.add("트랙 " + (i + 1) + " = 채널 " + split.channels().get(i) + (split.channels().get(i) == 10 ? "(드럼)" : ""));
+				}
+				w.add("형식 " + format + " 파일의 트랙 하나에 여러 채널의 음이 섞여 있어 채널마다 트랙으로 나눠 읽음: "
+						+ String.join(", ", l) + (split.name() == null ? "" : ". 원래 트랙 이름 \"" + split.name() + "\"")
+						+ (split.leftOut() == 0 ? "" : ". 음이 없는 채널의 메시지 " + split.leftOut() + "개는 뺌"));
 			}
 			if (!scan.ok()) {
 				w.byteScanProblem = true;
@@ -741,6 +783,10 @@ public final class ReferenceMidi {
 				}
 				// (channel<<7 | pitch) → 울리는 중인 음의 {시작 틱, 벨로시티, 포트}
 				Map<Integer, long[]> active = new HashMap<>();
+				// 같은 틱의 새 note-on 뒤에 적혔지만 앞 음의 것인 note-off
+				BitSet earlierOffs = NoteOffOrder.offsOfEarlierNotes(tr);
+				// note-on이 앞 음을 끊은 키 → 그 틱(끊긴 음의 note-off가 같은 틱에 뒤따르면 재타격이 아니다)
+				Map<Integer, Long> cutAt = new HashMap<>();
 				int unfinishedHere = 0;
 				int retrigHere = 0;
 				Set<Integer> orphanChannels = new TreeSet<>();
@@ -782,11 +828,26 @@ public final class ReferenceMidi {
 							if (prev != null) {
 								w.retriggers++;
 								retrigHere++;
+								if (prev[0] < tick) {
+									cutAt.put(key, tick);
+								}
 								rawNotes.add(new RawNote(trackNo, (int) prev[2], c, d1, (int) prev[1], prev[0], tick));
 							}
 							active.put(key, new long[] { tick, d2, port });
 						} else if (cmd == ShortMessage.NOTE_OFF || cmd == ShortMessage.NOTE_ON) {
 							int key = (c << 7) | d1;
+							if (earlierOffs.get(i)) {
+								w.noteOffsAfterNoteOn++;
+								if (Long.valueOf(tick).equals(cutAt.remove(key))) {
+									w.retriggers--; // 끊긴 음은 여기서 제때 끝났다
+									retrigHere--;
+								} else {
+									w.orphanNoteOffs++;
+									orphanHere++;
+									orphanChannels.add(c);
+								}
+								continue;
+							}
 							long[] prev = active.remove(key);
 							if (prev == null) {
 								w.orphanNoteOffs++;
@@ -860,7 +921,7 @@ public final class ReferenceMidi {
 							continue; // 다른 트랙에 같은 템포가 중복으로 있음 — 하나만 둔다
 						}
 						w.add("틱 " + t.tick() + "에 서로 다른 템포가 둘 이상 있음(트랙 " + prev.sourceTrack() + ": " + prev.bpm()
-								+ ", 트랙 " + t.track() + ": " + bpm + ") — 둘 다 목록에 둠, 재생 시에는 뒤의 것이 적용될 가능성이 큼");
+								+ ", 트랙 " + t.track() + ": " + bpm + ") — 둘 다 목록에 둠, 뒤의 것이 적용되는 것으로 셈(initial_bpm·초 단위 길이)");
 					}
 				}
 				tempoTmp.add(new Tempo(t.tick(), null, t.track(), t.us(), bpm));
@@ -880,20 +941,25 @@ public final class ReferenceMidi {
 				}
 				sigs.add(new MeasureMap.Signature(s.tick(), s.num(), s.den()));
 			}
-			measureMapSrc = MeasureMap.of(resolution, sigs);
+			List<MeasureMap.Signature> onLines = MeasureMap.onBarLines(resolution, sigs);
+			measureMapSrc = MeasureMap.of(resolution, onLines);
 			measureMap96 = measureMapSrc.to96(resolution);
 			for (long t : measureMapSrc.irregularChanges()) {
 				w.add("틱 " + t + "의 박자 변경이 마디 중간에 있음 — 그 앞 마디를 짧은 마디로 셈");
 			}
 			for (MeasureMap.Signature s : measureMapSrc.signatures()) {
 				int src = 0;
-				for (RawTimeSig r : rawSigs) {
-					if (r.tick() == s.tick() && r.num() == s.numerator() && r.den() == s.denominator()) {
-						src = r.track();
-						break;
-					}
+				long tick = s.tick(); // as the file has it
+				int i = onLines.indexOf(s);
+				if (i >= 0) {
+					src = rawSigs.get(i).track();
+					tick = rawSigs.get(i).tick();
 				}
-				timeSignatures.add(new TimeSignature(s.tick(), pos96(s.tick()), src, s.numerator(), s.denominator(),
+				if (tick != s.tick()) {
+					w.add("틱 " + tick + "의 박자 변경이 마디줄(틱 " + s.tick() + ")에서 " + Math.abs(tick - s.tick())
+							+ "틱 어긋나 있음 — 그 마디줄에 있는 것으로 봄");
+				}
+				timeSignatures.add(new TimeSignature(tick, pos96(tick), src, s.numerator(), s.denominator(),
 						measureMapSrc.measureOf(s.tick())));
 			}
 			if (rawSigs.isEmpty()) {
@@ -904,6 +970,8 @@ public final class ReferenceMidi {
 			for (Tempo t : tempoTmp) {
 				tempos.add(new Tempo(t.srcTick(), pos96(t.srcTick()), t.sourceTrack(), t.microsPerQuarter(), t.bpm()));
 			}
+			// Sequence.getMicrosecondLength는 첫 트랙의 템포만 보므로, 모든 트랙의 템포로 secondsAt과 같게 센다
+			microsecondLength = Math.round(microsAt(tempos, tickLength, resolution));
 			if (tempos.isEmpty()) {
 				w.add("템포 메타가 없음 — 재생기는 120 BPM으로 봄");
 			}
@@ -953,6 +1021,10 @@ public final class ReferenceMidi {
 			if (w.retriggers > 0) {
 				w.add("울리는 중인 같은 음의 재타격 " + w.retriggers + "개 — 앞 음을 재타격 시점에 끝냄");
 			}
+			if (w.noteOffsAfterNoteOn > 0) {
+				w.add("같은 틱에서 새 note-on 뒤에 적힌 앞 음의 note-off " + w.noteOffsAfterNoteOn
+						+ "개 — 앞 음의 끝으로 읽고, 새 음은 자기 note-off까지 울리는 것으로 둠");
+			}
 			if (w.orphanNoteOffs > 0) {
 				w.add("짝 없는 note-off " + w.orphanNoteOffs + "개 — 무시함");
 			}
@@ -963,7 +1035,8 @@ public final class ReferenceMidi {
 						l.add("트랙 " + (ti + 1) + " " + zeroByTrack[ti] + "개");
 					}
 				}
-				w.add("길이 0틱인 음 " + w.zeroLengthNotes + "개(" + String.join(", ", l) + ") — 96틱 환산 길이는 6으로 둠");
+				w.add("길이 0틱인 음 " + w.zeroLengthNotes + "개(" + String.join(", ", l) + ") — 울리지 않는 음이라 compare·compare_suggest_mapping·"
+						+ "reference_voice_draft·역할 힌트는 빼고 셈(96틱 환산 길이는 6으로 둠)");
 			}
 			if (!perTrackNoteIssues.isEmpty()) {
 				w.add("음 짝짓기 상세: " + String.join(", ", perTrackNoteIssues));
@@ -1003,8 +1076,8 @@ public final class ReferenceMidi {
 					}
 				}
 				double ratio = soundingRatio(tn, tickLength);
-				boolean nameMeta = names[ti] != null;
-				String name = nameMeta ? names[ti] : "Track " + trackNo;
+				boolean nameMeta = names[ti] != null && split == null;
+				String name = names[ti] != null ? names[ti] : "Track " + trackNo;
 				tracks.add(new TrackInfo(trackNo, name, nameMeta, Collections.unmodifiableSet(portsByTrack.get(ti)),
 						Collections.unmodifiableSet(chans.get(ti)), Collections.unmodifiableSet(noteChans.get(ti)),
 						List.copyOf(pcByTrack.get(ti)), byPort.channelPrograms(trackNo, tn), byPort.overrides(trackNo),
@@ -1017,6 +1090,11 @@ public final class ReferenceMidi {
 
 			// ---- 다른 트랙의 악기를 덮어쓰는 구조
 			for (TrackInfo t : tracks) {
+				int pitched = pitchedNotes(notesByTrack.get(t.number() - 1));
+				if (t.drum() && pitched > 0) {
+					w.add("트랙 " + t.number() + "(" + t.name() + ")에 드럼(채널 10) 음 " + (t.noteCount() - pitched) + "개와 다른 채널 음 "
+							+ pitched + "개가 섞여 있음 — 역할·멜로디 점수는 드럼을 뺀 음으로 매김(compare·reference_voice_draft도 드럼 음은 뺌)");
+				}
 				if (!t.overridesTracks().isEmpty()) {
 					w.add("트랙 " + t.number() + "(" + t.name() + ")의 프로그램 변경이 다른 트랙 " + t.overridesTracks()
 							+ "와 같은 (포트, 채널)에 적용됨 — 악기 덮어쓰기 구조");

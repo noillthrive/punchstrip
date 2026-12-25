@@ -7,11 +7,15 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
+import java.util.function.IntPredicate;
 
 import jp.fourthline.mmlTools.MMLNoteEvent;
 import jp.fourthline.mmlTools.MMLScore;
@@ -218,7 +222,13 @@ public final class Comparer {
 		}
 	}
 
+	/** 비교할 음: 소리 나지 않는 세기 0 음(score_finalize의 끝 맞춤 음 등)을 뺀 악보. */
 	static List<TrackData> readTracks(Project p, InstrumentTable table) {
+		return readTracks(p, table, false);
+	}
+
+	/** withSilent면 세기 0 음도 담는다(파트 안 겹침처럼 악보 구조를 보는 검사용). */
+	private static List<TrackData> readTracks(Project p, InstrumentTable table, boolean withSilent) {
 		MMLScore score = p.score();
 		List<TrackData> l = new ArrayList<>();
 		for (int i = 0; i < score.getTrackCount(); i++) {
@@ -227,6 +237,9 @@ public final class Comparer {
 			for (Part part : Part.values()) {
 				List<SNote> notes = new ArrayList<>();
 				for (MMLNoteEvent e : t.getMMLEventAtIndex(part.index()).getMMLNoteEventList()) {
+					if (!withSilent && e.getVelocity() == 0) {
+						continue;
+					}
 					int midi = e.getNote() + 12;
 					notes.add(new SNote(i + 1, part, e.getTickOffset(), e.getTick(), midi, e.getVelocity(), midi, false));
 				}
@@ -256,42 +269,44 @@ public final class Comparer {
 	// 옵션 풀기
 	// ======================================================================
 
-	/** 전체(화음 등)에 쓰는 비교 방식: 호출 값 → 항목들이 모두 같은 값을 적었으면 그 값 → sounding. */
-	static String globalMode(Options opt, Mapping map) {
+	/**
+	 * 매핑 항목들이 적은 값(중복 없이). 검사할 트랙(scoreTracks, null·빈 목록이면 전체)의 항목만 보고, 그 항목들이 아무 값도 적지
+	 * 않았으면 나머지 항목을 본다.
+	 */
+	private static <T> Set<T> entryValues(Mapping map, Set<Integer> scoreTracks, Function<Mapping.Entry, T> f) {
+		Set<T> sel = new LinkedHashSet<>();
+		Set<T> all = new LinkedHashSet<>();
+		for (Map.Entry<Integer, Mapping.Entry> e : map.tracks().entrySet()) {
+			T v = f.apply(e.getValue());
+			if (v != null) {
+				all.add(v);
+				if (scoreTracks == null || scoreTracks.isEmpty() || scoreTracks.contains(e.getKey())) {
+					sel.add(v);
+				}
+			}
+		}
+		return sel.isEmpty() ? all : sel;
+	}
+
+	/** 전체(화음 등)에 쓰는 비교 방식: 호출 값 → 항목들이 적은 값이 하나면 그 값 → sounding. */
+	static String globalMode(Options opt, Mapping map, Set<Integer> scoreTracks) {
 		if (opt.pitchMode() != null) {
 			return opt.pitchMode();
 		}
-		String common = null;
-		for (Mapping.Entry e : map.tracks().values()) {
-			if (e.pitchMode() == null) {
-				continue;
-			}
-			if (common == null) {
-				common = e.pitchMode();
-			} else if (!common.equals(e.pitchMode())) {
-				return SOUNDING;
-			}
-		}
-		return common == null ? SOUNDING : common;
+		Set<String> v = entryValues(map, scoreTracks, Mapping.Entry::pitchMode);
+		return v.size() == 1 ? v.iterator().next() : SOUNDING;
 	}
 
-	/** auto가 아닐 때 전체 마디 차: 호출 값 → 항목들이 모두 같은 값을 적었으면 그 값 → 0. */
-	static int globalOffset(Options opt, Mapping map) {
+	/**
+	 * auto가 아닐 때 전체 마디 차: 호출 값 → 항목들이 적은 값이 하나면 그 값 → 0. 항목마다 다르면 0은 값을 적지 않은 트랙과
+	 * measure_offset_used·score_range·score_measure에만 쓰고, 나머지는 트랙마다 자기 값으로 본다({@link #trackOffset}).
+	 */
+	static int globalOffset(Options opt, Mapping map, Set<Integer> scoreTracks) {
 		if (opt.measureOffset() != null) {
 			return opt.measureOffset();
 		}
-		Integer common = null;
-		for (Mapping.Entry e : map.tracks().values()) {
-			if (e.measureOffset() == null) {
-				continue;
-			}
-			if (common == null) {
-				common = e.measureOffset();
-			} else if (!common.equals(e.measureOffset())) {
-				return 0;
-			}
-		}
-		return common == null ? 0 : common;
+		Set<Integer> v = entryValues(map, scoreTracks, Mapping.Entry::measureOffset);
+		return v.size() == 1 ? v.iterator().next() : 0;
 	}
 
 	private static String trackMode(Options opt, Mapping.Entry me, String gMode) {
@@ -302,7 +317,7 @@ public final class Comparer {
 	}
 
 	private static int trackOffset(Options opt, Mapping.Entry me, int gOff) {
-		if (opt.autoOffset() || opt.measureOffset() != null) {
+		if (me == null || opt.autoOffset() || opt.measureOffset() != null) {
 			return gOff;
 		}
 		return me.measureOffset() != null ? me.measureOffset() : gOff;
@@ -312,6 +327,56 @@ public final class Comparer {
 	static long shiftOf(MeasureMap smap, MeasureMap rmap, int from, int off) {
 		return smap.measureStart(from + off) - rmap.measureStart(from);
 	}
+
+	/**
+	 * 마디 차 하나로 본 비교 범위.
+	 *
+	 * @param off   마디 차
+	 * @param from  비교하는 첫 참조 마디: 요청한 from, 또는 악보 1마디에 대응하는 참조 마디(그 앞은 악보에 없는 마디)
+	 * @param shift 악보 틱 − 참조 틱(참조가 없으면 0)
+	 * @param rs·re 악보 쪽 틱 범위
+	 */
+	record Window(int off, int from, long shift, long rs, long re) {}
+
+	/** 마디 차 off의 비교 범위. 참조 from~to가 모두 악보 시작 전이 되면 null. */
+	static Window window(MeasureMap smap, MeasureMap rmap, int from, int to, int off) {
+		int f = Math.max(from, 1 - off);
+		return f > to ? null
+				: new Window(off, f, rmap == null ? 0 : shiftOf(smap, rmap, f, off), smap.measureStart(f + off),
+						smap.measureEnd(to + off));
+	}
+
+	/** 참조 from~to 마디와 그에 대응하는 악보 마디(+off)의 박자와 길이가 모두 같은가. 범위 밖(앞에 넣은 마디 등)은 보지 않는다. */
+	static boolean sameMeters(MeasureMap smap, MeasureMap rmap, int from, int to, int off) {
+		for (int m = Math.max(from, 1 - off); m <= to; m++) {
+			if (smap.numeratorAt(m + off) != rmap.numeratorAt(m) || smap.denominatorAt(m + off) != rmap.denominatorAt(m)
+					|| smap.measureEnd(m + off) - smap.measureStart(m + off) != rmap.measureEnd(m) - rmap.measureStart(m)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** 악보가 시작하기 전이라 비교하지 않은 참조 마디(from ~ first−1)의 알림. */
+	static String beforeScoreNote(ReferenceMidi ref, int from, int first, int off) {
+		int notes = 0;
+		if (ref != null) {
+			for (int t = 1; t <= ref.trackCount(); t++) {
+				for (Note n : ref.notes(t, from, first - 1)) {
+					if (!n.isDrum() && n.srcLength() > 0) {
+						notes++;
+					}
+				}
+			}
+		}
+		return NOTE_BEFORE_SCORE + CompareText.signed(off) + "이면 참조 " + CompareText.rangeLabel(from, first - 1)
+				+ "에 대응하는 악보 마디가 없어, 참조 " + first + "마디(악보 1마디)부터 비교함"
+				+ (notes > 0 ? "(뺀 마디의 참조 음 " + notes + "개는 세지 않음)" : "");
+	}
+
+	/** 요약 문단에도 넣는 알림의 머리. */
+	static final String NOTE_BEFORE_SCORE = "악보 시작 전 마디: 마디 차가 ";
+	static final String NOTE_MIXED_OFFSET = "마디 차(measure_offset)가 매핑 항목마다 다름: ";
 
 	// ======================================================================
 	// compare
@@ -355,7 +420,10 @@ public final class Comparer {
 		Mapping map = (mapping == null) ? Mapping.empty() : mapping;
 		List<String> skipped = new ArrayList<>();
 		MeasureMap smap = p.measureMap();
-		String gMode = globalMode(o, map);
+		String gMode = globalMode(o, map, scoreTracks);
+		if (o.pitchMode() == null && entryValues(map, scoreTracks, Mapping.Entry::pitchMode).size() > 1) {
+			skipped.add("pitch_mode가 매핑 항목마다 다름: 멜로디 일치는 항목마다 자기 방식으로, 화음은 모두 " + gMode + "로 비교함");
+		}
 
 		Map<String, Integer> offScores = null;
 		int gOff;
@@ -364,18 +432,21 @@ public final class Comparer {
 			gOff = bestOffset(offScores);
 			skipped.addAll(autoOffsetNotes(p, offScores, from, to, gOff, o.autoOffsetMax()));
 		} else {
-			gOff = globalOffset(o, map);
+			gOff = globalOffset(o, map, scoreTracks);
 		}
 		if (o.autoOffset() && ref == null) {
 			skipped.add("measure_offset auto: 참조 MIDI가 없어 찾지 않음(0으로 비교)");
 		}
 		if (from + gOff < 1) {
-			throw new IllegalArgumentException("악보 쪽 시작 마디가 1보다 작음: 참조 " + from + "마디 + measure_offset " + gOff);
+			// 호출에서 준 값이면 범위가 틀린 것. auto가 찾았거나 매핑 항목에 적힌 값이면 악보가 있는 마디부터 비교하고 알린다.
+			if (o.measureOffset() != null || 1 - gOff > to) {
+				throw new IllegalArgumentException("악보 쪽 시작 마디가 1보다 작음: 참조 " + from + "마디 + measure_offset " + gOff
+						+ "(from_measure를 " + (1 - gOff) + " 이상으로)");
+			}
+			skipped.add(beforeScoreNote(ref, from, 1 - gOff, gOff));
+			from = 1 - gOff;
 		}
-		long rs = smap.measureStart(from + gOff);
-		long re = smap.measureEnd(to + gOff);
 		MeasureMap rmap = (ref == null) ? null : ref.measureMap96();
-		long gShift = (ref == null) ? 0 : shiftOf(smap, rmap, from, gOff);
 
 		List<TrackData> written = readTracks(p, table);
 		List<TrackData> cmpAll = readTracks(p, table, gMode);
@@ -392,8 +463,37 @@ public final class Comparer {
 			measures.put(m, new Builder(m, m + gOff));
 		}
 
-		if (ref != null && !rmap.signatures().equals(smap.signatures())) {
-			skipped.add("악보와 참조의 박자 구성이 달라 마디 위치가 어긋날 수 있음(멜로디는 절대 틱으로, 화음 박 경계는 참조 기준으로 비교)");
+		// 트랙마다 쓸 마디 차와 범위(항목마다 값이 다르면 트랙마다 다르다)
+		Map<Integer, Integer> offs = new TreeMap<>();
+		Map<Integer, Window> wins = new TreeMap<>();
+		for (TrackData td : sel) {
+			int tOff = trackOffset(o, map.tracks().get(td.number()), gOff);
+			offs.put(td.number(), tOff);
+			wins.put(td.number(), window(smap, rmap, from, to, tOff));
+		}
+		boolean mixed = new HashSet<>(offs.values()).size() > 1;
+		if (mixed) {
+			skipped.add(NOTE_MIXED_OFFSET + CompareText.offsetsLabel(offs) + " — 멜로디·화음·겹침·교차·음역을 트랙마다 자기 마디 차로 봄"
+					+ "(measure_offset_used·score_range·score_measure는 " + CompareText.signed(gOff) + " 기준)");
+			for (Map.Entry<Integer, Window> e : wins.entrySet()) {
+				int tOff = offs.get(e.getKey());
+				if (e.getValue() == null) {
+					skipped.add("악보 트랙 " + e.getKey() + ": 마디 차 " + CompareText.signed(tOff) + "이면 이 범위가 모두 악보 시작 전이라 검사하지 않음");
+				} else if (e.getValue().from() > from) {
+					skipped.add("악보 트랙 " + e.getKey() + ": 마디 차 " + CompareText.signed(tOff) + "이라 참조 " + e.getValue().from()
+							+ "마디(악보 1마디)부터 봄");
+				}
+			}
+		}
+
+		if (ref != null) {
+			boolean same = sameMeters(smap, rmap, from, to, gOff);
+			for (int tOff : offs.values()) {
+				same = same && sameMeters(smap, rmap, from, to, tOff);
+			}
+			if (!same) {
+				skipped.add("악보와 참조의 박자 구성이 달라 마디 위치가 어긋날 수 있음(멜로디는 절대 틱으로, 화음 박 경계는 참조 기준으로 비교)");
+			}
 		}
 
 		// 음높이 비교를 하지 않는 트랙: 타악기(D·P·M, 비교 방식과 무관)와 sounding일 때 고정음·음높이 없음·효과음 악기
@@ -428,10 +528,9 @@ public final class Comparer {
 					continue;
 				}
 				String tMode = trackMode(o, me, gMode);
-				int tOff = trackOffset(o, me, gOff);
-				if (from + tOff < 1) {
-					skipped.add("멜로디 일치(악보 트랙 " + st + "): 악보 쪽 시작 마디가 1보다 작아 건너뜀(measure_offset " + tOff + ")");
-					continue;
+				Window win = wins.get(st);
+				if (win == null) {
+					continue; // 위에서 알림
 				}
 				if (!tdw.pitchComparable(tMode)) {
 					skipped.add("멜로디 일치(악보 트랙 " + st + "): " + kindText(tdw) + " 악기라 음높이 비교를 하지 않음");
@@ -445,11 +544,8 @@ public final class Comparer {
 					continue;
 				}
 				TrackData td = SOUNDING.equals(tMode) ? tdw.sounding() : tdw;
-				long tShift = shiftOf(smap, rmap, from, tOff);
-				long trs = smap.measureStart(from + tOff);
-				long tre = smap.measureEnd(to + tOff);
-				melodyTracks.add(melody(td, srcTracks, me.matchAny(), ref, smap, from, to, trs, tre, tShift, tOff, tMode,
-						o.octaveTolerant(), measures, acc));
+				melodyTracks.add(melody(td, srcTracks, me.matchAny(), ref, smap, win.from(), to, win.rs(), win.re(), win.shift(),
+						win.off(), tMode, o.octaveTolerant(), measures, acc));
 			}
 		}
 
@@ -459,18 +555,31 @@ public final class Comparer {
 			skipped.add("화음 구성음: 참조 MIDI가 없어 건너뜀");
 		} else {
 			chordsFromUsed = chordSourceTracks(map, selNums, ref, skipped);
-			chords(selCmp, ref, chordsFromUsed, from, to, measures, skipped, gShift, gMode);
+			chords(selCmp, ref, chordsFromUsed, from, to, measures, skipped, wins, gMode);
 		}
 
-		// (3) 겹침, (4) 교차(타악기 트랙은 음 번호가 악기 종류라 교차를 보지 않는다). 적은 음 기준.
+		// (3) 겹침(세기 0 음도), (4) 교차(타악기 트랙은 음 번호가 악기 종류라 교차를 보지 않는다). 적은 음 기준.
+		List<TrackData> whole = readTracks(p, table, true);
+		int zeroVel = 0;
 		List<String> drumCross = new ArrayList<>();
 		for (TrackData td : sel) {
-			overlaps(td, smap, rs, re, gOff, measures);
+			TrackData w = whole.get(td.number() - 1);
+			Window win = wins.get(td.number());
+			if (win == null) {
+				continue;
+			}
+			overlaps(w, smap, win.rs(), win.re(), win.off(), measures);
+			for (Part part : Part.values()) {
+				zeroVel += inRange(w.part(part), win.rs(), win.re()).size() - inRange(td.part(part), win.rs(), win.re()).size();
+			}
 			if (td.drum()) {
 				drumCross.add(String.valueOf(td.number()));
 			} else {
-				crossings(td, smap, rs, re, gOff, measures);
+				crossings(td, smap, win.rs(), win.re(), win.off(), measures);
 			}
+		}
+		if (zeroVel > 0) {
+			skipped.add("세기 0 음 " + zeroVel + "개는 소리가 없어 뺌");
 		}
 		if (!drumCross.isEmpty()) {
 			skipped.add("성부 교차: 타악기 트랙(" + String.join(", ", drumCross) + "번)은 검사하지 않음");
@@ -482,7 +591,10 @@ public final class Comparer {
 			skipped.add("음역 이탈: 악기표가 없어 건너뜀");
 		} else {
 			for (TrackData td : sel) {
-				ranges(td, table, smap, rs, re, gOff, measures, rangeChecks);
+				Window win = wins.get(td.number());
+				if (win != null) {
+					ranges(td, table, smap, win.rs(), win.re(), win.off(), measures, rangeChecks);
+				}
 			}
 			boolean props = false;
 			List<String> noRange = new ArrayList<>();
@@ -516,7 +628,10 @@ public final class Comparer {
 		// 들리는 음 경고(무음 구간 음, 세트 섞임). 비교 방식과 무관하게 악보 사실로 본다.
 		List<SoundingWarning> warnings = new ArrayList<>();
 		for (TrackData td : sel) {
-			soundingWarnings(td, smap, rs, re, gOff, measures, warnings);
+			Window win = wins.get(td.number());
+			if (win != null) {
+				soundingWarnings(td, smap, win.rs(), win.re(), win.off(), measures, warnings);
+			}
 		}
 
 		// (6) 글자 수
@@ -549,7 +664,7 @@ public final class Comparer {
 				List.copyOf(selNums), dlsLoaded, summary, List.copyOf(melodyTracks), List.copyOf(details),
 				List.copyOf(rangeChecks), List.copyOf(chars), List.copyOf(skipped), gMode, gOff, o.autoOffset() && ref != null,
 				offScores, List.of(from + gOff, to + gOff), o.octaveTolerant(), List.copyOf(pitchSkips),
-				List.copyOf(warnings), null);
+				List.copyOf(warnings), mixed ? CompareText.offsetKeys(offs) : null, null);
 		return withText(noText, CompareText.full(noText, ref != null));
 	}
 
@@ -557,7 +672,7 @@ public final class Comparer {
 		return new CompareReport(r.range(), r.mappingUsed(), r.chordsFrom(), r.scoreTracks(), r.dlsLoaded(),
 				r.summary(), r.melodyTracks(), r.measures(), r.rangeChecks(), r.chars(), r.notesSkipped(), r.pitchMode(),
 				r.measureOffsetUsed(), r.measureOffsetAuto(), r.measureOffsetScores(), r.scoreRange(), r.octaveTolerant(),
-				r.pitchCompareSkipped(), r.soundingWarnings(), text);
+				r.pitchCompareSkipped(), r.soundingWarnings(), r.measureOffsetByTrack(), text);
 	}
 
 	private static PitchSkip pitchSkip(TrackData td) {
@@ -589,11 +704,20 @@ public final class Comparer {
 	// ======================================================================
 
 	/**
-	 * auto 결과의 알림. 모든 후보 점수가 0이면(맞는 음이 하나도 없음) 0을 고른 사실을, 고른 값이 찾는 범위의 끝이면
+	 * auto 결과의 알림. 범위가 짧아 시험하지 못한 음수 마디 차가 있으면 그 값을, 모든 후보 점수가 0이면(맞는 음이 하나도 없음) 0을 고른 사실을, 고른 값이 찾는 범위의 끝이면
 	 * 범위를 넓혀 보라고, 고른 마디 차의 악보 쪽 범위가 악보의 마지막 음 마디를 넘으면 그 사실을 적는다.
 	 */
 	static List<String> autoOffsetNotes(Project p, Map<String, Integer> scores, int from, int to, int off, int max) {
 		List<String> l = new ArrayList<>();
+		int tried = Integer.MAX_VALUE;
+		for (String k : scores.keySet()) {
+			tried = Math.min(tried, Integer.parseInt(k));
+		}
+		if (tried > -max && tried <= max) {
+			l.add("시험하지 않은 마디 차(auto): " + (tried - 1 == -max ? "" : CompareText.signed(-max) + "부터 ")
+					+ CompareText.signed(tried - 1) + " — 그 차이면 참조 " + CompareText.rangeLabel(from, to) + "가 모두 악보 시작 전. to_measure를 "
+					+ (1 + max) + " 이상으로 하면 시험함");
+		}
 		boolean allZero = true;
 		for (int v : scores.values()) {
 			if (v > 0) {
@@ -610,7 +734,7 @@ public final class Comparer {
 		}
 		int last = lastNoteMeasure(p);
 		if (last > 0 && to + off > last) {
-			l.add("measure_offset auto: 악보 쪽 범위 " + (from + off) + "~" + (to + off) + "마디가 악보의 마지막 음 마디(" + last
+			l.add("measure_offset auto: 악보 쪽 범위 " + Math.max(1, from + off) + "~" + (to + off) + "마디가 악보의 마지막 음 마디(" + last
 					+ ")를 넘음");
 		}
 		return l;
@@ -632,7 +756,7 @@ public final class Comparer {
 	/**
 	 * −max~+max(기본 ±4, auto_offset_max)의 마디 차마다 맞은 음 수(옥타브 무시: 음이름이 같고 시작 차 ≤ 6틱인 1:1 짝).
 	 * 매핑에 멜로디 항목이 있으면 그 트랙들의 합, 없으면 악보 트랙마다 가장 잘 맞는 참조 트랙의 합. 악보 쪽 시작 마디가 1보다
-	 * 작아지는 차는 뺀다. 마디 차는 범위 전체에 하나다(구간마다 다른 차는 찾지 않음). 키는 "-4" … "4".
+	 * 작아지는 차는 악보가 있는 마디부터 세고({@link #window}), 범위가 모두 악보 시작 전이 되는 차만 뺀다. 마디 차는 범위 전체에 하나다(구간마다 다른 차는 찾지 않음). 키는 "-4" … "4".
 	 */
 	static Map<String, Integer> autoOffsetScores(Project p, ReferenceMidi ref, Mapping map, int from, int to,
 			Set<Integer> scoreTracks, InstrumentTable table, Options o, String gMode) {
@@ -642,12 +766,10 @@ public final class Comparer {
 		Map<String, Integer> scores = new LinkedHashMap<>();
 		List<Integer> refTracks = null;
 		for (int off = -o.autoOffsetMax(); off <= o.autoOffsetMax(); off++) {
-			if (from + off < 1) {
+			Window w = window(smap, rmap, from, to, off);
+			if (w == null) {
 				continue;
 			}
-			long shift = shiftOf(smap, rmap, from, off);
-			long rs = smap.measureStart(from + off);
-			long re = smap.measureEnd(to + off);
 			int total = 0;
 			if (map.hasMelody()) {
 				for (Map.Entry<Integer, Mapping.Entry> e : map.tracks().entrySet()) {
@@ -671,7 +793,8 @@ public final class Comparer {
 					if (src.isEmpty()) {
 						continue;
 					}
-					total += countMatched(pair(td, src, ref, from, to, rs, re, me.matchAny(), shift, true), true);
+					total += countMatched(pair(td, src, ref, w.from(), to, w.rs(), w.re(), me.matchAny(), w.shift(), true),
+							true);
 				}
 			} else {
 				if (refTracks == null) {
@@ -687,7 +810,8 @@ public final class Comparer {
 					TrackData td = SOUNDING.equals(gMode) ? tdw.sounding() : tdw;
 					int best = 0;
 					for (int rt : refTracks) {
-						best = Math.max(best, countMatched(pair(td, List.of(rt), ref, from, to, rs, re, true, shift, true), true));
+						best = Math.max(best, countMatched(pair(td, List.of(rt), ref, w.from(), to, w.rs(), w.re(), true, w.shift(),
+								true), true));
 					}
 					total += best;
 				}
@@ -767,8 +891,8 @@ public final class Comparer {
 	}
 
 	/**
-	 * 바뀐 마디들만 짧게 요약한다. 바뀐 마디는 악보 마디이고, 마디 차(호출 값 → 항목 공통 값 → 0)를 빼서 참조 마디로 바꾼 뒤
-	 * min~max 범위로 compare를 돌려 바뀐 마디의 결과만 더한다. auto는 쓰지 않는다(쓰기마다 탐색하지 않음).
+	 * 바뀐 마디들만 짧게 요약한다. 바뀐 마디는 악보 마디이고, 마디 차(호출 값 → 항목 값 → 0, 항목마다 다르면 트랙마다)를 빼서 참조
+	 * 마디로 바꾼 뒤 min~max 범위로 compare를 돌려 바뀐 마디의 결과만 더한다. auto는 쓰지 않는다(쓰기마다 탐색하지 않음).
 	 * 참조가 없거나 매핑(melody_from)이 없으면 skipped = true와 이유를 적고, 나머지 항목(화음은 참조가 있을 때,
 	 * 겹침·교차·음역·글자 수는 항상)은 그대로 넣는다.
 	 */
@@ -776,13 +900,26 @@ public final class Comparer {
 			InstrumentTable table, boolean dlsLoaded, Options opt) {
 		Options o = (opt == null) ? Options.DEFAULTS : opt;
 		Mapping map = (mapping == null) ? Mapping.empty() : mapping;
-		int gOff = globalOffset(o, map);
-		String gMode = globalMode(o, map);
+		int gOff = globalOffset(o, map, null);
+		String gMode = globalMode(o, map, null);
+		// 트랙마다 쓸 마디 차. 매핑 항목마다 다르면 바뀐 악보 마디에 대응하는 참조 마디도 트랙마다 다르다.
+		Map<Integer, Integer> offs = new TreeMap<>();
+		for (int t = 1; t <= p.trackCount(); t++) {
+			offs.put(t, trackOffset(o, map.tracks().get(t), gOff));
+		}
+		Set<Integer> used = new TreeSet<>(offs.values());
+		if (used.isEmpty()) {
+			used.add(gOff);
+		}
 		TreeSet<Integer> ms = new TreeSet<>();
+		TreeSet<Integer> refMs = new TreeSet<>();
 		if (changedMeasures != null) {
 			for (Integer m : changedMeasures) {
-				if (m != null && m >= 1 && m - gOff >= 1) {
-					ms.add(m);
+				for (int off : used) {
+					if (m != null && m >= 1 && m - off >= 1) {
+						ms.add(m);
+						refMs.add(m - off);
+					}
 				}
 			}
 		}
@@ -790,20 +927,24 @@ public final class Comparer {
 			return new CompareSummary(true, CompareSummary.REASON_NO_CHANGE, List.of(), null,
 					"바뀐 마디가 없어 비교하지 않았습니다.", gMode, gOff);
 		}
-		UnionAcc acc = new UnionAcc();
-		CompareReport r = compare(p, ref, mapping, ms.first() - gOff, ms.last() - gOff, null, table, dlsLoaded,
+		boolean mixed = used.size() > 1;
+		// 참조 마디 d가 트랙 t에게 바뀐 악보 마디인가
+		BiPredicate<Integer, Integer> changed = (t, d) -> ms.contains(d + offs.getOrDefault(t, gOff));
+		UnionAcc acc = new UnionAcc(changed);
+		CompareReport r = compare(p, ref, mapping, refMs.first(), refMs.last(), null, table, dlsLoaded,
 				new Options(o.pitchMode(), o.measureOffset(), false, o.octaveTolerant()), acc);
 		List<MeasureDetail> picked = new ArrayList<>();
-		Set<Integer> pickedRef = new HashSet<>();
 		for (MeasureDetail d : r.measures()) {
-			if (ms.contains(d.scoreMeasure())) {
-				picked.add(d);
-				pickedRef.add(d.measure());
+			if (refMs.contains(d.measure())) {
+				picked.add(mixed ? onlyTracks(d, t -> changed.test(t, d.measure())) : d);
 			}
 		}
 		Summary s = summarize(picked, r.summary().charsOver());
+		if (mixed) {
+			s = s.withSilentNotes(silentNotes(p, table, ms));
+		}
 		if (!r.melodyTracks().isEmpty()) {
-			s = s.withUnion(acc.build(pickedRef));
+			s = s.withUnion(acc.build(null));
 		}
 		String reason = null;
 		if (ref == null) {
@@ -812,8 +953,32 @@ public final class Comparer {
 			reason = CompareSummary.REASON_NO_MAPPING;
 		}
 		List<Integer> list = List.copyOf(ms);
-		return new CompareSummary(reason != null, reason, list, s, CompareText.brief(list, s, reason, r.pitchMode(), gOff),
-				r.pitchMode(), gOff);
+		return new CompareSummary(reason != null, reason, list, s,
+				CompareText.brief(list, s, reason, r.pitchMode(), gOff, mixed ? offs : null), r.pitchMode(), gOff);
+	}
+
+	/** 트랙을 아는 항목(멜로디·교차·음역·겹침)은 고른 트랙 것만 남긴 마디. 화음은 트랙 전체의 결과라 그대로 둔다. */
+	private static MeasureDetail onlyTracks(MeasureDetail d, IntPredicate track) {
+		return new MeasureDetail(d.measure(), d.melody().stream().filter(x -> track.test(x.track())).toList(), d.chords(),
+				d.crossings().stream().filter(x -> track.test(x.track())).toList(),
+				d.range().stream().filter(x -> track.test(x.track())).toList(),
+				d.overlaps().stream().filter(x -> track.test(x.track())).toList(), d.scoreMeasure(), d.silentNotes());
+	}
+
+	/** 악보 마디 ms에서 시작하는, 무음 구간에 적힌 음의 수. */
+	private static int silentNotes(Project p, InstrumentTable table, Set<Integer> ms) {
+		int n = 0;
+		for (TrackData td : readTracks(p, table)) {
+			for (Part part : Part.values()) {
+				for (SNote s : td.part(part)) {
+					if (ms.contains(p.measureMap().measureOf(s.tick()))
+							&& SoundingPitch.soundingOf(td.programFor(part), s.pitch()) == SoundingPitch.SILENT) {
+						n++;
+					}
+				}
+			}
+		}
+		return n;
 	}
 
 	// ======================================================================
@@ -1232,6 +1397,16 @@ public final class Comparer {
 		/** 참조 트랙 → 그 트랙을 melody_from에 둔 악보 트랙들. */
 		private final Map<Integer, Set<Integer>> scoreTracks = new TreeMap<>();
 		private final Set<Integer> entries = new TreeSet<>();
+		/** (악보 트랙, 참조 마디) → 세는가. */
+		private final BiPredicate<Integer, Integer> counted;
+
+		UnionAcc() {
+			this((t, m) -> true);
+		}
+
+		UnionAcc(BiPredicate<Integer, Integer> counted) {
+			this.counted = counted;
+		}
 
 		void entry(int scoreTrack, List<Integer> srcTracks) {
 			entries.add(scoreTrack);
@@ -1241,6 +1416,9 @@ public final class Comparer {
 		}
 
 		void note(Note n, int scoreTrack, boolean matched) {
+			if (!counted.test(scoreTrack, n.measure())) {
+				return;
+			}
 			long[] v = notes.computeIfAbsent(n.track() + "/" + n.tick96() + "/" + n.pitch(),
 					k -> new long[] { n.track(), n.measure(), n.tick96(), n.pitch(), 0 });
 			if (matched) {
@@ -1415,18 +1593,19 @@ public final class Comparer {
 	}
 
 	/**
-	 * 박마다 음이름 비교. sel은 비교 음(cmp)을 가진 트랙들. shift = 악보 틱 − 참조 틱. sounding이면 무음 음과
+	 * 박마다 음이름 비교. sel은 비교 음(cmp)을 가진 트랙들. wins = 트랙마다의 범위(악보 틱 − 참조 틱이 든다). sounding이면 무음 음과
 	 * 고정음·음높이 없음·효과음 악기 트랙을 뺀다.
 	 */
 	private static void chords(List<TrackData> sel, ReferenceMidi ref, List<Integer> srcTracks, int from, int to,
-			TreeMap<Integer, Builder> measures, List<String> skipped, long shift, String mode) {
+			TreeMap<Integer, Builder> measures, List<String> skipped, Map<Integer, Window> wins, String mode) {
 		List<BeatChord> beats = ref.chordsByBeat(from, to, srcTracks == null ? null : new HashSet<>(srcTracks));
 		if (beats.isEmpty()) {
 			return;
 		}
-		long lo = beats.get(0).tick96Start() + shift;
-		long hi = beats.get(beats.size() - 1).tick96End() + shift;
-		List<SNote> cand = new ArrayList<>();
+		long lo = beats.get(0).tick96Start();
+		long hi = beats.get(beats.size() - 1).tick96End();
+		record Sounding(long start, long end, int pc) {} // 참조 틱으로 옮긴 악보 음
+		List<Sounding> cand = new ArrayList<>();
 		List<String> drumTracks = new ArrayList<>();
 		List<String> fixedTracks = new ArrayList<>();
 		for (TrackData td : sel) {
@@ -1438,10 +1617,16 @@ public final class Comparer {
 				fixedTracks.add(String.valueOf(td.number()));
 				continue;
 			}
+			Window win = wins.get(td.number());
+			if (win == null) {
+				continue;
+			}
 			for (List<SNote> part : td.parts()) {
 				for (SNote s : part) {
-					if (!s.silent() && s.cmp() >= 0 && s.tick() < hi && s.end() > lo) {
-						cand.add(s);
+					long start = s.tick() - win.shift();
+					long end = s.end() - win.shift();
+					if (!s.silent() && s.cmp() >= 0 && start < hi && end > lo) {
+						cand.add(new Sounding(start, end, Math.floorMod(s.cmp(), 12)));
 					}
 				}
 			}
@@ -1453,12 +1638,10 @@ public final class Comparer {
 			skipped.add("화음 구성음: 고정음·음높이 없음·효과음 악기 트랙(" + String.join(", ", fixedTracks) + "번)은 악보 쪽에서 뺌");
 		}
 		for (BeatChord bc : beats) {
-			long bs = bc.tick96Start() + shift;
-			long be = bc.tick96End() + shift;
 			TreeSet<Integer> scorePc = new TreeSet<>();
-			for (SNote s : cand) {
-				if (s.tick() < be && s.end() > bs) {
-					scorePc.add(Math.floorMod(s.cmp(), 12));
+			for (Sounding s : cand) {
+				if (s.start() < bc.tick96End() && s.end() > bc.tick96Start()) {
+					scorePc.add(s.pc());
 				}
 			}
 			// 원본 길이 0인 음은 울리지 않으므로 뺀다.

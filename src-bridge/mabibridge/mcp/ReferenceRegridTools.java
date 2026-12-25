@@ -10,7 +10,6 @@ import static mabibridge.mcp.ToolRegistry.typed;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -22,7 +21,6 @@ import com.google.gson.JsonObject;
 
 import mabibridge.engine.EngineException;
 import mabibridge.midi.Cleanup;
-import mabibridge.midi.MeasureMap;
 import mabibridge.midi.Note;
 import mabibridge.midi.ReferenceMidi;
 import mabibridge.midi.ReferenceMidiException;
@@ -45,14 +43,10 @@ final class ReferenceRegridTools {
 
 	static void register(ToolRegistry r) {
 		r.add("reference_regrid",
-				"참조 MIDI의 음을 MIDI 자신의 템포 지도로 잰 벽시계 시각(초)에서 고정 격자(bpm, first_downbeat_sec = "
-						+ "measure_offset 마디 시작, 4분음표 = 96)로 다시 놓고 템포 지도를 버린다(AI 전사 MIDI처럼 템포 이벤트가 "
-						+ "오디오를 따르지 않을 때). offset_sec: 오디오 시각 = MIDI 시각 + offset_sec(예: 렌더-원곡 정렬값). "
-						+ "음은 양자화하지 않는다(reference_cleanup). 프로그램·CC·트랙 이름 등도 같은 식으로 옮긴다. 원본은 남고 "
-						+ "reference_info의 derived에 regridded: true와 값이 보인다. 언제나 원본에서 다시 만든다(앞선 "
-						+ "reference_cleanup은 버림). reset: true면 원본으로 되돌린다. 응답 stats: 음 시작의 16분 격자 거리"
-						+ "(전: 자기 격자, 후: 새 격자; 중앙값·p90·±6틱 안 %, 트랙별), 음 위치 흔들림·마디줄 흔들림(원본 마디줄을 "
-						+ "새 격자에 놓았을 때 자기 자리와의 차에서 일정한 차를 뺀 것; 다시 놓은 뒤는 0).",
+				"참조 MIDI의 음을 실제 시각(초)에 맞춰 고정 격자(bpm, first_downbeat_sec = measure_offset 마디의 시작)로 다시 놓고 템포 지도를 버린다. "
+						+ "AI 전사 MIDI처럼 템포 이벤트가 오디오를 따르지 않을 때 쓴다. 음은 양자화하지 않는다(reference_cleanup). 언제나 원본에서 다시 만들므로 앞선 "
+						+ "reference_cleanup은 사라진다. 원본은 남고 reset: true로 되돌린다. 길이 0인 음은 뺀다(dropped_zero_length). 응답 stats = 음 "
+						+ "시작의 16분 격자 거리와 마디줄 흔들림, 전과 후.",
 				props()
 						.add("bpm", number("고정 템포(4분음표/분, 20~400). reset이 아니면 필수"))
 						.add("first_downbeat_sec", number("measure_offset 마디가 시작하는 오디오 시각(초, 0 이상). reset이 아니면 필수"))
@@ -65,11 +59,10 @@ final class ReferenceRegridTools {
 				ReferenceRegridTools::regrid);
 
 		r.add("reference_cleanup",
-				"참조 MIDI 한 트랙의 음표 정리(다른 트랙·이벤트는 그대로, 원본은 남음). 순서: quantize 16|32(시작·끝을 "
-						+ "칸에) → fold_to_range [lo, hi](옥타브 접기) → 같은 음높이 중복(시작 차 ≤ dedupe_ticks, 기본 0)은 하나로, "
-						+ "겹침은 앞 음을 자름 → top_line(단선율 윗줄) 또는 max_polyphony N(시작마다 높은 N개) → min_length_ticks보다 "
-						+ "짧은 음 버림. 단계별 개수, 전후 음 수·최대 동시 음 수. dry_run: true면 개수만 보고 바꾸지 않는다. "
-						+ "reference_info의 derived.cleanups에 기록.",
+				"참조 MIDI 한 트랙의 음을 정리한다(다른 트랙은 그대로, 원본은 남아 reference_regrid의 reset: true로 되돌림). 순서: 길이 0인 음을 뺌 → "
+						+ "quantize 16|32(시작·끝을 칸에) → fold_to_range [lo, hi](옥타브 접기) → 같은 음높이 중복(시작 차 ≤ dedupe_ticks)은 하나로, "
+						+ "겹침은 앞 음을 자름 → top_line 또는 max_polyphony N(시작마다 높은 N개) → min_length_ticks보다 짧은 음 버림. 생략한 단계는 하지 않는다. "
+						+ "응답은 단계별 개수와 전후 음 수. dry_run: true면 개수만.",
 				props()
 						.add("track", integer("정리할 참조 트랙 번호(1부터)", 1, null))
 						.add("quantize", integer("16 또는 32(칸 24|12틱). 생략하면 양자화 안 함", 16, 32))
@@ -196,6 +189,7 @@ final class ReferenceRegridTools {
 		info.addProperty("notes_in", out.notesIn());
 		info.addProperty("notes_written", out.notesWritten());
 		info.addProperty("dropped_before_start", out.droppedBeforeStart());
+		info.addProperty("dropped_zero_length", out.droppedZeroLength());
 		info.addProperty("snapped_to_zero", out.snappedToZero());
 		info.addProperty("overlaps_trimmed", out.overlapsTrimmed());
 		info.addProperty("source_tempo_events", raw.tempos().size());
@@ -219,7 +213,7 @@ final class ReferenceRegridTools {
 		Map<String, Object> aa = (Map<String, Object>) on.get("after_fixed_grid");
 		return "음 " + info.get("notes_written") + "개를 " + info.getAsJsonObject("params").get("bpm") + " BPM 고정 격자로("
 				+ info.get("source_tempo_events") + "개 템포 이벤트 버림, 앞에서 버린 음 " + info.get("dropped_before_start")
-				+ "개). 원본 마디줄 흔들림 중앙값 " + b.get("median") + "틱 / p90 " + b.get("p90") + "틱 / 최대 " + b.get("max")
+				+ "개, 길이 0이라 뺀 음 " + info.get("dropped_zero_length") + "개). 원본 마디줄 흔들림 중앙값 " + b.get("median") + "틱 / p90 " + b.get("p90") + "틱 / 최대 " + b.get("max")
 				+ "틱 → 0. 음 시작의 16분 격자 거리 중앙값 " + bb.get("median") + " → " + aa.get("median") + "틱, p90 "
 				+ bb.get("p90") + " → " + aa.get("p90") + "틱, ±6틱 안 " + on.get("within_6_ticks_pct_before") + "% → "
 				+ on.get("within_6_ticks_pct_after") + "%";
@@ -288,10 +282,12 @@ final class ReferenceRegridTools {
 			}
 		}
 		Cleanup.Options opt = new Cleanup.Options(q, dedupe, minLen, poly, top, lo, hi);
-		Cleanup.Outcome res = Cleanup.run(in, opt);
+		Cleanup.Outcome res = Cleanup.run(in, opt, cur.resolution());
 		List<ReferenceRewrite.NoteOut> before = new ArrayList<>();
 		for (Note n : in) {
-			before.add(new ReferenceRewrite.NoteOut(n.channel(), n.pitch(), n.velocity(), n.tick96(), Math.max(1, n.len96())));
+			if (n.srcLength() > 0) {
+				before.add(new ReferenceRewrite.NoteOut(n.channel(), n.pitch(), n.velocity(), n.srcTick(), n.srcLength()));
+			}
 		}
 		JsonObject options = new JsonObject();
 		options.addProperty("quantize", q);
@@ -307,27 +303,16 @@ final class ReferenceRegridTools {
 		o.add("options", options);
 		o.add("counts", Json.tree(res.counts()));
 		o.addProperty("max_simultaneous_before", Cleanup.maxSimultaneous(before));
-		o.addProperty("max_simultaneous_after", Cleanup.maxSimultaneous(res.notes()));
+		o.addProperty("max_simultaneous_after", Cleanup.maxSimultaneous(res.exact())); // the ticks of the file, not the grid
 		if (dry) {
 			o.addProperty("applied", false);
 			o.add("derived", derived(s));
 			return o;
 		}
-		int res96 = cur.resolution();
-		Map<Integer, List<ReferenceRewrite.NoteOut>> by = new LinkedHashMap<>();
-		for (Note n : cur.notesAll()) {
-			if (n.track() != track) {
-				by.computeIfAbsent(n.track(), k -> new ArrayList<>()).add(new ReferenceRewrite.NoteOut(n.channel(),
-						n.pitch(), n.velocity(), n.tick96(), Math.max(1, n.len96())));
-			}
-		}
-		by.put(track, res.notes());
 		ReferenceMidi ref;
 		byte[] bytes;
 		try {
-			ReferenceRewrite.Result rw = ReferenceRewrite.write(s.referenceBytes(),
-					x -> MeasureMap.convTick96(x, res96), null, by);
-			bytes = rw.bytes();
+			bytes = ReferenceRewrite.replaceNotes(s.referenceBytes(), track, res.exact()).bytes();
 			ref = ReferenceMidi.load(cur.file(), bytes);
 		} catch (ReferenceMidiException e) {
 			throw new EngineException(REFERENCE_REWRITE_FAILED, e.getMessage(), Map.<String, Object>of("path", String.valueOf(cur.file())),
@@ -362,6 +347,9 @@ final class ReferenceRegridTools {
 			JsonObject r = new JsonObject();
 			r.addProperty("file", String.valueOf(raw.file()));
 			r.addProperty("resolution", raw.resolution());
+			if (raw.splitChannels() != null) {
+				r.add("split_by_channel", Json.tree(raw.splitChannels()));
+			}
 			r.addProperty("tempo_events", raw.tempos().size());
 			r.addProperty("measure_count", raw.measureCount());
 			r.addProperty("seconds", raw.seconds());

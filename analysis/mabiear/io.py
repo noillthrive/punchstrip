@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Iterable
@@ -26,45 +27,170 @@ REPO_ROOT = ANALYSIS_DIR.parent
 OUT_ENV = "MABIBRIDGE_OUT"
 
 # Optional project file, the same file and the same lookup as the bridge (mabibridge.engine.ProjectConfig):
-# env MABIBRIDGE_PROJECT (a file path, or "none"), else the nearest mabibridge-project.properties above this package,
-# else the nearest one above the working directory. "key = value" lines, UTF-8, # or ! comments, no escapes (backslashes
+# env MABIBRIDGE_PROJECT (a file path, or "none"), else the nearest mabibridge-project.properties above this package.
+# The working directory is never searched (0.8.0: an MCP client starts the server in whatever folder the user opened,
+# which may be a downloaded repository). "key = value" lines, UTF-8, # or ! comments, no escapes (backslashes
 # are literal); paths absolute or relative to the file's folder. Keys: render.dir (bridge), analysis.dir (this server),
 # protect (several paths separated by ";") and protect.<anything> (one path each).
 PROJECT_FILE = "mabibridge-project.properties"
 PROJECT_ENV = "MABIBRIDGE_PROJECT"
 
+# The package folder as the launcher named it: run_ear.py puts its own folder, spelled as run-ear.cmd started it, on
+# sys.path. Deliberately not resolved, so a subst drive or a junction is not followed to its target: "above the install
+# folder" means the folders above the path the server was started from, the same rule as the bridge's jar folder
+# (ProjectConfig.codeDir). Used for the project-file lookup only.
+CODE_DIR = Path(os.path.abspath(os.path.dirname(__file__)))
+
 
 class Project:
+    """A loaded project file. `errors`: protect entries that name no usable folder; any error stops the start
+    (server.configure), because a protection that silently protects nothing must never happen."""
+
     def __init__(self, file: Path, render_dir: Path | None, analysis_dir: Path | None, protect: list[Path],
-                 warnings: list[str]):
+                 warnings: list[str], errors: list[str] | None = None):
         self.file, self.render_dir, self.analysis_dir = file, render_dir, analysis_dir
-        self.protect, self.warnings = protect, warnings
+        self.protect, self.warnings, self.errors = protect, warnings, list(errors or [])
 
 
 def _unquote(v: str) -> str:
     return v[1:-1] if len(v) >= 2 and v.startswith('"') and v.endswith('"') else v
 
 
-def locate_project(env: str | None, code_dir: Path | None, cwd: Path | None) -> Path | None:
-    """The project file to use, or None. An explicit path is returned even if it does not exist (load warns)."""
+class BadSetting(ValueError):
+    """A path setting that names no usable path. `relative` is True when that is the only problem."""
+
+    def __init__(self, message: str, relative: bool = False):
+        super().__init__(message)
+        self.relative = relative
+
+
+_SETTING_BAD_CHARS = set('<>|?*')
+
+
+def path_setting(name: str, raw: str, base: Path | None = None, example: str = "") -> Path:
+    r"""The one normalisation of every path-valued setting: command-line options (--out-dir,
+    --protect, --log), environment variables (MABIBRIDGE_OUT, MABIBRIDGE_PROJECT) and project-file keys. The value it
+    returns is the one used for the start-up checks and for the effect alike. Same rule as the bridge
+    (mabibridge.engine.PathSetting):
+
+    1. spaces around the value are dropped, then one pair of surrounding double quotes, then spaces again;
+    2. a quote left inside, an empty value, a control character or one of < > | ? * is refused;
+    3. Windows: / becomes \, trailing dots and spaces are dropped from every name as Windows does when it opens the
+       path (C:\Songs. is C:\Songs); a name that is only dots and spaces (other than . and ..) is refused;
+    4. a relative value is refused (BadSetting.relative) or, with `base`, resolved against it (project-file keys);
+       the result is absolute and normalised (.. and a trailing backslash gone)."""
+    if raw is None:
+        raise BadSetting(f"{name} has no value")
+    v = raw.strip()
+    if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
+        v = v[1:-1].strip()
+    if not v:
+        raise BadSetting(f"{name} is empty, got: [{raw}]")
+    if '"' in v:
+        raise BadSetting(f"{name} has a quote character inside the path, got: {raw}")
+    bad = sorted({ch for ch in v if ord(ch) < 32 or (os.name == "nt" and ch in _SETTING_BAD_CHARS)})
+    if os.name == "nt" and ":" in (v[2:] if len(v) >= 2 and v[1] == ":" else v):
+        bad.append(":")
+    if bad:
+        raise BadSetting(f"{name} is not a usable path (character {' '.join(repr(c) for c in bad)}), got: {raw}")
+    if os.name == "nt":
+        parts = v.replace("/", "\\").split("\\")
+        for i, s in enumerate(parts):
+            if not s or s in (".", "..") or (i == 0 and len(s) == 2 and s[1] == ":"):
+                continue
+            t = s.rstrip(" .")
+            if not t:
+                raise BadSetting(f"{name} has a name that is only dots or spaces ({s}), got: {raw}")
+            parts[i] = t
+        v = "\\".join(parts)
+    p = Path(v)
+    if not p.is_absolute():
+        if base is None:
+            raise BadSetting(f"{name} must be a full path such as {example} (a relative path would depend on the folder "
+                             f"the server was started in), got: {raw}", relative=True)
+        p = Path(base) / p
+    return Path(os.path.normpath(str(p)))
+
+
+def locate_project(env: str | None, code_dir: Path | None) -> Path | None:
+    """The project file to use, or None. An explicit path is returned even if it does not exist (load warns). Only the
+    folders above the package are searched, never the working directory."""
     if env is not None and env.strip():
-        t = _unquote(env.strip())
-        if t.lower() == "none":
+        if _is_none(env):
             return None
-        return Path(os.path.abspath(t))
-    for start in (code_dir, cwd):
-        if start is None:
-            continue
-        p = Path(os.path.abspath(start))
-        for d in [p, *p.parents]:
-            f = d / PROJECT_FILE
-            if f.is_file():
-                return f
+        problem = project_env_problem(env)
+        if problem:
+            raise ValueError(problem)
+        return path_setting(PROJECT_ENV, env)
+    if code_dir is None:
+        return None
+    p = Path(os.path.abspath(code_dir))
+    for d in [p, *p.parents]:
+        f = d / PROJECT_FILE
+        if _is_file_quiet(f):
+            return f
     return None
+
+
+def project_env_problem(env: str | None) -> str | None:
+    """Why MABIBRIDGE_PROJECT cannot be used, or None. It must be "none" or a full path: a relative value used to mean
+    "relative to the folder the server was started in", which is whatever folder an agent app opened, so it is refused
+    at start-up (same rule as the bridge, mabibridge.engine.ProjectConfig.explicitProblem)."""
+    if env is None or not env.strip() or _is_none(env):
+        return None
+    try:
+        path_setting(PROJECT_ENV, env)
+        return None
+    except BadSetting as e:
+        if not e.relative:
+            return str(e)
+    t = _unquote(env.strip()).strip()
+    return f"{PROJECT_ENV} must be a full path such as C:\\Songs\\{PROJECT_FILE} (or none), got: {t}"
+
+
+def _is_none(env: str) -> bool:
+    return _unquote(env.strip()).strip().lower() == "none"
+
+
+# The folder the server was started in, handed over by run-ear.cmd (PUNCHSTRIP_START_DIR via run_ear.py). Used only to
+# name a project file that 0.7 would have read there (legacy_candidate); mabi-ear takes absolute paths only.
+START_DIR: Path | None = None
+
+
+def legacy_candidate(env: str | None, code_dir: Path | None, start_dir: Path | None) -> Path | None:
+    """The project file that 0.7.x would have used and 0.8.0 does not, or None (same rule as the bridge,
+    ProjectConfig.legacyCandidate): nothing set explicitly, nothing above the install, and a file in the starting
+    folder or above it. Local drive paths only; nothing in the file is read."""
+    if env is not None and env.strip():
+        return None
+    if start_dir is None or locate_project(None, code_dir) is not None:
+        return None
+    d = Path(os.path.abspath(start_dir))
+    if not re.match(r"^[A-Za-z]:\\", str(d)):
+        return None
+    for x in [d, *d.parents]:
+        f = x / PROJECT_FILE
+        if _is_file_quiet(f):
+            return f
+    return None
+
+
+def legacy_log_line(f: Path) -> str:
+    return (f"project file NOT used: {f} - 0.7.x read a project file in the starting folder or above it; 0.8.0 reads "
+            f"one only from {PROJECT_ENV} or above the install folder. Its protected folders are not protected now, so "
+            f"the tools that write files refuse until the user chooses: {PROJECT_ENV}={f} to use it, or "
+            f"{PROJECT_ENV}=none to ignore it (set it where the MCP client starts the server, then restart)")
+
+
+def legacy_reply(f: Path) -> str:
+    return (f"프로젝트 파일을 읽지 않음: {f} — 0.8.0부터 서버를 띄운 폴더와 그 위의 {PROJECT_FILE}은 읽지 않는다(0.7은 읽었다). "
+            f"그 파일의 보호 폴더가 지금은 보호되지 않으므로 파일을 쓰는 도구를 멈춘다. 사용자에게 알리고, 그 파일을 쓰려면 "
+            f"{PROJECT_ENV}={f}, 무시하려면 {PROJECT_ENV}=none으로 서버 등록을 고친 뒤 다시 시작하게 할 것")
 
 
 def load_project(f: Path) -> Project:
     warn: list[str] = []
+    errors: list[str] = []
     protect: list[Path] = []
     render = analysis = None
     base = Path(os.path.abspath(f)).parent
@@ -73,12 +199,10 @@ def load_project(f: Path) -> Project:
     except (OSError, ValueError) as e:
         return Project(f, None, None, [], [f"project file not readable: {f}: {e}"])
 
-    def res(v: str) -> Path | None:
-        v = _unquote(v.strip())
-        if not v:
+    def res(where: str, v: str) -> Path | None:
+        if not _unquote(v.strip()).strip():
             return None
-        p = Path(v)
-        return Path(os.path.normpath(p if p.is_absolute() else base / p))
+        return path_setting(where, v, base)
 
     for n, line in enumerate(text.splitlines(), 1):
         t = line.strip()
@@ -89,19 +213,29 @@ def load_project(f: Path) -> Project:
             continue
         key, value = t.split("=", 1)
         key, value = key.strip().lower(), value.strip()
-        if key == "render.dir":
-            render = res(value)
-        elif key == "analysis.dir":
-            analysis = res(value)
+        where = f"{PROJECT_FILE}:{n}: {key}"
+        if key in ("render.dir", "analysis.dir"):
+            try:
+                if key == "render.dir":
+                    render = res(where, value)
+                else:
+                    analysis = res(where, value)
+            except BadSetting as e:
+                warn.append(f"{e} - ignored")
         elif key == "protect" or key.startswith("protect."):
+            # a blank entry names nothing and is skipped; an entry that names no usable folder stops the start
             parts = value.split(";") if key == "protect" else [value]
             for part in parts:
-                q = res(part)
+                try:
+                    q = res(where, part)
+                except BadSetting as e:
+                    errors.append(f"{e} - that folder would not be protected: fix or remove the entry")
+                    continue
                 if q is not None and q not in protect:
                     protect.append(q)
         else:
             warn.append(f"{PROJECT_FILE}:{n}: unknown key {key}, ignored")
-    return Project(f, render, analysis, protect, warn)
+    return Project(f, render, analysis, protect, warn, errors)
 
 
 def project_found_via(p: "Project | None") -> str:
@@ -110,14 +244,49 @@ def project_found_via(p: "Project | None") -> str:
         return "none"
     if os.environ.get(PROJECT_ENV, "").strip():
         return "MABIBRIDGE_PROJECT"
-    pkg = os.path.normcase(os.path.abspath(ANALYSIS_DIR / "mabiear"))
-    d = os.path.normcase(os.path.abspath(p.file.parent))
-    return "above the install folder" if pkg == d or pkg.startswith(d.rstrip("\\/") + os.sep) else "above the working directory"
+    return "above the install folder"
+
+
+def explicit_file_problem(f: Path) -> str | None:
+    """Why a project file named by MABIBRIDGE_PROJECT cannot be used, or None: it does not exist, is not a regular file
+    or cannot be read as UTF-8 text (the same read as load_project). Its protected folders would silently protect
+    nothing, so the start is refused (0.8.0; it used to warn and run). Same rule as the bridge
+    (ProjectConfig.explicitFileProblem)."""
+    fix = f": fix the path, or set {PROJECT_ENV}=none to run without a project file"
+    # every look at the file is inside the try: on Windows stat() itself can fail (access denied, an unreachable
+    # share), and Path.exists() / is_file() re-raise those; the bridge's Files.exists() answers false instead
+    try:
+        if not f.exists():
+            return f"{PROJECT_ENV} names a project file that does not exist: {f}{fix}"
+        if not f.is_file():
+            return f"{PROJECT_ENV} names something that is not a file: {f}{fix}"
+        f.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError) as e:
+        return f"{PROJECT_ENV} names a project file that cannot be read: {f} ({type(e).__name__}){fix}"
+    return None
+
+
+def _is_file_quiet(f: Path) -> bool:
+    """Path.is_file() that answers False when the file cannot even be looked at (stat fails: access denied, an
+    unreachable share), as the bridge's Files.isRegularFile() does. Used by the searches above the install folder and
+    the starting folder, which must never stop the start with a traceback."""
+    try:
+        return f.is_file()
+    except (OSError, ValueError):
+        return False
 
 
 def find_project() -> Project | None:
-    f = locate_project(os.environ.get(PROJECT_ENV), ANALYSIS_DIR / "mabiear", Path.cwd())
-    return None if f is None else load_project(f)
+    env = os.environ.get(PROJECT_ENV)
+    f = locate_project(env, CODE_DIR)
+    if f is None:
+        return None
+    p = load_project(f)
+    if env is not None and env.strip():           # named explicitly ("none" was answered by locate_project)
+        problem = explicit_file_problem(f)
+        if problem:
+            p.errors.insert(0, problem)           # server.main / configure stop at start with this line
+    return p
 
 
 # Bad argument code shared with the bridge. mabi-ear 0.2.0 and older returned "INVALID_ARGS"; error bodies now
@@ -146,14 +315,37 @@ class EarError(Exception):
 
 class _Config:
     def __init__(self) -> None:
-        self.project: Project | None = find_project()
         self.out_dir_error: str | None = None
         try:
-            self.out_dir: Path = default_out_dir()
-        except ValueError as e:  # relative MABIBRIDGE_OUT: server.configure() stops with this message
+            self.project: Project | None = find_project()
+        except ValueError as e:  # relative MABIBRIDGE_PROJECT: server.configure() stops with this message
+            self.project = None
             self.out_dir_error = str(e)
+        except OSError as e:     # last net: a look at the file system failed; stop at start with one line, no traceback
+            self.project = None
+            self.out_dir_error = f"{PROJECT_ENV}: the project file could not be looked up ({type(e).__name__}: {e})"
+        # a project file 0.7 would have read near the starting folder (set by server.configure)
+        self.unused_project: Path | None = None
+        try:
+            self.out_dir: Path = default_out_dir(project=self.project)
+        except ValueError as e:  # relative MABIBRIDGE_OUT: server.configure() stops with this message
+            self.out_dir_error = self.out_dir_error or str(e)
             self.out_dir = REPO_ROOT / "output" / "analysis"
         self.extra_protect: list[Path] = []
+        # network (UNC) paths in tool arguments: only from the trusted side (environment or --allow-network-paths)
+        self.allow_network: bool = env_allows_network()
+
+
+# Same opt-in as the bridge (mabibridge.engine.PathGuard): a tool argument never sets it.
+NETWORK_ENV = "MABIBRIDGE_ALLOW_NETWORK_PATHS"
+NETWORK_FLAG = "--allow-network-paths"
+NETWORK_PATH = "NETWORK_PATH"
+_YES = {"1", "true", "yes", "on"}
+
+
+def env_allows_network(env: dict | None = None) -> bool:
+    v = (os.environ if env is None else env).get(NETWORK_ENV)
+    return v is not None and v.strip().lower() in _YES
 
 
 def default_out_dir(env: str | None = None, project: "Project | None | bool" = True, repo_root: Path | None = None) -> Path:
@@ -164,10 +356,12 @@ def default_out_dir(env: str | None = None, project: "Project | None | bool" = T
         project = find_project()
     root = REPO_ROOT if repo_root is None else repo_root
     if env and env.strip():
-        v = _unquote(env.strip())
-        if not Path(v).is_absolute():
-            raise ValueError(f"{OUT_ENV} must be an absolute path (for example C:\\mabi-out), got: {env}")
-        return Path(v) / "analysis"
+        try:
+            v = path_setting(OUT_ENV, env)
+        except BadSetting as e:
+            raise ValueError(f"{OUT_ENV} must be an absolute path (for example C:\\mabi-out), got: {env}"
+                             if e.relative else str(e)) from None
+        return v / "analysis"
     if project is not None and project is not False and project.analysis_dir is not None:
         return project.analysis_dir
     return root / "output" / "analysis"
@@ -184,14 +378,101 @@ def protected_roots() -> list[Path]:
 
 # ---------------------------------------------------------------- 경로 도우미
 
+_DRIVE = re.compile(r"[A-Za-z]:\Z")
+_DEVICE = re.compile(r"(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$|CLOCK\$)\Z",
+                     re.IGNORECASE)
+
+
+def is_local_root(p: Path | str) -> bool:
+    r"""Windows: the absolute path starts at a drive letter (C:\). UNC (\\host\share), \\?\ and \\.\ are not
+    local. Elsewhere every absolute path is local. Pure string work, no file access."""
+    if os.name != "nt":
+        return True
+    drive = os.path.splitdrive(os.path.abspath(str(p)))[0]
+    return bool(_DRIVE.match(drive))
+
+
+def _device_name(value: str) -> str | None:
+    if os.name != "nt":
+        return None
+    for part in re.split(r"[\\/]+", value):
+        base = part.split(".", 1)[0].rstrip(" .")
+        if _DEVICE.match(base):
+            return part
+    return None
+
+
+def require_local(value: str, arg: str) -> None:
+    """Refuse a path whose root is not a local drive letter (NETWORK_PATH) unless the server opted in, and Windows
+    device names (BAD_ARGUMENT). Called before any file access: opening a UNC path makes Windows sign in to that host
+    over SMB."""
+    dev = _device_name(value)
+    if dev is not None:
+        raise EarError("BAD_ARGUMENT", f"'{arg}': Windows 장치 이름({dev})은 파일 이름으로 쓸 수 없습니다.",
+                       {"arg": arg, "path": value, "device_name": dev})
+    if not CONFIG.allow_network and not is_local_root(value):
+        raise EarError(NETWORK_PATH, f"'{arg}': 네트워크 경로(\\\\host\\share)는 쓰지 않습니다 — 로컬 드라이브 경로(C:\\…)를 "
+                       f"쓰세요. 공유 폴더에서 일해야 하면 서버를 {NETWORK_FLAG} 또는 환경 변수 {NETWORK_ENV}=1로 띄웁니다.",
+                       {"arg": arg, "path": value, "opt_in": f"{NETWORK_ENV}=1 or {NETWORK_FLAG}"})
+
+
 def _norm(p: Path | str) -> str:
-    """Real path (junctions and symlinks of the existing part resolved, like the bridge), case-folded."""
-    return os.path.normcase(os.path.realpath(os.path.abspath(str(p)))).rstrip("\\/")
+    """Real path (junctions and symlinks of the existing part resolved, like the bridge), case-folded. A network path
+    while network paths are refused stays as written (no file access, so a path read from a file never reaches SMB)."""
+    a = os.path.abspath(str(p))
+    if not CONFIG.allow_network and not is_local_root(a):
+        return os.path.normcase(a).rstrip("\\/")
+    return os.path.normcase(os.path.realpath(a)).rstrip("\\/")
+
+
+def _nearest_existing(a: str) -> str | None:
+    x = a
+    while not os.path.exists(x):
+        up = os.path.dirname(x)
+        if up == x:
+            return None
+        x = up
+    return x
+
+
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return _norm(a) == _norm(b)
 
 
 def is_within(child: Path | str, parent: Path | str) -> bool:
+    """child is parent or inside it. First the real-path strings, then file identity (os.path.samefile: volume serial
+    and file index on Windows) of the child's nearest existing ancestor (and of its real path) and every folder above
+    it, so UNC loopback (with the opt-in), subst drives, junctions, links, 8.3 names and case all match. Callers pass
+    paths that went through require_local or came from the trusted side."""
     c, p = _norm(child), _norm(parent)
-    return c == p or c.startswith(p + os.sep)
+    if c == p or c.startswith(p + os.sep):
+        return True
+    pa = os.path.abspath(str(parent))
+    if not os.path.exists(pa):
+        return False
+    near = _nearest_existing(os.path.abspath(str(child)))
+    if near is None:
+        return False
+    starts = [near]
+    try:
+        real = os.path.realpath(near)
+        if real != near:
+            starts.append(real)
+    except (OSError, ValueError):
+        pass
+    for s0 in starts:
+        x = s0
+        while True:
+            if _same_file(x, pa):
+                return True
+            up = os.path.dirname(x)
+            if up == x:
+                break
+            x = up
+    return False
 
 
 _WIN_BAD_CHARS = set('<>"|?*')
@@ -230,6 +511,7 @@ def check_path_syntax(value: str, arg: str) -> None:
     except (OSError, ValueError) as e:
         raise EarError("BAD_ARGUMENT", f"'{arg}' 경로의 문법이 잘못됐습니다.",
                        {"arg": arg, "path": value, "reason": str(e)})
+    require_local(value, arg)
 
 
 def input_file(value: Any, arg: str) -> Path:
@@ -245,7 +527,48 @@ def input_file(value: Any, arg: str) -> Path:
     return p
 
 
+def write_gate() -> None:
+    """The one check every file this server writes passes: while a project file that 0.7 would have
+    read is not in use (CONFIG.unused_project, set by server.configure), nothing is written. Called by every
+    path check for an output (check_write_dir, hence check_out_dir / plan_output / listen.check_dir) so a tool stops
+    before it analyses anything, and again by the write primitives (write_output, write_audio) so a writer that
+    skipped the path check still writes nothing. tests/test_write_gate.py walks the registered tool list and keeps
+    every write in this module."""
+    if CONFIG.unused_project is not None:
+        raise EarError("PROJECT_FILE_NOT_USED", legacy_reply(CONFIG.unused_project),
+                       {"project_file": str(CONFIG.unused_project), "use": f"{PROJECT_ENV}={CONFIG.unused_project}",
+                        "ignore": f"{PROJECT_ENV}=none"})
+
+
+def check_write_dir(d: Path, arg: str, inputs: Iterable[Path] = ()) -> Path:
+    """A folder this server is about to write into: the write gate, then outside every protected folder
+    (PROTECTED_PATH, any spelling), then outside the folders of `inputs` (the JSON tools' rule). Both refusals carry the
+    documented code PROTECTED_PATH; the second says which folder works (details.use)."""
+    write_gate()
+    inputs = list(inputs)
+    for root in protected_roots():
+        if is_within(d, root):
+            raise EarError("PROTECTED_PATH", f"보호 폴더 안에는 쓸 수 없습니다: {d}", {arg: str(d), "protected": str(root)})
+    for inp in inputs:
+        if is_within(d, inp.parent):
+            use = _folder_beside(inputs)
+            raise EarError("PROTECTED_PATH", f"출력 폴더를 입력 파일이 있는 폴더({inp.parent})나 그 아래로 지정할 수 없습니다: {d}. "
+                           + (f"바로 옆 폴더를 쓰세요. 예: {use}" if use else "입력 파일이 없는 다른 폴더를 지정하세요."),
+                           {arg: str(d), "input": str(inp), **({"use": str(use)} if use else {})})
+    return d
+
+
+def _folder_beside(inputs: list[Path]) -> Path | None:
+    """A folder next to an input's folder that check_write_dir would take, None when there is none to name."""
+    for p in sorted({i.parent for i in inputs}, key=lambda x: (len(x.parts), str(x))):
+        beside = p.with_name(p.name + "_out") if p.name else None
+        if beside and not any(is_within(beside, x) for x in [*protected_roots(), *(i.parent for i in inputs)]):
+            return beside
+    return None
+
+
 def check_out_dir(out_dir: str | None, inputs: Iterable[Path]) -> Path:
+    write_gate()
     if out_dir is None or (isinstance(out_dir, str) and not out_dir.strip()):
         d = CONFIG.out_dir
     else:
@@ -255,15 +578,7 @@ def check_out_dir(out_dir: str | None, inputs: Iterable[Path]) -> Path:
         d = Path(out_dir.strip())
         if not d.is_absolute():
             raise EarError("BAD_ARGUMENT", "'out_dir'는 절대 경로여야 합니다.", {"out_dir": out_dir})
-    for root in protected_roots():
-        if is_within(d, root):
-            raise EarError("PROTECTED_PATH", f"보호 폴더 안에는 쓸 수 없습니다: {d}",
-                           {"out_dir": str(d), "protected": str(root)})
-    for inp in inputs:
-        if is_within(d, inp.parent):
-            raise EarError("PROTECTED_PATH", f"입력 파일이 있는 폴더 안에는 쓸 수 없습니다: {d}",
-                           {"out_dir": str(d), "input": str(inp)})
-    return d
+    return check_write_dir(d, "out_dir", inputs)
 
 
 def check_name(name: Any, fallback_from: Path) -> str:
@@ -305,16 +620,44 @@ def plan_output(out_dir: str | None, name: str, suffix: str, overwrite: bool, in
     return target
 
 
+def _prepare_write(target: Path) -> None:
+    """Every write primitive starts here: the write gate and the protected folders once more (a caller that skipped
+    check_write_dir still writes nothing it should not), then the target's folder is created."""
+    check_write_dir(target.parent, "path")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+
 def write_output(target: Path, text: str, overwrite: bool) -> None:
     tmp = temp_name(target)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
+        _prepare_write(target)
         with open(tmp, "x", encoding="utf-8", newline="\n") as f:
             f.write(text)
     except (OSError, ValueError) as e:
         if is_path_syntax_error(e):
             raise EarError("BAD_ARGUMENT", f"출력 경로의 문법이 잘못됐습니다: {target}",
                            {"path": str(target), "reason": str(e)})
+        raise
+    try:
+        publish(tmp, target, overwrite)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    log.info("wrote %s", target)
+
+
+def write_audio(target: Path, y, sr: int, subtype: str, overwrite: bool) -> None:
+    """Atomic WAV write (temp file + replace/link), same EXISTS semantics as write_output."""
+    sf = _sf()
+    tmp = temp_name(target, ".wav")
+    try:
+        _prepare_write(target)
+        sf.write(str(tmp), y, sr, subtype=subtype, format="WAV")
+    except (OSError, ValueError) as e:
+        if tmp.exists():
+            tmp.unlink()
+        if is_path_syntax_error(e):
+            raise EarError("BAD_ARGUMENT", f"출력 경로의 문법이 잘못됐습니다: {target}", {"path": str(target)})
         raise
     try:
         publish(tmp, target, overwrite)
@@ -439,7 +782,10 @@ def load_meta(path: Path, arg: str = "render_meta") -> dict:
             beats = [b for b in beats if s - 1e-3 <= b < e - 1e-3] or [s]
         else:
             beats = [s]
-        out.append({"measure": num, "start_sec": s, "end_sec": e, "beats": beats})
+        tick, sig = m.get("tick"), m.get("sig")
+        out.append({"measure": num, "start_sec": s, "end_sec": e, "beats": beats,
+                    "tick": tick if isinstance(tick, int) and not isinstance(tick, bool) else None,
+                    "sig": sig if isinstance(sig, str) else None})
     out.sort(key=lambda m: m["start_sec"])
     meta = dict(meta)
     meta["measures"] = out

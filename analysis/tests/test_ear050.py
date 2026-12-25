@@ -316,7 +316,7 @@ def test_vocal_agreement_bad_arguments(tmp_path, game_files):
                                     out_dir=str(tmp_path), name="y")
 
 
-# ---------------------------------------------------------------- 0.5.0 review fixes
+# ---------------------------------------------------------------- lead_check: time-map error, edges of the evidence
 
 @pytest.mark.parametrize("err_ms", [-60, 60])
 def test_lead_check_tolerates_time_map_error(tmp_path, lead_files, err_ms):

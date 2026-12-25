@@ -64,6 +64,11 @@ def _range_warnings(ws: list | None) -> list[str]:
     return out
 
 
+def scored_part(total: int, scored: int) -> str:
+    """', 20마디 중 1마디': how much a mean rests on, when that is not everything."""
+    return f", {total}마디 중 {scored}마디" if scored < total else ""
+
+
 def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int = 5,
           b_offset: int = 0) -> tuple[str, dict]:
     """docs 키: align, chroma, onset, balance, ab, richness(A 쪽과 A/B) + b_chroma, b_onset, b_balance(B 쪽, 선택).
@@ -91,8 +96,9 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
     if al:
         c = al.get("confidence") or {}
         L += ["## 정렬", "",
-              f"- 렌더 0초 = 원곡 **{_f(al.get('offset_sec'), 3)}초**, 첫 마디 시작 = 원곡 {_f(al.get('first_measure_orig_sec'), 3)}초",
-              f"- 템포 비율(원곡 시간 ÷ 렌더 시간) **{_f(al.get('tempo_ratio'), 4)}**",
+              f"- 첫 마디 시작 = 원곡 **{_f(al.get('first_measure_orig_sec'), 3)}초**",
+              f"- 전역 직선: 렌더 0초 = 원곡 {_f(al.get('offset_sec'), 3)}초, "
+              f"템포 비율(원곡 시간 ÷ 렌더 시간) **{_f(al.get('tempo_ratio'), 4)}**",
               f"- 정렬 신뢰도 **{c.get('level', '-')}** (경로 비용 {_f(c.get('mean_path_cost'), 3)}, "
               f"아무렇게나 맞춘 값 {_f(c.get('baseline_cost'), 3)}). {c.get('text', '')}"]
         md = al.get("mapping_decision") or {}
@@ -224,14 +230,32 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
                      f"빠진 음 {_notes(x.get('missing'))}, 더한 음 {_notes(x.get('added'))}")
         summary[pre + "chroma_mean"] = doc.get("mean_score")
         summary[pre + "chroma_bottom"] = [x["measure"] for x in doc.get("bottom", [])[:top_n]]
+        sil = doc.get("one_sided_silence") or []
+        for nm, side_name in (("render", "렌더"), ("original", "원곡")):
+            ms = [x["measure"] for x in sil if x["silent"] == nm]
+            if ms:
+                L.append(f"{who(side)}{side_name}만 무음인 마디 {len(ms)}개(크로마 점수와 따로 봄): "
+                         + ", ".join(own(m, side) for m in ms[:12]) + (" …" if len(ms) > 12 else ""))
+        summary[pre + "one_sided_silence"] = len(sil)
+        if doc.get("stereo"):
+            L.append(f"{who(side)}{doc['stereo']['warning']}.")
         L.append("")
     for doc, side, pre in ((on, "a", ""), (bon, "b", "b_")):
         if not doc:
             continue
-        L.append(f"{who(side)}리듬이 덜 맞는 마디(온셋 F, 평균 {_f(doc.get('mean_f'), 3)}):")
+        fs = [x.get("f") for x in doc.get("measures", [])]
+        total, scored = len(fs), sum(f is not None for f in fs)
+        summary.update({pre + "onset_measures": total, pre + "onset_scored_measures": scored})
+        L.append(f"{who(side)}리듬이 덜 맞는 마디(온셋 F, 평균 {_f(doc.get('mean_f'), 3)}{scored_part(total, scored)}):" if scored
+                 else f"{who(side)}온셋을 비교한 마디가 없습니다. 박이 맞는지는 알 수 없습니다.")
         for i, x in enumerate(doc.get("bottom", [])[:top_n], start=1):
             L.append(f"{i}. {own(x['measure'], side)} — F {_f(x.get('f'), 2)} (렌더 온셋 {x.get('render_onsets')}개, "
                      f"원곡 {x.get('orig_onsets')}개)")
+        gone = doc.get("nothing_to_compare") or {}  # 예전 결과 파일에는 없다
+        if gone.get("count"):
+            from .onset import left_out_line
+            L.append(f"{who(side)}{left_out_line({**gone, 'measures': [own(m, side) for m in gone['measures']]})}")
+            summary[pre + "onset_nothing_to_compare"] = gone["count"]
         summary[pre + "onset_mean_f"] = doc.get("mean_f")
         L.append("")
     if ab:
@@ -243,7 +267,13 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
         if sk:
             L.append(f"(B에 짝이 없어 건너뛴 A 마디 {len(sk)}개: " + ", ".join(str(v) for v in sk[:10])
                      + (" …" if len(sk) > 10 else "") + ")")
+        for nm in ("a", "b"):
+            ms = [x["measure"] for x in (ab.get("one_sided_silence") or []) if x["silent"] == nm]
+            if ms:
+                L.append(f"{nm.upper()}만 무음인 마디 {len(ms)}개(크로마 점수와 따로 봄): "
+                         + ", ".join(own(m, "a") for m in ms[:12]) + (" …" if len(ms) > 12 else ""))
         summary["ab_mean"] = ab.get("mean_score")
+        summary["ab_one_sided_silence"] = len(ab.get("one_sided_silence") or [])
         summary["ab_skipped_count"] = len(sk)
         L.append("")
     if ri:
@@ -259,12 +289,18 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
         L.append(f"- 대역 세기 차(렌더−원곡, 전체 세기 차 {_f(sm.get('level_offset_db'), 1)}dB를 뺀 값): "
                  f"저(<{_f(lo, 0)}Hz) {_f(rel.get('low'), 1)}dB, 중 {_f(rel.get('mid'), 1)}dB, "
                  f"고(≥{_f(hi, 0)}Hz) {_f(rel.get('high'), 1)}dB")
+        sil = sm.get("silent_measures") or []
+        if sil:
+            L.append(f"- 렌더나 원곡이 무음이라 세기 차에서 뺀 마디 {len(sil)}개: "
+                     + ", ".join(own(x["measure"], "a") for x in sil[:12]) + (" …" if len(sil) > 12 else ""))
         L += ["", "가장 빈 마디(음 시작 비율 낮은 순):"]
         for i, x in enumerate((ri.get("emptiest") or [])[:top_n], start=1):
             br = x.get("band_db_rel") or {}
             L.append(f"{i}. {own(x['measure'], 'a')} — 음 시작 {x.get('render_onsets')}/{x.get('orig_onsets')}개"
-                     f"(비율 {_f(x.get('onset_ratio'), 2)}), 대역 모양 차 저 {_f(br.get('low'), 1)} / 중 "
-                     f"{_f(br.get('mid'), 1)} / 고 {_f(br.get('high'), 1)}dB")
+                     f"(비율 {_f(x.get('onset_ratio'), 2)}), "
+                     + ("무음이라 세기 차 없음" if x.get("silent") else
+                        f"대역 모양 차 저 {_f(br.get('low'), 1)} / 중 {_f(br.get('mid'), 1)} / 고 "
+                        f"{_f(br.get('high'), 1)}dB"))
         L.append("")
         L.append("음 시작 비율은 원곡 녹음(드럼·보컬·마스터링 포함)과 견준 값이다. 원곡 쪽 온셋이 덜 잡혀 1을 넘기도 하므로 "
                  "절대값보다 마디 사이 순위와 버전 사이 변화를 본다.")

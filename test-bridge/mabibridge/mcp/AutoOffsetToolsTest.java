@@ -76,7 +76,7 @@ public class AutoOffsetToolsTest {
 	private Object[] call(String tool, JsonObject args) {
 		JsonObject p = new JsonObject();
 		p.addProperty("name", tool);
-		p.add("arguments", args == null ? new JsonObject() : args);
+		p.add("arguments", McpTestCalls.full(tool, args == null ? new JsonObject() : args));
 		JsonObject m = new JsonObject();
 		m.addProperty("jsonrpc", "2.0");
 		m.addProperty("id", 1);
@@ -107,7 +107,7 @@ public class AutoOffsetToolsTest {
 	public void defaultRangeFindsNothingAndSaysSo() {
 		JsonObject r = ok("compare", McpServerTest.obj("from_measure", 1, "to_measure", 4, "measure_offset", "auto"));
 		assertEquals(0, r.get("measure_offset_used").getAsInt());
-		assertEquals(5, r.getAsJsonObject("measure_offset_scores").size()); // 0~4(악보 쪽 시작이 1보다 작은 차는 뺌)
+		assertEquals(8, r.getAsJsonObject("measure_offset_scores").size()); // -3~4(-4면 참조 1~4마디가 모두 악보 시작 전)
 		assertTrue(notes(r), notes(r).contains("모든 후보에서 맞는 음이 0개라 0으로 비교함"));
 		assertTrue(r.get("text").getAsString(), r.get("text").getAsString().contains("주의: measure_offset auto"));
 	}
@@ -117,7 +117,7 @@ public class AutoOffsetToolsTest {
 		JsonObject r = ok("compare", McpServerTest.obj("from_measure", 1, "to_measure", 4, "measure_offset", "auto",
 				"auto_offset_max", 8));
 		assertEquals(6, r.get("measure_offset_used").getAsInt());
-		assertEquals(9, r.getAsJsonObject("measure_offset_scores").size()); // 0~8
+		assertEquals(12, r.getAsJsonObject("measure_offset_scores").size()); // -3~8
 		assertEquals(16, r.getAsJsonObject("measure_offset_scores").get("6").getAsInt());
 		assertFalse(notes(r), notes(r).contains("measure_offset auto"));
 		// 범위 끝(±6)에 걸리면 넓혀 보라는 알림

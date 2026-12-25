@@ -63,6 +63,21 @@ public final class McpSmoke {
 		System.exit(code);
 	}
 
+	/**
+	 * cmd.exe by its full path (SystemRoot, then System32). A bare "cmd" would be looked up by CreateProcess, which
+	 * searches the current folder before System32.
+	 */
+	static String cmdExe() {
+		String root = System.getenv("SystemRoot");
+		if (root != null && !root.isBlank()) {
+			Path p = Path.of(root.strip(), "System32", "cmd.exe");
+			if (p.isAbsolute() && Files.isRegularFile(p)) {
+				return p.toString();
+			}
+		}
+		return Path.of("C:\\Windows", "System32", "cmd.exe").toString();
+	}
+
 	static Path repoRoot() throws URISyntaxException {
 		Path code = Path.of(McpSmoke.class.getProtectionDomain().getCodeSource().getLocation().toURI());
 		return code.toAbsolutePath().getParent();
@@ -87,7 +102,7 @@ public final class McpSmoke {
 			cmd.addAll(McpClient.childCommand(root, home, null, null, List.of()));
 		} else {
 			// cmd /d /s /c ""<path>"": /s strips only the outer quotes, so a path with & ( ) ! or spaces survives
-			cmd.add("cmd");
+			cmd.add(cmdExe());
 			cmd.add("/d");
 			cmd.add("/s");
 			cmd.add("/c");
@@ -181,7 +196,7 @@ public final class McpSmoke {
 
 		notifyOnly("notifications/initialized");
 
-		request("tools/list", "tools/list (39개, compare·render_wav·score_finalize 포함)", new JsonObject(), r -> {
+		request("tools/list", "tools/list (47개, compare·render_wav·score_finalize·score_audit·omr_pdf 포함)", new JsonObject(), r -> {
 			JsonArray tools = r.getAsJsonObject("result").getAsJsonArray("tools");
 			boolean hasCompare = false;
 			for (JsonElement t : tools) {
@@ -194,7 +209,7 @@ public final class McpSmoke {
 				}
 			}
 			lastNote = "도구 " + tools.size() + "개";
-			return tools.size() == 39 && hasCompare;
+			return tools.size() == 47 && hasCompare;
 		});
 
 		call("project_new", obj("title", "smoke"), false, null);

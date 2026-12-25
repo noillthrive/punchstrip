@@ -50,7 +50,7 @@ public class ProfileToolsTest {
 	private Object[] call(String tool, JsonObject args) {
 		JsonObject p = new JsonObject();
 		p.addProperty("name", tool);
-		p.add("arguments", args == null ? new JsonObject() : args);
+		p.add("arguments", McpTestCalls.full(tool, args == null ? new JsonObject() : args));
 		JsonObject m = new JsonObject();
 		m.addProperty("jsonrpc", "2.0");
 		m.addProperty("id", 1);
@@ -114,7 +114,7 @@ public class ProfileToolsTest {
 		ok("project_save_as", obj("path", mmi.toString()));
 		ok("track_add", obj("name", "플룻", "program", 5)); // 현재 프로젝트는 2트랙, 저장한 파일은 1트랙
 		Path out = tmp.resolve("p").resolve("저장.profile.json");
-		JsonObject r = ok("score_profile", obj("path", mmi.toString(), "out_path", out.toString()));
+		JsonObject r = ok("score_profile", obj("path", mmi.toString(), "out_path", out.toString(), "detail", false));
 		assertEquals(out.toString(), r.get("out_path").getAsString());
 		assertFalse(r.has("profile"));
 		assertEquals(1, r.getAsJsonObject("summary").get("tracks").getAsInt());

@@ -1,90 +1,111 @@
-# 펀치스트립(punchstrip) — 마비노기 MML MCP Bridge
+![punchstrip 배너 — 마비노기 매듭 문양과 16트랙 총보](docs/images/banner.png)
 
-AI 모델이 **MabiIcco**(마비노기 MML 편집기)를 쓸 수 있게 하는 MCP 서버. AI에게 몇 인 악보로 만들지, 자브키엘을 사용할지 지시하고 만들고 싶은 곡의 MIDI와 원곡 음원(스템 분리된 음원이면 더 좋습니다)을 전달하고 마비꼬용 mmi 파일을 받으세요.
+# punchstrip — AI와 함께 찍는 마비노기 합주 악보
 
-- **mabiicco** (Java, 도구 39개) — MabiIcco를 창 없이 움직이는 **브리지**. 악보(.mmi) 만들기·열기·저장, 트랙·음 편집, MML 글자 수·랭크 한도 확인, 참고 MIDI 읽기와 비교, 오프라인 WAV 렌더, 합주용 마무리.
-- **mabi-ear** (Python, 도구 18개) — 렌더한 소리와 원곡 녹음을 비교하는 **귀**. 정렬, 크로마, 온셋, 풍성함, 밸런스, 보고서, 스템에서 타격·음 뽑기, 듣기용 발췌, 악보 리드의 음 단위 원곡 대조, 노래와의 일치.
+English: [README.en.md](README.en.md)
 
-punchstrip 0.7.1 = 브리지 0.7.0 + mabi-ear 0.5.0.
+punchstrip은 AI 에이전트가 마비노기 악보 편집기 MabiIcco(마비꼬)를 대신 다루어 `.mmi` 악보 파일을 만들고 다듬을 수 있게 해 주는 도구입니다. 영상 주소나 녹음만으로 편곡의 초안을 세울 수 있고, 악보나 MIDI가 있다면 독주부터 16인 합주까지 원하는 편성으로 정밀하게 완성할 수 있습니다.
 
-> **MabiIcco 필수.** punchstrip에는 MabiIcco의 코드가 포함되어 있지 않습니다. 설치된 MabiIcco의 엔진(`MabiIcco.jar`)을 불러와 사용하며 **MabiIcco가 설치된 곳에서만 작동합니다.** MabiIcco는 원 제작자 たんらる 님의 프로그램이고 공식 배포처는 <https://github.com/fourthline/mmlTools> 입니다.
+**punchstrip에는 MabiIcco가 들어 있지 않으며, MabiIcco가 설치된 PC에서만 동작합니다.**
 
-## 퀵 스타트
+인원수와 악기 편성을 자유롭게 바꾸는 일, 녹음을 귀로 받아 적어 초안을 잡는 일, 원곡과 한 음씩·파트별 음량까지 대조하는 일, 게임 안에서만 드러나는 연주 문제를 미리 찾는 일, 악보 PDF를 읽는 일까지 전문 음악 기능을 다루는 AI 에이전트와 대화하며 풀어 갈 수 있습니다.
 
-사용하는 에이전트에게 아래 문장을 붙여넣으세요.
+![punchstrip 주요 흐름 — 음원 초안, 악보·MIDI 편곡, 에이전트 대화, 1–16인 합주](docs/images/features.png)
+
+## 바로 시작
+
+명령어를 직접 입력하실 필요는 없습니다. 내 PC에서 동작하는 AI 에이전트 앱(Claude, Gemini, ChatGPT 등)에 아래 문장을 그대로 붙여 넣어 주시면 설치부터 연결까지 안내해 드립니다.
 
 ```text
-이 PC에 punchstrip(https://github.com/noillthrive/punchstrip)을 설치해 주세요. 설치 순서 문서 https://raw.githubusercontent.com/noillthrive/punchstrip/main/INSTALL.md 를 읽고 처음부터 차례대로 실행하고 MabiIcco 폴더처럼 직접 찾지 못한 정보만 물어보세요. mabiicco와 mabi-ear 두 MCP 서버를 모두 등록한 뒤, smoke-test.cmd의 마지막 줄과 두 서버의 도구 수(mabiicco 39개, mabi-ear 18개)를 알려 주세요.
+https://github.com/noillthrive/punchstrip 의 INSTALL.md를 읽고 이 PC에 설치해 줘. 못 찾은 정보만 물어봐 줘.
 ```
 
-클로드 코드처럼 PC에서 명령을 실행할 수 있는 에이전트에게 맡기고, 설치가 끝나면 에이전트를 다시 시작해야 서버가 보입니다.
+- 운영체제: Windows 10/11 64비트 PC
+- MabiIcco: 원 제작자 たんらる 님의 공식 배포처 <https://github.com/fourthline/mmlTools> 에서 먼저 설치해 주세요.
+- 마비노기: 게임 안 악기 음원 파일로 악보를 소리로 뽑아 들을 때 사용합니다. 음원이 없어도 악보 편집과 저장은 가능합니다.
+- AI 에이전트 앱: PC에서 명령을 실행하고 외부 도구 연결 방식인 MCP를 지원하는 앱이 필요합니다. 클로드 코드, 안티그래비티에서 동작 확인했습니다.
+- 함께 필요한 실행 환경: Java 17 이상과 Python 3.11은 설치 과정에서 에이전트가 허락을 받고 대신 준비해 드립니다.
 
-## 무엇을 위한 도구인가
+설치 폴더 경로는 영문과 숫자만 사용해 주시고, 설치가 끝나면 에이전트 앱을 한 번 껐다가 다시 켜야 도구가 보입니다. 전체 설치·삭제 안내는 [`INSTALL.md`](INSTALL.md)에, AI 에이전트용 도구 목록과 기술 문서는 [`AGENTS.md`](AGENTS.md)에 정리되어 있습니다.
 
-### 작곡 초심자를 위해
-마비꼬가 설치되어 있고, 좋아하는 곡의 MIDI를 가지고 있고, 원곡 음원을 가지고 있다면 사용하는 에이전트에게 합주용 작곡 파일(mmi)을 만들어달라고 요청해보세요. 이 도구가 작곡에 관심을 가지게 되는 계기가 되면 좋겠습니다.
+## 이렇게 말해 보세요
 
-### 전문 코더를 위해
-편곡에는 손이 많이 가지만 귀가 필요 없는 일이 많습니다. MIDI나 스템에서 초안을 잡고, 글자 수를 세어 한도에 맞추고, 실제로 울리는 옥타브가 서로 다른 악기 사이에서 옮겨 적고, 렌더해서 원곡과 비교하는 일처럼 punchstrip은 이런 기계적인 일 대략 80%를 AI에 맡겨 편곡자가 귀가 필요한 나머지에 시간을 쓰게 하고자 합니다.
+설치가 끝났다면 에이전트에게 평소 말씀하시듯 요청하시면 됩니다.
 
-두 경우 모두 마지막 판단은 사용자께서 직접 해 주세요.
+- "이 MIDI랑 원곡 음원으로 4인 합주 악보 만들어 줘. 자브키엘 없이 1랭크 한 장에 맞게 해 줘."
+- "이 악보 PDF를 읽어서 음자리표나 박자가 의심스러운 마디를 먼저 보여 줘."
+- "이 녹음 파일로 punchstrip-draft 밑그림을 뽑고 보고서 질문을 보여 줘."
+- "27–34마디를 WAV로 렌더해서 원곡이랑 비교하고, 고친 곳은 전후 비교 파일로 묶어 줘."
 
-## 필요한 것
+## 주요 기능
 
-- **마비노기와 MabiIcco**: 둘 다 설치된 환경을 기준으로 한다. MabiIcco는 <https://github.com/fourthline/mmlTools> 의 Releases에서 받는다. 마비노기의 악기 음원 `mp3\MSXspirit01.dls`~`MSXspirit05.dls`는 소리 렌더에 쓴다. 악보 편집과 저장은 음원 없이 된다.
-- **64비트 Java 17 이상**. MabiIcco에 딸린 `runtime\`에는 `java.exe`가 없어서 따로 설치한다.
-- **Python 3.11**과 `py` 런처. mabi-ear의 패키지가 3.11에 맞춰 고정되어 있다.
-- **Windows 10/11** 64비트.
-- **MCP 클라이언트**.
+### 핵심 기능
 
-## 직접 설치하려면
+#### 1–16인 합주 편곡과 편성
+원곡 MIDI나 악보 프로그램에서 내보낸 MusicXML, 기존 MML을 바탕으로 독주부터 16인 합주까지 원하는 인원수와 악기 편성을 자유롭게 구성합니다. 인원수와 악기, 여러 장으로 나눠 연주하는 자브키엘 악보집을 쓸지를 말씀하시면 새 `.mmi` 악보를 만들고 편성을 잡아 줍니다. 박자가 흔들리는 MIDI를 일정한 템포와 격자에 맞추거나, 같은 악기 트랙을 한 트랙의 멜로디·화음1·화음2로 합치고, 반복 구간을 다른 마디로 복사하는 작업도 함께 처리합니다.
 
-전체 순서와 명령은 `INSTALL.md`에 있습니다. 에이전트도 같은 문서를 따릅니다. 핵심 순서는 다음과 같습니다.
+#### 원곡 대조와 인게임 연주 점검
+악보를 마비노기 악기 소리로 연주해 WAV 음원 파일로 뽑는 렌더 기능으로 곡 전체나 원하는 마디·트랙을 바로 들어 보실 수 있습니다. 원곡과 편곡을 같은 구간으로 나란히 잘라 듣기 편한 비교 음원을 만들거나, 고친 곳마다 전후를 차례로 들려주는 음원을 각 구간 시작 시간과 함께 한 파일로 받으실 수 있습니다.
 
-1. Java 17 이상과 Python 3.11을 설치한다.
-2. [Releases](https://github.com/noillthrive/punchstrip/releases)의 `punchstrip-<버전>-win.zip`을 쓰기 가능한 영문 경로에 푼다. 예: `C:\mabi-mcp`.
-3. 환경 변수 `MABIICCO_APP`에 MabiIcco의 `app` 폴더를 넣는다. `MabiIcco.jar`와 `lib\`가 들어 있는 폴더다. 게임 음원 자동 검색이 실패할 때만 `MABI_DLS`에 마비노기의 `mp3` 폴더를 넣는다.
-4. `C:\mabi-mcp\smoke-test.cmd`를 실행해 마지막 줄 `PASS`를 확인한다.
-5. `C:\mabi-mcp\analysis\run-ear.cmd --help`를 한 번 실행해 mabi-ear의 파이썬 환경을 만든다.
-6. MCP 클라이언트에 `bridge\run-bridge.cmd`와 `analysis\run-ear.cmd`를 stdio 서버로 등록한다.
+편곡한 악보를 기준 MIDI나 원곡 음원과 한 음씩 대조해 빠진 음, 틀린 리드 음, 묻히는 파트, 저음이 뭉치는 구간을 보고서로 정리해 드리고, 믹스 안에서 파트별 음량이 원곡과 크게 다른 구간도 따로 알려 드립니다. 노래·베이스·드럼처럼 파트를 나눈 스템 음원이 있으면 더 정확하게 대조하고 각 파트의 음이나 타격을 뽑아 쓸 수 있으며, 노래 스템으로는 음높이는 맞지만 늦게 들어가거나 길게 끄는 음까지 짚어 줍니다.
 
-저장소에서 직접 빌드하는 방법은 `BUILD.md`.
+편집기나 렌더에서는 잘 들려도 게임 안에서만 드러나는 문제도 미리 점검합니다. 같은 트랙의 두 파트가 같은 음을 동시에 낼 때 소리가 끊기는 현상, 3초를 넘겨 끊기는 마이크 긴 음, 낮은 세기에서 안 들리는 타악기, 음이 울리는 중간의 템포 변경을 찾아 알려 줍니다. 악기가 소리를 내지 못하는 음역에 놓인 음도 함께 알려 줍니다. 작곡 랭크 글자 수 한도를 넘기면 파트 자리 바꾸기와 짧은 쉼표 메우기처럼 음을 지우지 않는 방법부터 제안하고, 필요하면 세기나 음 길이를 다듬거나 여러 장으로 나눠 저장합니다.
+
+### 필요할 때 더하는 확장 기능
+
+#### 악보 PDF·이미지 읽기 — Audiveris 연동
+악보 PDF나 그림에서 음표를 읽어 편곡하고 싶으실 때 연결해 쓰는 확장 기능입니다. 에이전트에게 악보 PDF를 읽고 싶다고 말씀하시면 무료 오픈소스 악보 인식기 Audiveris를 허락을 받아 설치하고 바로 연결해 드립니다. 악보를 읽어 오면 박자·음자리표·옥타브 표시가 의심스러운 마디를 먼저 추려 보여 주며, 틀린 부분만 모아 적는 수정 메모인 바로잡기 목록을 함께 작성해 다시 읽으면 MIDI와 똑같이 편곡을 이어 갈 수 있습니다.
+
+#### 녹음·영상 주소로 초안 잡기 — `punchstrip-draft`
+MIDI도 악보도 없는 곡을 위한 선택 확장입니다. `draft` 폴더에 준비되어 있어 필요하실 때만 따로 설치해 쓰실 수 있습니다. 음원 파일 하나만 있으면 노래·베이스·드럼·화음 힌트 네 파트로 나눈 참고 MIDI와 구간별 점검 보고서를 만들어 편곡의 밑그림을 잡아 줍니다.
+
+보고서의 질문은 해당하는 곳을 빠짐없이 세어, 들어 볼 마디와 원곡의 시간을 적어 줍니다. 왼쪽과 오른쪽 소리를 합칠 때 서로 지워져 음이 빠졌을 수 있는 곳도 알려 드리므로, 그런 곳은 이어폰으로 들어 보시면 됩니다. 멜로디보다 훨씬 낮아 말소리로 보이는 음은 빼고 그 자리를 표시하며, 멜로디가 두 가지로 들린 곳은 임의로 고치지 않고 목록으로 보여 드립니다.
+
+원하시면 **녹음 파일 대신 영상이나 음원의 인터넷 주소를 건네실 수도 있습니다.** 이 기능은 기본으로 꺼져 있으며 사용자가 따로 설치한 내려받기 도구를 사용하고, 해당 음원을 내려받을 권리는 사용자에게 있어야 합니다. 자세한 안내는 [`draft/README.md`](draft/README.md)에 있습니다.
+
+## 알아두실 점
+
+녹음만으로 뽑은 결과는 편곡을 시작하기 위한 초안이고, 원곡 비교 점수는 원곡과 얼마나 닮았는지를 잴 뿐 듣기 좋은지를 판단하지 않습니다. 글자 수 줄이기도 규칙만 따르므로, 바꾼 뒤에는 렌더한 소리와 인게임 합주로 직접 확인해 주셔야 합니다.
+- 편집·비교·렌더·분석은 자동 테스트로, 게임 안 동작은 만든 사람이 합주로 두 가지를 확인했습니다. 그 밖의 게임 안 동작은 인게임 합주에서 확인해 주세요. 오프라인 WAV 렌더는 MabiIcco 창의 WAV 내보내기와 미세하게 다를 수 있으며, 악기별 들리는 음 표도 렌더 기준으로 확인했습니다.
+- 파트를 나누지 않은 원곡 전체 음원만으로 리드 음을 대조하면 반주 화음이 노래보다 큰 구간에서 맞은 음도 틀렸다고 나올 수 있습니다. 스템 기반 분석에는 직접 분리한 스템이 필요하며, 소리 분석은 WAV·FLAC·MP3만을 직접 지원해 현재 다른 확장자는 에이전트의 변환이 필요합니다.
+- 마이크와 노래 악기는 소리가 나는 음역이 좁아 범위 밖 음은 소리가 나지 않으며, 점검에서 경고로 알려 줍니다.
+- Audiveris 악보 인식은 기타 TAB, 드럼 보표, 손글씨를 읽지 못하며 스캔한 종이 악보의 정확도는 확인하지 않았습니다. 깨끗한 PDF에서도 음자리표나 옥타브 표시가 틀릴 수 있어 눈으로 확인해 바로잡기 목록을 적어 주셔야 합니다. 출처를 모르는 PDF나 그림은 Audiveris가 직접 여므로 일반 파일과 똑같이 주의해 주세요.
+
+## 0.8.0 보안 업데이트
+
+**0.7.x 이하 버전을 쓰고 있다면 0.8.0으로 업데이트해 주세요.** 0.8.0에서는 보호해 둔 폴더를 다른 경로 표기로 우회하던 허점을 고치고, 다른 컴퓨터의 공유 폴더를 가리키는 네트워크 경로와 악보 인식 도구의 PC 환경 정보 노출을 막았습니다. 또 인터넷에서 받은 폴더 안에서 도구를 시작해도, 그 폴더에 든 파일이 도구의 동작을 바꾸지 못하게 했습니다.
+
+0.8.0으로 처음 설치하셨다면 따로 설정하실 것은 없습니다. 0.7.x에서 작업 폴더나 그 위 폴더에 둔 프로젝트 파일(`mabibridge-project.properties`)만 이제 자동으로 읽지 않습니다. 그런 파일이 있으면 서버가 알려 주고 파일 쓰기를 멈추니, 계속 쓰려면 환경 변수 `MABIBRIDGE_PROJECT`에 그 파일의 전체 경로를, 쓰지 않으려면 `none`을 넣어 주세요. 에이전트에게 이 문장을 보여 주면 설정해 줍니다.
 
 ## 시그니처 사운드
 
-곡을 다 만들면 AI가 `score_finalize`를 한 번 불러 다음과 같은 작업을 수행합니다.
+곡을 다 만들고 마무리를 부탁하시면, 곡 맨 앞에 모든 트랙이 함께 연주하는 짧은 조율 구간인 시그니처와 끝 맞춤이 들어갑니다.
 
-- **머리 마디와 "시–레–솔–미"(B–D–G–E)**: 곡 앞에 온마디 1마디를 기본으로 넣고, 그 안에서 모든 트랙이 같은 짧은 구간을 연주합니다. 시·레·솔은 짧게, 미는 길게. 구간 길이는 4/4·보통 빠르기에서 정확히 반 마디이며, 빠르기에 따라 32분·16분·8분음표 단위로 바뀝니다. 음높이는 악기에 따라서만 정해져서, 같은 악기면 어느 악보에서나 같은 음이 들립니다. **이 도구를 부른 뒤에는 마디 번호가 머리 마디 수만큼 커진다.** 응답의 `measures_inserted`가 그 수다. 빠른 곡이나 짧은 박자에서는 2마디가 되기도 합니다.
-- **끝 맞춤**: 먼저 끝나는 파트 끝에 세기 0인 소리 없는 짧은 음을 하나 넣어 **모든 연주자가 같은 순간에 끝나게** 합니다.
+- 시그니처: 곡 앞에 보통 1마디, 빠른 곡이나 짧은 박자에서는 2마디의 머리 마디를 넣고 "시–레–솔–미"(B–D–G–E)를 연주합니다. 시·레·솔은 짧게, 미는 길게 울리며 4/4 보통 빠르기에서 정확히 반 마디 길이이고 빠르기에 따라 32분·16분·8분음표 단위로 바뀝니다. 음높이는 악기에 따라서만 정해져 같은 악기면 어느 악보에서나 같은 소리가 들립니다. **시그니처를 넣으면 곡의 마디 번호가 머리 마디 수만큼 뒤로 밀립니다.**
+- 끝 맞춤: 먼저 끝나는 파트 맨 뒤에 세기 0인 소리 없는 짧은 음을 하나 넣어 모든 연주자가 같은 순간에 끝나도록 맞춥니다.
 
-**시그니처·끝 맞춤 빼기**: "시그니처는 빼 주세요" → `signature: false`, "끝 맞춤은 하지 마세요" → `end_padding: false`로 뺍니다. 미리 보기는 `dry_run: true`로 합니다.
+원하지 않으시면 에이전트에게 시그니처나 끝 맞춤을 빼 달라고 하거나 미리 보기만 요청하시면 됩니다. 이미 넣은 뒤에도 에이전트에게 되돌려 달라고 하거나, MabiIcco에서 맨 앞 머리 마디와 트랙 맨 끝의 세기 0 음을 지우면 빠집니다. 원래 첫 박에도 시작 템포를 함께 적어 두어 머리 마디를 지워도 템포는 남지만, 템포 복사에는 트랙마다 3–7자가 들어 자리가 모자라면 복사만 빼고 경고로 알려 줍니다. 그때는 머리 마디를 지운 뒤 알려 준 시작 템포를 다시 넣어 주세요.
 
-**넣은 내용 되돌리기**: 응답의 `snapshot_id`로 `restore`합니다. 또는 MabiIcco에서 머리 마디 `measures_inserted`개를 앞에서부터 지웁니다. 템포는 그대로 남습니다. 도구가 같은 템포를 원래 첫 박에도 적어 두기 때문입니다. 이 템포 복사는 트랙마다 3~7자를 쓰고, 자리가 모자라면 그 복사만 빼고 경고 `tempo_copy_omitted`로 알립니다. 그때는 머리 마디를 지운 뒤 알려 준 시작 템포를 다시 넣습니다. 끝 맞춤은 그것을 넣은 트랙마다 맨 끝의 세기 0 음을 지우면 빠집니다.
+시그니처는 이 도구로 만든 악보를 알아볼 수 있게 하기 위해 넣습니다. **이 도구로 다른 사람의 편곡을 무단으로 수정해 배포하는 것을 금합니다.**
 
-**넣은 이유**: 이 도구로 만든 악보를 알아볼 수 있게 하기 위해, **이 도구로 다른 사람의 편곡을 무단으로 수정해 배포하는 것을 금합니다.**
+## 지켜 주실 약속
 
-## 한계와 주의
-
-- **확인한 범위**: Windows, Java 17.0.19, Python 3.11.9, MabiIcco 1.5.11 및 1.5.12, 클로드 코드에서 확인했습니다. JUnit·pytest와 합성 자료를 쓴 자동 시험은 악보 편집·글자 수·비교·렌더·마무리·분석의 동작을 확인하며 게임 안에서는 만든 사람이 합주로 두 가지를 확인했습니다. 그 밖의 게임 안 동작은 합주에서 확인해주세요.
-- **글자 수·랭크 한도**는 MabiIcco의 표를 따르며 `score_stats`의 `rank` 기본값은 1랭크입니다. 노래 파트가 있는 트랙에는 노래 칸 포함 한도, 없는 트랙에는 노래 칸 제외 한도 1600/1200/900을 기본으로 적용합니다.
-- **마이크·노래·코러스**: 마이크와 타입 V 노래 악기 80~94·120·121은 노래 칸만 연주하며 그런 트랙의 노래 제외 기준을 `song_rule: "song_excluded"`로 지정하면 경고 `song_rule_voice`가 납니다. 다른 트랙의 노래 칸을 울리는 `song_program`은 코러스 100·110만 받습니다. 마이크·노래가 소리 내는 적은 음의 범위는 좁습니다. 범위 밖 음은 `silent_note` 경고가 나고, 자세한 범위는 `bridge/README.md` "들리는 음"에 있습니다.
-- **렌더**: 소리 렌더와 3MLE `.mml` 읽기, 기본 설정의 `instruments`에는 마비노기 DLS가 필요합니다. `instruments`에 `dls:false`를 주면 내장 표를 씁니다. 렌더는 JDK 내장 신시사이저로 하므로 MabiIcco 창의 WAV 내보내기와 샘플 단위로는 다릅니다. 구체적인 차이는 자동 게인, 6.8 ms보다 짧은 음, 모바일 타악기의 무작위 음에서 나며, 자세한 내용은 `BUILD.md`에 있습니다. 악기에 따라 적은 음보다 1~2옥타브 높게 울리므로, 원곡 음높이를 옮길 때는 `pitch_mode: "sounding"`을 쓰세요.
-- **mabi-ear**: 유사도는 원곡과 닮은 정도를 재고 분리된 스템 기반으로 판단하는 스템 도구에는 직접 분리한 스템이 필요합니다. `lead_check`를 **전체 믹스**로 돌리면 반주의 화음 음이 노래보다 세게 잡히는 곳에서는 멀쩡한 음도 틀림으로 나옵니다. 측정한 한 곡에서 맞다고 본 음의 10 % 가까이였고, 보컬 스템으로는 1 % 안팎이었습니다. 그래서 믹스 결과는 의심 목록으로 쓰고, **스템**과 노래 전사가 있으면 그것으로 확인하세요. `phone_version`·`excerpt_ab`는 출력 경로를 생략하면 `MABIBRIDGE_OUT`과 상관없이 입력 파일 옆에 씁니다.
-- **설치 폴더**는 쓰기 가능한 영문 경로여야 하며, jar를 다시 빌드하면 떠 있는 서버를 다시 띄웁니다.
+**마지막 판단과 책임은 사람에게 있으며, 기존 마비노기 코더들의 창작을 존중해 주시기 바랍니다.**
 
 ## 라이선스
 
-punchstrip은 비상업 사용 및 수정, 배포를 허용하며 PolyForm Noncommercial License 1.0.0을 따릅니다. 전문은 `LICENSE`에 있습니다. 사본을 나눌 때는 라이선스와 함께 아래 한 줄을 그대로 넣어주세요.
+punchstrip은 개인 취미·연구·공유 같은 비상업 목적의 사용과 수정, 배포를 허용하는 PolyForm Noncommercial License 1.0.0을 따릅니다. 전문은 [`LICENSE`](LICENSE)에 있습니다. 사본을 나눌 때는 라이선스와 함께 아래 한 줄을 그대로 넣어 주세요.
 
 ```text
 Required Notice: Copyright noillthrive (https://github.com/noillthrive/punchstrip)
 ```
 
-MabiIcco의 동작을 그대로 따른 세 파일의 해당 부분은 원 제작자 たんらる 님의 작업을 따르며, 목록과 설명은 `NOTICE`에 있습니다. MabiIcco와 그 바이너리, 게임 음원은 이 저장소에 들어 있지 않고 각 권리자의 것입니다. 함께 들어 있는 제3자 라이브러리는 Gson뿐이며 `NOTICE`에 적혀 있습니다. JUnit·Hamcrest는 시험용 의존성으로 `lib/test/README.md`에 따라 따로 준비하세요.
+GUI 없이 MabiIcco와 같은 결과를 내기 위해 동작을 맞춘 세 파일의 해당 부분은 원 제작자 たんらる 님의 작업을 따르며, 목록과 설명은 [`NOTICE`](NOTICE)에 있습니다. MabiIcco와 그 바이너리, 마비노기 게임 음원은 이 저장소에 들어 있지 않고 각 권리자의 것입니다. 함께 들어 있는 제3자 라이브러리는 Gson(Apache 2.0)뿐이며 [`NOTICE`](NOTICE)에 적혀 있습니다. 선택 확장인 `punchstrip-draft`의 AI 모델과 악보 인식용 Audiveris(GNU AGPL v3)도 각 배포처의 라이선스에 따라 사용자 PC에서 따로 내려받으며, `punchstrip-draft` 역시 비상업 용도로만 사용합니다.
 
 ## 만든 사람
 - LT 크라우리제
 - Anthropic Claude
+- Google Gemini
 
 ## 스페셜 땡스
 - MabiIcco 원 제작자 たんらる 님 (https://github.com/fourthline/mmlTools)
@@ -95,94 +116,6 @@ MabiIcco의 동작을 그대로 따른 세 파일의 해당 부분은 원 제작
 - LT 남븝 님
 - 마도카 작곡 게시판의 존경하는 코더님들
 
-## English summary
+## 표기와 안내
 
-**punchstrip** lets an AI model use **MabiIcco**, the MML editor for the game Mabinogi, through two MCP servers: **mabiicco** (Java, 39 tools: headless score editing, MML size and rank checks, reference-MIDI comparison, offline WAV rendering, ensemble finishing) and **mabi-ear** (Python 3.11, 18 tools: aligning and comparing renders with the original recording, stem extraction helpers, listening excerpts, a note-by-note check of the score's lead, agreement with the singing). Tell the AI how many players the score is for and whether to use 자브키엘, give it a MIDI of the song and the original recording (separated stems work even better), and get back an `.mmi` file for MabiIcco.
-
-- **It contains no MabiIcco code and requires an installed MabiIcco** (1.5.11 and 1.5.12 are confirmed to work). Get MabiIcco from its author: <https://github.com/fourthline/mmlTools>. Without it the bridge stops with a message saying so.
-- **Requirements:** Windows 10/11 x64, Java 17+, Python 3.11 with the `py` launcher, MabiIcco, Mabinogi installed (for the `MSXspirit0*.dls` sound banks), an MCP client (tested with Claude Code).
-- **Install:** give the Quick Start prompt above (퀵 스타트) to an agent that can run commands, or follow `INSTALL.md` yourself: unzip the latest `punchstrip-<version>-win.zip` to a writable ASCII path such as `C:\mabi-mcp`; set `MABIICCO_APP` to MabiIcco's `app` folder (and `MABI_DLS` to Mabinogi's `mp3` folder only if the sound banks are not found); run `smoke-test.cmd` (prints PASS/FAIL); run `analysis\run-ear.cmd --help` once; register `bridge\run-bridge.cmd` and `analysis\run-ear.cmd` as stdio MCP servers.
-- **For beginners:** if you have MabiIcco, a MIDI of a song you love and the original recording, ask your agent to make an ensemble score file (`.mmi`). We hope this tool gets you interested in composing.
-- **For experienced arrangers:** arranging involves a lot of work that needs hands but not ears: drafting from MIDI or stems, counting and fitting characters, transposing between instruments that sound in different octaves, rendering, comparing with the original. punchstrip hands roughly 80% of that mechanical work to the AI so that you can spend your time on the part that needs ears.
-- In both cases, the final judgement is yours.
-- **Signature sound:** when a score is finished, `score_finalize` adds a short lead-in "B–D–G–E" played by every track, plus silent end notes so that all players finish at the same moment. Skip them with `signature: false` and `end_padding: false`. The signature is there so that scores made with this tool can be recognised. **Using this tool to modify and distribute someone else's arrangement without permission is prohibited.**
-- **License:** punchstrip allows noncommercial use, modification and distribution under the PolyForm Noncommercial License 1.0.0 (SPDX `PolyForm-Noncommercial-1.0.0`, full text in `LICENSE`). Copies carry the licence and the line `Required Notice: Copyright noillthrive (https://github.com/noillthrive/punchstrip)`. The notes on the three files that follow MabiIcco's behaviour are in `NOTICE`. MabiIcco, its binaries and the game's sound files are not part of this repository.
-
-## 도구 목록
-
-자세한 입력·출력은 mabiicco의 `bridge/README.md`와 mabi-ear의 `analysis/README.md`에 있습니다.
-
-### mabiicco (39)
-
-| 도구 | 하는 일 |
-|---|---|
-| `project_new` | 새 악보(제목·박자·템포) |
-| `project_open` | .mmi 열기(읽기만) |
-| `project_save_as` | 새 .mmi로 저장(이미 있는 파일·보호 폴더는 거부) |
-| `project_info` | 열린 악보 요약(트랙·템포·박자·길이) |
-| `project_set` | 제목·작곡자 바꾸기 |
-| `project_set_time_signatures` | 박자 목록 통째로 바꾸기 |
-| `project_set_tempos` | 템포 목록 통째로 바꾸기(32~255) |
-| `track_add` | 트랙 추가(악기, 노래 악기) |
-| `track_set` | 트랙 이름·악기·팬 등 바꾸기 |
-| `track_list` | 트랙 목록과 글자 수 |
-| `instruments` | 악기표(번호·음역·파트·세기 규칙, 기본은 DLS 기준; `dls:false`면 DLS 없이 내장 표) |
-| `reference_load` | 참고 MIDI 열기(깨진 파일이면 위치 진단) |
-| `reference_info` | 참고 MIDI 요약(트랙·박자·템포·역할 힌트) |
-| `reference_notes` | 참고 MIDI 음 목록(마디 범위) |
-| `reference_chords` | 참고 MIDI 박마다 화음 |
-| `reference_voice_draft` | 참고 트랙을 1~3성부 초안으로(읽기만) |
-| `reference_regrid` | 참고 MIDI를 고정 템포 격자로 다시 놓기 |
-| `reference_cleanup` | 참고 트랙 정리(양자화·옥타브 접기·중복·짧은 음) |
-| `score_notes` | 악보 음 읽기 |
-| `score_put_notes` | 음 쓰기(적은 음 또는 들리는 음 기준) |
-| `score_delete_notes` | 음 지우기 |
-| `score_replace_range` | 마디 범위를 새 음으로 바꾸기 |
-| `score_copy_range` | 마디 범위 복사·옮김(이조·세기 조절) |
-| `score_mml` | 트랙의 MML 글 보기 |
-| `score_stats` | 글자 수·랭크 한도·경고 |
-| `score_transform` | 일괄 변환 7종(자동 스냅샷) |
-| `score_fit_suggest` | 글자 수 줄이는 방법 제안(읽기만) |
-| `score_split_sheets` | 한도에 맞게 여러 장으로 나눠 저장 |
-| `score_finalize` | 다 만든 악보 마무리: 머리 마디 + 조율 시그니처, 세기 0 음으로 끝 맞춤(아래 "시그니처") |
-| `score_merge_tracks` | 같은 악기 트랙을 한 트랙의 멜로디·화음1·화음2로 합치기 |
-| `track_import_mml` | `MML@…;` 글로 트랙 더하기 |
-| `snapshot` | 지금 상태 저장 |
-| `restore` | 스냅샷으로 되돌리기 |
-| `snapshot_list` | 스냅샷 목록 |
-| `compare_set_mapping` | 비교할 참고 트랙과 악보 트랙의 짝 정하기 |
-| `compare` | 참고 MIDI와 악보를 마디별로 비교(음·화음·음역) |
-| `compare_suggest_mapping` | 트랙 짝 제안 |
-| `render_wav` | 오프라인 WAV(44.1 kHz) + 메타 JSON 렌더 |
-| `score_profile` | 편곡 모양 수치(음역·세기·밀도·보이싱·역할) |
-
-### mabi-ear (18)
-
-| 도구 | 하는 일 |
-|---|---|
-| `audio_info` | 오디오 파일(WAV/FLAC/MP3) 길이·샘플레이트·채널·peak/RMS |
-| `align` | 렌더와 원곡의 시간 맞추기(어긋남·템포 비율·마디 대응; 아는 시작·템포는 고정 가능) |
-| `chroma_compare` | 마디별 음높이 분포(크로마) 비교 |
-| `onset_compare` | 마디별 박·타격 시점 비교 |
-| `richness_compare` | 풍성함 비교(마디마다 음 시작 수 비율 등) |
-| `balance` | 트랙·파트별로 나눈 렌더의 마디별 소리 크기와 리드 여유 |
-| `compare_renders` | 렌더 두 개를 마디끼리 비교(크로마·소리 크기 차) |
-| `report` | 위 결과를 마크다운 보고서로 |
-| `stem_drum_hits` | 드럼 스템에서 타격을 격자 위로 뽑기 |
-| `stem_bass_notes` | 베이스 스템에서 음 뽑기 |
-| `stem_melody_notes` | 노래·리드 스템에서 멜로디 음 뽑기(`method: "ridge"` = 악기 솔로용, 배음으로 옥타브를 정하고 샌 반주를 뺌) |
-| `stem_chords` | 스템에서 박별 화음 뽑기 |
-| `structure_repeats` | 반복 구조(같은 마디 묶음) 찾기 |
-| `phone_version` | 휴대폰으로 듣기 좋은 모노 WAV 만들기(`out`을 안 주면 **입력 WAV 옆** `폰용\` 폴더에 쓴다) |
-| `excerpt_ab` | 렌더와 원곡을 같은 마디로 잘라 듣기 비교용 파일로(`out_dir`를 안 주면 **렌더 WAV 옆** `변형\폰용\` 폴더에 쓴다, `phone: false`면 `변형\`) |
-| `downbeat_check` | 1마디 시작 위상(다운비트) 확인 |
-| `lead_check` | 악보 리드 음마다 원곡(믹스 또는 노래 스템)에서 같은 음이 들리는지: 일치·틀림(들린 음)·보류 |
-| `vocal_agreement` | 노래 전사 파일(GAME CSV)과 악보 리드의 양방향 일치(구간별, 다른 곳 목록) |
-
-## 들어 있지 않은 것
-
-| 빠진 것 | 이유 | 대신 |
-|---|---|---|
-| MabiIcco(코드와 바이너리 `MabiIcco.jar`, 함께 오는 라이브러리) | 원 제작자의 프로그램 | 본인 MabiIcco 설치(`MABIICCO_APP`), <https://github.com/fourthline/mmlTools> |
-| 마비노기 DLS 음원 | 게임 회사의 에셋 | 본인 마비노기 설치의 `mp3` 폴더(`MABI_DLS`) |
-| 곡·악보·렌더·스템 | 다른 사람의 작품 | 시험은 합성 데이터로 합니다 |
+punchstrip은 팬이 만든 비공식 도구이며 넥슨 또는 데브캣의 공식 제품이 아닙니다. 배너의 매듭 문양은 마비노기 공식 팬사이트 키트에 포함된 심볼을 규약에 맞게 사용했습니다. 배너와 안내 그림의 글꼴은 SIL Open Font License를 따르는 Cormorant Garamond(Christian Thalmann)와 Noto Serif KR을 사용했습니다.

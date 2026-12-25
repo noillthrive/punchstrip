@@ -13,7 +13,7 @@ import java.util.Map;
  * <p>음표마다 원본 템포 지도로 잰 벽시계 시각 {@code sec = secondsAt(srcTick) + offsetSec}(오디오 시각 = MIDI 시각 +
  * offsetSec)을 고정 격자 {@code tick = tick0 + (sec - firstDownbeatSec) / (60 / bpm) * 96}에 놓는다
  * ({@code tick0} = measureOffset 마디의 시작 틱). 음 끝도 같은 식(길이 = 끝 - 시작, 최소 1틱). 시작이 0틱보다
- * 6틱 넘게 앞이면 버리고(못갖춘마디 앞 음), 그 사이면 0틱에 붙인다. 음표 아닌 이벤트도 같은 식으로 옮기고(앞이면 0),
+ * 6틱 넘게 앞이면 버리고(못갖춘마디 앞 음), 그 사이면 0틱에 붙인다. 원본 길이가 0틱인 음은 울리지 않으므로 옮기지 않고 센다. 음표 아닌 이벤트도 같은 식으로 옮기고(앞이면 0),
  * 템포·박자는 하나(bpm, time signature)로 바꾼다. 양자화는 하지 않는다(reference_cleanup).</p>
  *
  * <p>통계: 음 시작의 16분 격자 거리(원본 자기 격자 = srcTick*96/해상도 / 새 격자, 둘 다 6틱 반올림 전 값), 음마다 자기 격자 위치와 새
@@ -45,15 +45,20 @@ public final class Regrid {
 
 	/** 결과: 새 SMF 바이트, 통계, 개수. */
 	public record Output(byte[] bytes, Map<String, Object> stats, int notesIn, int notesWritten,
-			int droppedBeforeStart, int snappedToZero, int overlapsTrimmed) {}
+			int droppedBeforeStart, int droppedZeroLength, int snappedToZero, int overlapsTrimmed) {}
 
 	private Regrid() {}
 
 	public static Output run(ReferenceMidi raw, byte[] rawBytes, Params p) throws ReferenceMidiException {
 		Map<Integer, List<ReferenceRewrite.NoteOut>> by = new HashMap<>();
 		int dropped = 0;
+		int zero = 0;
 		int snapped = 0;
 		for (Note n : raw.notesAll()) {
+			if (n.srcLength() <= 0) {
+				zero++;
+				continue;
+			}
 			double a = p.map(raw, n.srcTick());
 			double b = p.map(raw, n.srcEnd());
 			if (a < -SNAP_BEFORE_START) {
@@ -71,7 +76,7 @@ public final class Regrid {
 		}
 		ReferenceRewrite.Result r = ReferenceRewrite.write(rawBytes, x -> p.map(raw, x),
 				new ReferenceRewrite.FixedTiming(p.bpm(), p.numerator(), p.denominator()), by);
-		return new Output(r.bytes(), stats(raw, p), raw.notesAll().size(), r.notesWritten(), dropped, snapped,
+		return new Output(r.bytes(), stats(raw, p), raw.notesAll().size(), r.notesWritten(), dropped, zero, snapped,
 				r.overlapsTrimmed());
 	}
 
@@ -202,7 +207,7 @@ public final class Regrid {
 			t.put("track", e.getKey());
 			t.put("name", raw.track(e.getKey()).name());
 			t.put("notes", l.size());
-			t.put("drum", l.get(0).isDrum());
+			t.put("drum", raw.track(e.getKey()).drum());
 			t.putAll(onsetBlock(b, a));
 			per.add(t);
 		}

@@ -82,7 +82,7 @@ public class McpServerTest {
 	private static String call(int id, String tool, JsonObject args) {
 		JsonObject p = new JsonObject();
 		p.addProperty("name", tool);
-		p.add("arguments", args == null ? new JsonObject() : args);
+		p.add("arguments", McpTestCalls.full(tool, args == null ? new JsonObject() : args));
 		return req(id, "tools/call", p);
 	}
 
@@ -107,7 +107,8 @@ public class McpServerTest {
 		JsonObject c = content.get(0).getAsJsonObject();
 		assertEquals("text", c.get("type").getAsString());
 		String text = c.get("text").getAsString();
-		assertTrue("2칸 들여쓰기", text.contains("\n  \""));
+		// Json.reply: one line when short, else one member per line with a one-space indent
+		assertTrue("Json.reply 모양: " + text, text.startsWith("{") && (text.contains("\n \"") || !text.contains("\n")));
 		return new Object[] { r.get("isError").getAsBoolean(), parse(text) };
 	}
 
@@ -161,7 +162,7 @@ public class McpServerTest {
 
 		JsonObject list = parse(out.get(1));
 		assertEquals(2, list.get("id").getAsInt());
-		assertEquals(39, list.getAsJsonObject("result").getAsJsonArray("tools").size());
+		assertEquals(47, list.getAsJsonObject("result").getAsJsonArray("tools").size());
 
 		for (int i = 2; i <= 5; i++) {
 			JsonObject r = parse(out.get(i));
@@ -235,7 +236,7 @@ public class McpServerTest {
 			Object[] b = toolBody(parse(out.get(i)));
 			assertTrue((Boolean) b[0]);
 			assertEquals("NOT_WIRED", ((JsonObject) b[1]).get("error").getAsString());
-			assertEquals("compare 모듈이 아직 연결되지 않았습니다", ((JsonObject) b[1]).get("message").getAsString());
+			assertEquals(ServerState.NOT_WIRED_MESSAGE, ((JsonObject) b[1]).get("message").getAsString());
 		}
 		assertEquals(3, parse(out.get(2)).get("id").getAsInt());
 		assertTrue(parse(out.get(2)).has("result"));
@@ -319,7 +320,7 @@ public class McpServerTest {
 
 	@Test
 	public void schemasAreValidObjects() {
-		assertEquals(39, tools.size());
+		assertEquals(47, tools.size());
 		Set<String> names = new HashSet<>();
 		for (ToolRegistry.Tool t : tools.tools()) {
 			assertTrue("이름 중복 " + t.name(), names.add(t.name()));
@@ -332,8 +333,9 @@ public class McpServerTest {
 				"reference_chords", "score_notes", "score_put_notes", "score_delete_notes", "score_replace_range",
 				"score_mml", "score_stats", "snapshot", "restore", "snapshot_list", "compare_set_mapping", "compare",
 				"compare_suggest_mapping", "render_wav", "score_profile", "project_set", "score_transform", "score_fit_suggest",
-				"score_split_sheets", "reference_voice_draft", "project_set_time_signatures", "project_set_tempos", "score_copy_range",
-				"reference_regrid", "reference_cleanup", "score_merge_tracks", "track_import_mml" }) {
+				"score_pack_parts", "score_split_sheets", "reference_voice_draft", "project_set_time_signatures", "project_set_tempos", "score_copy_range",
+				"reference_regrid", "reference_cleanup", "score_merge_tracks", "track_import_mml",
+				"score_edit_notes", "score_diff" }) {
 			assertTrue("도구 없음: " + n, names.contains(n));
 		}
 	}
@@ -366,7 +368,7 @@ public class McpServerTest {
 				if ("array".equals(type)) {
 					assertTrue(w + " items", p.has("items") && p.get("items").isJsonObject());
 					JsonObject items = p.getAsJsonObject("items");
-					if ("object".equals(items.get("type").getAsString())) {
+					if (items.get("type").isJsonPrimitive() && "object".equals(items.get("type").getAsString())) {
 						checkSchemaItems(w + "[]", items);
 					}
 				}

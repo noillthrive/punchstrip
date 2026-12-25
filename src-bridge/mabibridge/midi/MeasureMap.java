@@ -120,6 +120,35 @@ public final class MeasureMap {
 	}
 
 	/**
+	 * 마디줄에서 살짝 어긋난 박자 변경을 그 마디줄로 옮긴 목록(같은 수·같은 순서). "살짝"은 음표 위치를 정하는
+	 * {@link #convTick96}(6틱 반올림)로 마디줄과 같은 자리가 되는 만큼이다. 옮기지 않으면 원본 해상도 지도에는 1틱짜리
+	 * 마디가 하나 더 생겨, 96틱 지도(음표)와 마디 번호가 어긋난다.
+	 *
+	 * @param sigs 틱 순(같은 틱이면 뒤의 것이 이긴다)
+	 */
+	static List<Signature> onBarLines(int resolution, List<Signature> sigs) {
+		List<Signature> out = new ArrayList<>();
+		Signature now = new Signature(0, 4, 4); // the signature in force and where its bars start
+		for (int i = 0; i < sigs.size(); i++) {
+			Signature s = sigs.get(i);
+			long tick = Math.max(s.tick(), now.tick());
+			long bar = (long) resolution * 4 / now.denominator() * now.numerator();
+			if (bar > 0) {
+				long line = now.tick() + (tick - now.tick()) / bar * bar;
+				long at = convTick96(tick, resolution);
+				tick = convTick96(line, resolution) == at ? line : convTick96(line + bar, resolution) == at ? line + bar : tick;
+			}
+			Signature moved = new Signature(tick, s.numerator(), s.denominator());
+			out.add(moved);
+			boolean last = i + 1 == sigs.size() || sigs.get(i + 1).tick() != s.tick();
+			if (last && (s.numerator() != now.numerator() || s.denominator() != now.denominator())) {
+				now = moved;
+			}
+		}
+		return out;
+	}
+
+	/**
 	 * 원본 해상도 틱을 4분음표 = 96틱으로 바꾼다. MabiIcco MIDI 가져오기와 같은 규칙:
 	 * {@code srcTick*96/resolution}을 정수 내림한 뒤 6틱 단위로 반올림({@code v += 3; v -= v % 6}).
 	 */

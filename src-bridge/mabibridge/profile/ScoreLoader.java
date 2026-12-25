@@ -13,7 +13,6 @@ import java.util.Locale;
 
 import jp.fourthline.mmlTools.MMLExceptionList;
 import jp.fourthline.mmlTools.MMLScore;
-import jp.fourthline.mmlTools.MMLScoreSerializer;
 import jp.fourthline.mmlTools.MMLTrack;
 import jp.fourthline.mmlTools.MMLVerifyException;
 import jp.fourthline.mmlTools.parser.MMLFile;
@@ -21,6 +20,7 @@ import jp.fourthline.mmlTools.parser.MMLParseException;
 import mabibridge.engine.BridgeEngine;
 import mabibridge.engine.EngineException;
 import mabibridge.engine.Project;
+import mabibridge.engine.StateText;
 
 /**
  * 편곡 프로필용 악보 읽기. {@code .mmi}(MabiIcco)와 3MLE 형식 {@code .mml}을 <b>읽기만</b> 한다. 현재 프로젝트는
@@ -113,14 +113,9 @@ public final class ScoreLoader {
 	}
 
 	private static Loaded loadMmi(Path abs, byte[] bytes) {
-		MMLScore s = new MMLScore();
-		try (InputStream in = new ByteArrayInputStream(bytes)) {
-			new MMLScoreSerializer(s).parse(in);
-		} catch (MMLParseException | RuntimeException | IOException e) {
-			throw new EngineException(EngineException.PARSE_FAILED, ".mmi를 해석할 수 없음: " + e.getMessage(),
-					ProfileIo.details("path", abs.toString()), e);
-		}
-		List<String> w = new ArrayList<>();
+		StateText.Loaded l = StateText.load(bytes, abs.toString());
+		MMLScore s = l.score();
+		List<String> w = new ArrayList<>(l.warnings());
 		boolean gen = generate(s, w);
 		return new Loaded(s, abs, FORMAT_MMI, s.getTitle(), s.getAuthor(), null, null, gen, List.copyOf(w));
 	}

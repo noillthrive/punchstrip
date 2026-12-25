@@ -32,10 +32,9 @@ public record MappingSuggestion(List<Integer> range, String matchParts, List<Int
 	 *
 	 * @param scoreNotes  범위 안 악보 음 수(모든 파트)
 	 * @param drum        타악기 트랙인가(그러면 제안하지 않는다)
-	 * @param suggestions 상위 3개(① small_sample 아니고 score &gt; 0 → ② small_sample이고 score &gt; 0
-	 *                    → ③ small_sample 아니고 score ≤ 0 → ④ small_sample이고 score ≤ 0,
-	 *                    묶음 안은 score 높은 순. 맞은 음이 0인 참조 트랙은 넣지 않음)
-	 * @param note        제안이 없을 때 이유
+	 * @param suggestions 상위 3개(rank_score 높은 순. small_sample이고 맞은 음(옥타브를 옮겨야 맞는 음은 0.75로 셈)이 참조 음의
+	 *                    3분의 1 이하인 후보는 맨 뒤. 옥타브를 옮겨도 맞은 음이 0인 참조 트랙은 넣지 않음)
+	 * @param note        제안이 없을 때 이유, 또는 1위 후보를 그대로 쓰기 전에 알 것(옥타브를 옮겨야 맞음, 1위도 거의 안 맞음)
 	 * @param sounding    트랙 악기의 들리는 음 요약("+1옥타브" 등)
 	 * @param smallSampleThreshold 이 트랙에 쓴 small_sample 기준 수(참조 음 수가 이보다 작으면 small_sample)
 	 *                    = min(max(8, ceil(score_notes × 10%)), score_notes). 후보를 매기지 않은 트랙(타악기·음높이 비교 안 함·악보 음 없음)은 null
@@ -60,11 +59,13 @@ public record MappingSuggestion(List<Integer> range, String matchParts, List<Int
 	 * @param octaveShiftRatio  그 이동에서의 일치율
 	 * @param octaveShiftMatched 그 이동에서 맞은 음 수
 	 * @param octaveShifted     matched 중 옥타브만 다른 짝(octave_tolerant일 때만 0이 아닐 수 있음)
-	 * @param score             순위 점수 = matched − 0.5 × (total − matched). 맞은 음은 더하고 빠진(안 맞은) 참조 음은 반만 뺀다
+	 * @param score             matched − 0.5 × (total − matched). 맞은 음은 더하고 빠진(안 맞은) 참조 음은 반만 뺀다(순위는 rankScore)
 	 * @param smallSample       total이 small_sample 기준 수(min(max(8, ceil(악보 트랙 음 수 × 10%)), 악보 트랙 음 수))보다
-	 *                          작은가. 그러면 일치율이 높아도 score &gt; 0인 small_sample 아닌 후보 뒤로 보낸다
+	 *                          작은가. 일치율이 높아도 근거가 적다는 표시
+	 * @param rankScore         순위 값 0~1({@code MappingSuggester.rankScore}): 악보 트랙의 음을 얼마나 설명하는가 위주, 참조 트랙이
+	 *                          얼마나 담겼는가 보조. 옥타브를 옮겨야 맞는 음은 조금 낮춰 센다
 	 */
 	public record Candidate(int refTrack, String name, double ratio, int matched, int total,
 			Map<String, Integer> byPart, int ignoredZeroLength, int octaveShift, double octaveShiftRatio,
-			int octaveShiftMatched, int octaveShifted, double score, boolean smallSample) {}
+			int octaveShiftMatched, int octaveShifted, double score, boolean smallSample, double rankScore) {}
 }

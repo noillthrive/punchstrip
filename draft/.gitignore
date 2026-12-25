@@ -1,0 +1,19 @@
+# environments, caches, models, local settings
+.venv/
+.cache/
+models/
+local.json
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+# run outputs (never commit audio or generated MIDI)
+out/
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.mid

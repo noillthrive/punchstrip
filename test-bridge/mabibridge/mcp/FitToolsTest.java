@@ -39,7 +39,7 @@ public class FitToolsTest {
 	private Object[] call(String tool, JsonObject args) {
 		JsonObject p = new JsonObject();
 		p.addProperty("name", tool);
-		p.add("arguments", args == null ? new JsonObject() : args);
+		p.add("arguments", McpTestCalls.full(tool, args == null ? new JsonObject() : args));
 		JsonObject m = new JsonObject();
 		m.addProperty("jsonrpc", "2.0");
 		m.addProperty("id", 1);

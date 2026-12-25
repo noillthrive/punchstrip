@@ -58,8 +58,15 @@ public final class NoteSpec {
 	private final Object len;
 	private final Object pitch;
 	private final Integer vel;
+	/** Index of the note where it was given (a file that holds more than this list), or -1: its place in the list. */
+	private final int index;
 
 	public NoteSpec(Long tick, String pos, Object len, Object pitch, Integer vel) {
+		this(tick, pos, len, pitch, vel, -1);
+	}
+
+	private NoteSpec(Long tick, String pos, Object len, Object pitch, Integer vel, int index) {
+		this.index = index;
 		this.tick = tick;
 		this.pos = pos;
 		this.len = len;
@@ -83,6 +90,26 @@ public final class NoteSpec {
 
 	public static NoteSpec atPos(String pos, Object len, Object pitch, int vel) {
 		return new NoteSpec(null, pos, len, pitch, vel);
+	}
+
+	/** The same note, named by {@code index} in errors and records instead of by its place in the list. */
+	public NoteSpec atIndex(int index) {
+		return new NoteSpec(tick, pos, len, pitch, vel, index);
+	}
+
+	/** The index given by {@link #atIndex}, or -1. */
+	public int index() {
+		return index;
+	}
+
+	/** The index errors name: the one given, else {@code place}. */
+	int indexOr(int place) {
+		return index < 0 ? place : index;
+	}
+
+	/** The same note with another pitch. */
+	NoteSpec withPitch(Object pitch) {
+		return new NoteSpec(tick, pos, len, pitch, vel, index);
 	}
 
 	public Long tick() {
@@ -148,6 +175,9 @@ public final class NoteSpec {
 		if (t < 0) {
 			throw bad(index, "tick", t, "음수 tick");
 		}
+		if (t >= MMLEvent.MAX_TICK) { // before any sum: a tick near the end of long would wrap around
+			throw bad(index, "tick", t, "곡 길이 한도(" + MMLEvent.MAX_TICK + "틱)를 넘음");
+		}
 		if (!onGrid(map, t)) {
 			if (!align) {
 				throw bad(index, "tick", t, "tick이 격자 밖(" + GRID_TEXT + "이 아님). align=true면 가장 가까운 6의 배수로 맞춤");
@@ -162,6 +192,9 @@ public final class NoteSpec {
 		long l = parseLen(len, index);
 		if (l <= 0) {
 			throw bad(index, "len", len, "길이는 0보다 커야 함");
+		}
+		if (l >= MMLEvent.MAX_TICK) {
+			throw bad(index, "len", l, "곡 길이 한도(" + MMLEvent.MAX_TICK + "틱)를 넘음");
 		}
 		if (!lenOnGrid(l)) {
 			if (!align) {
@@ -201,8 +234,8 @@ public final class NoteSpec {
 
 	private static final Pattern POS = Pattern.compile("\\s*(\\d+)\\s*:\\s*(\\d+)\\s*:\\s*(\\d+)\\s*");
 
-	private static long parsePos(MeasureMap map, String pos, int index) {
-		Matcher m = POS.matcher(pos);
+	static long parsePos(MeasureMap map, String pos, int index) {
+		Matcher m = POS.matcher(pos == null ? "" : pos);
 		if (!m.matches()) {
 			throw bad(index, "pos", pos, "pos 형식은 \"마디:박:틱\"(예 \"28:3:48\")");
 		}
@@ -213,7 +246,10 @@ public final class NoteSpec {
 		}
 	}
 
-	private static final Pattern LEN = Pattern.compile("\\d+\\.*(&\\d+\\.*)*");
+	/** Possessive: a greedy group would go one call deeper with every tie, and a long text would end in a StackOverflowError. */
+	private static final Pattern LEN = Pattern.compile("\\d++\\.*+(?:&\\d++\\.*+)*+");
+	/** No length has two dots, and MabiIcco takes one dot off after the other until the text is one it knows. */
+	private static final Pattern DOTS = Pattern.compile("\\.{3,}");
 
 	/** 정수(틱) 또는 MML 길이 문자열("4", "8.", "4&16") → 틱. */
 	public static long parseLen(Object len, int index) {
@@ -228,9 +264,12 @@ public final class NoteSpec {
 			throw bad(index, "len", s, "len은 정수 틱 또는 MML 길이(\"4\", \"8.\", \"4&16\")");
 		}
 		long total = 0;
-		for (String part : s.split("&")) {
+		for (int from = 0, to; from <= s.length(); from = to + 1) { // not split(): a long text would become a list of its parts
+			to = s.indexOf('&', from);
+			to = to < 0 ? s.length() : to;
+			String part = s.substring(from, to);
 			try {
-				total += MMLTicks.getTick(part);
+				total += MMLTicks.getTick(part.length() > 4 ? DOTS.matcher(part).replaceFirst("..") : part);
 			} catch (MMLException | RuntimeException e) {
 				throw bad(index, "len", s, "MML 길이를 틱으로 바꿀 수 없음: " + part);
 			}
@@ -255,11 +294,11 @@ public final class NoteSpec {
 			throw bad(index, "pitch", null, "pitch가 필요함");
 		}
 		if (pitch instanceof Number n) {
-			return (int) exactLong(n, index, "pitch");
+			return midi(exactLong(n, index, "pitch"), pitch, index);
 		}
 		String s = pitch.toString().trim();
 		if (s.matches("-?\\d+")) {
-			return Integer.parseInt(s);
+			return midi(number(s), s, index);
 		}
 		Matcher m = NAME.matcher(s);
 		if (!m.matches()) {
@@ -270,8 +309,21 @@ public final class NoteSpec {
 		for (char c : m.group(2).toCharArray()) {
 			acc += (c == '#' || c == '+') ? 1 : -1;
 		}
-		int octave = Integer.parseInt(m.group(3));
-		return (octave + 1) * 12 + base + acc;
+		long octave = number(m.group(3));
+		return midi((octave + 1) * 12 + base + acc, s, index);
+	}
+
+	/** Digits → number; more digits than any pitch has = a number far out of range. */
+	private static long number(String digits) {
+		return digits.length() > 9 ? Integer.MAX_VALUE * 2L : Long.parseLong(digits);
+	}
+
+	/** A pitch that does not fit an int is refused, never cut to one that does. */
+	private static int midi(long v, Object given, int index) {
+		if (v != (int) v) {
+			throw bad(index, "pitch", given, "음높이가 MIDI " + MIN_MIDI + "~" + MAX_MIDI + "(B-1~B8) 밖");
+		}
+		return (int) v;
 	}
 
 	private static final String[] NAMES = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };

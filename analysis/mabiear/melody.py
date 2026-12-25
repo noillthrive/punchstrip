@@ -15,11 +15,12 @@ Frame track (``method``):
   another e^-4, so a doubled or stacked vocal does not make the line hop between octaves. Voicing per frame = logistic
   of the stem level (re its 95th percentile, midpoint -28 dB) x logistic of the salience peakiness (peak / median of
   the band, midpoint 2.2).
-- ``pyin``: librosa pyin (frame 2048, hop 256) between the range limits; its voiced flag is the voicing (the bass method; weak on stacked vocals - the survey measured a median voiced probability of 0.03 on loud frames).
+- ``pyin``: librosa pyin (frame 2048, hop 256) between the range limits; its voiced flag is the voicing (the bass
+  method; weak on stacked vocals, where its voiced probability stays near zero even on loud frames).
 - ``auto`` (default): the salience track plus pyin as a second opinion: per note the share of confident pyin frames
   (voiced probability >= 0.5) at the same pitch (``pyin_agree``, +-0.05 confidence) and the flag
-  ``pyin_other_octave`` when >= 60 % of them sit an octave away. pyin never moves a note: on the evaluation stems its
-  octave was wrong more often than the salience octave.
+  ``pyin_other_octave`` when >= 60 % of them sit an octave away. pyin never moves a note: its octave is
+  wrong more often than the salience octave.
 
 Notes: tuning offset = circular mean of the fractional frame pitch. Voiced runs are cut where the (5-frame median)
 pitch leaves the current note by >= 0.6 semitone for >= 6 frames (70 ms; vibrato does not cut) and at onsets inside a steady pitch (spectral-flux peaks or a re-attack after a level dip of >= 6 dB: repeated
@@ -226,7 +227,10 @@ def onsets(y, sr, nf, delta=0.12, edb=None, dip_db=6.0):
         after = maximum_filter1d(e, size=w, origin=-(w // 2))        # max over the w frames from i
         dips = np.where(is_min & (before - e >= dip_db) & (after - e >= dip_db))[0]
         for i in dips:
-            j = min(nf - 1, i + 1 + int(np.argmax(e[i + 1:i + 1 + w] >= e[i] + dip_db / 2)))
+            ahead = e[i + 1:i + 1 + w]
+            if ahead.size == 0:          # a dip in the very last frame (the audio ends there): no re-attack follows
+                continue
+            j = min(nf - 1, i + 1 + int(np.argmax(ahead >= e[i] + dip_db / 2)))
             on[j] = True
     return on
 
@@ -325,7 +329,7 @@ def note_checks(tr, n, tuning, method):
             agree = float(np.mean(np.abs(d) < 0.7))
             octv = np.abs(np.abs(d) - 12) < 0.7
             if octv.mean() >= 0.6:
-                # pyin's octave is a second opinion only: on the evaluation stems it moved more notes to a wrong
+                # pyin's octave is a second opinion only: it would move more notes to a wrong
                 # (lower) octave than to the right one, so the note keeps the salience pitch and is flagged
                 reasons.append("pyin_other_octave")
     conf = 0.25 + 0.35 * n["voicing"] + 0.2 * n["stable"] + 0.2 * min(1.0, max(0.0, margin - 1.0))

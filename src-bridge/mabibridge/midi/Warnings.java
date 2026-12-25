@@ -19,6 +19,7 @@ public final class Warnings {
 	private final int unfinishedNotes;
 	private final int retriggers;
 	private final int orphanNoteOffs;
+	private final int noteOffsAfterNoteOn;
 	private final int zeroLengthNotes;
 	private final int invalidDataBytes;
 	private final boolean abnormalLength;
@@ -30,6 +31,7 @@ public final class Warnings {
 		this.unfinishedNotes = b.unfinishedNotes;
 		this.retriggers = b.retriggers;
 		this.orphanNoteOffs = b.orphanNoteOffs;
+		this.noteOffsAfterNoteOn = b.noteOffsAfterNoteOn;
 		this.zeroLengthNotes = b.zeroLengthNotes;
 		this.invalidDataBytes = b.invalidDataBytes;
 		this.abnormalLength = b.abnormalLength;
@@ -59,6 +61,11 @@ public final class Warnings {
 	/** 짝이 되는 note-on이 없는 note-off 수. */
 	public int orphanNoteOffs() {
 		return orphanNoteOffs;
+	}
+
+	/** 같은 틱의 새 note-on 뒤에 적혀, 새 음이 아니라 앞 음의 끝으로 읽은 note-off 수({@link NoteOffOrder}). */
+	public int noteOffsAfterNoteOn() {
+		return noteOffsAfterNoteOn;
 	}
 
 	/** 원본 길이가 0틱인 음 수. */
@@ -91,6 +98,7 @@ public final class Warnings {
 		int unfinishedNotes;
 		int retriggers;
 		int orphanNoteOffs;
+		int noteOffsAfterNoteOn;
 		int zeroLengthNotes;
 		int invalidDataBytes;
 		boolean abnormalLength;

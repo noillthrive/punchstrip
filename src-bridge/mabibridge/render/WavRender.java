@@ -93,7 +93,7 @@ public final class WavRender {
 	/** 렌더 계획(검증과 음표 고르기를 마친 상태). */
 	record Plan(int fromMeasure, int toMeasure, long fromTick, long toTick, double fromMs, double rangeEndSec,
 			List<Integer> tracks, Set<Integer> parts, String split, double tailSec, List<Group> groups,
-			List<JsonObject> skipped, MeasureMap map, boolean wholeSong) {}
+			List<JsonObject> skipped, List<String> notLoaded, MeasureMap map, boolean wholeSong) {}
 
 	/** 렌더한 파일 하나. */
 	record Rendered(Group group, OfflineRenderer.Audio audio, long millis) {}
@@ -201,6 +201,7 @@ public final class WavRender {
 
 		List<Group> groups = new ArrayList<>();
 		List<JsonObject> skipped = new ArrayList<>();
+		Map<Integer, List<String>> notLoaded = notLoaded(engine, score, tracks, parts, fromTick, toTick);
 		if (SPLIT_NONE.equals(split)) {
 			List<ScoreEvents.Note> notes = new ArrayList<>();
 			Set<Integer> used = new TreeSet<>();
@@ -212,7 +213,7 @@ public final class WavRender {
 			}
 			for (int t : tracks) {
 				if (!used.contains(t)) {
-					skipped.add(skip(t, null, "범위·파트 안에 음표 없음"));
+					skipped.add(skip(t, null, notLoaded.containsKey(t) ? SKIP_NOT_LOADED : "범위·파트 안에 음표 없음"));
 				}
 			}
 			if (!notes.isEmpty()) {
@@ -226,7 +227,7 @@ public final class WavRender {
 						notes.addAll(byChannel.getOrDefault((t - 1) * 4 + p, List.of()));
 					}
 					if (notes.isEmpty()) {
-						skipped.add(skip(t, null, "범위·파트 안에 음표 없음"));
+						skipped.add(skip(t, null, notLoaded.containsKey(t) ? SKIP_NOT_LOADED : "범위·파트 안에 음표 없음"));
 					} else {
 						groups.add(new Group(String.format(Locale.ROOT, "__t%02d", t), List.of(t), parts, notes));
 					}
@@ -251,8 +252,60 @@ public final class WavRender {
 			d.put("parts", partNames(parts));
 			throw new EngineException(NOTHING_TO_RENDER, "고른 범위·트랙·파트에 음표가 없음(" + from + "~" + to + "마디)", d);
 		}
+		List<String> warnings = new ArrayList<>();
+		notLoaded.values().forEach(warnings::addAll);
 		return new Plan(from, to, fromTick, toTick, fromMs, rangeEndSec, tracks, parts, split, tail, groups, skipped,
-				map, whole);
+				warnings, map, whole);
+	}
+
+	private static final String SKIP_NOT_LOADED = "악기가 읽은 DLS에 없음(warnings)";
+
+	/**
+	 * What the chosen range loses because an instrument is not in the sound files that were read: a warning per track and
+	 * instrument, keyed by track. The app's sequence simply leaves those notes out, so nothing later in the render knows
+	 * of them. An instrument of the table whose own bank is missing can also be answered by another one with the same low
+	 * program number; that is a loss too.
+	 */
+	static Map<Integer, List<String>> notLoaded(BridgeEngine engine, MMLScore score, List<Integer> tracks, Set<Integer> parts,
+			long fromTick, long toTick) {
+		Map<Integer, List<String>> l = new LinkedHashMap<>();
+		if (!BridgeEngine.dlsLoaded()) {
+			return l;
+		}
+		for (int t : tracks) {
+			MMLTrack mt = score.getTrack(t - 1);
+			Map<Integer, List<String>> byProgram = new LinkedHashMap<>();
+			for (int p : parts) {
+				int program = p == Part.SONG.index() && mt.getSongProgram() >= 0 ? mt.getSongProgram() : mt.getProgram();
+				long n = mt.getMMLEventAtIndex(p).getMMLNoteEventList().stream()
+						.filter(e -> e.getTickOffset() >= fromTick && e.getTickOffset() < toTick).count();
+				if (n > 0 && !loaded(engine, program)) {
+					byProgram.computeIfAbsent(program, k -> new ArrayList<>()).add(Part.ofIndex(p).key() + " " + n + "음");
+				}
+			}
+			byProgram.forEach((program, lost) -> {
+				InstrumentTable.Instrument i = engine.instrumentTable().get(program);
+				l.computeIfAbsent(t, k -> new ArrayList<>()).add("트랙 " + t + ": 악기 " + program + (i == null ? "" : "(" + i.name() + ")")
+						+ "가 읽은 DLS에 없어 이 렌더에서 제소리가 나지 않음 — " + String.join(", ", lost) + notRead(engine));
+			});
+		}
+		return l;
+	}
+
+	/** Whether the sound files read contain this very instrument ({@code getInstByProgram} also answers with a near one). */
+	private static boolean loaded(BridgeEngine engine, int program) {
+		InstClass inst = MabiDLS.getInstance().getInstByProgram(program);
+		return inst != null && inst.getInstrument() != null
+				&& (inst.getProgram() == program || !engine.instrumentTable().contains(program));
+	}
+
+	/** Which of the game's sound files were not read, and how to give them; empty when all were. */
+	private static String notRead(BridgeEngine engine) {
+		List<String> banks = new ArrayList<>();
+		for (Path b : mabibridge.engine.DlsLocator.missingBanks(engine.config().dlsPaths())) {
+			banks.add(b.getFileName().toString());
+		}
+		return banks.isEmpty() ? "" : ". 읽지 않은 음원: " + banks + "(MABI_DLS나 --dls로 준다)";
 	}
 
 	private static JsonObject skip(int track, String part, String reason) {
@@ -447,7 +500,7 @@ public final class WavRender {
 
 		long totalMs = (System.nanoTime() - t0) / 1_000_000;
 		double audioSec = 0;
-		List<String> warnings = new ArrayList<>();
+		List<String> warnings = new ArrayList<>(plan.notLoaded());
 		for (Rendered r : done) {
 			audioSec += r.audio().durationSec();
 			for (String w : r.audio().warnings()) {
@@ -537,6 +590,7 @@ public final class WavRender {
 		}
 		m.add("limitations", lim);
 		JsonArray w = new JsonArray();
+		plan.notLoaded().forEach(w::add);
 		a.warnings().forEach(w::add);
 		m.add("warnings", w);
 		return m;

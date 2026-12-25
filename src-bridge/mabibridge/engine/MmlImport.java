@@ -115,7 +115,9 @@ public final class MmlImport {
 	}
 
 	static Result run(Project p, List<String> sheetsArg, int program, String nameArg, Integer songProgramArg,
-			Integer panpot, Integer volume, Integer insertAt, String rank, String rule) {
+			Integer panpot, Integer volume, Integer insertAt, Project.WriteOptions options) {
+		String rank = options.rank();
+		String rule = options.songRule();
 		if (sheetsArg == null || sheetsArg.isEmpty()) {
 			throw new EngineException(BAD_ARGUMENT, "mml 또는 sheets가 필요함(\"MML@멜로디,화음1,화음2[,노래];\")");
 		}
@@ -216,10 +218,11 @@ public final class MmlImport {
 		}
 		List<Map<String, Object>> tBefore = tempoList(score.getTempoEventList(), mapBefore);
 
-		Snapshots.SnapshotInfo snap = p.engine().snapshots().snapshot(score, "auto: track_import_mml " + name);
 		String fname = name;
 		int fsp = sp;
-		p.mutate(() -> {
+		Project.Write write = new Project.Write(() -> "auto: track_import_mml " + fname, false, false,
+				n -> n == pos ? List.of() : List.of(n > pos ? n - 1 : n), () -> p.remapTrackRules(n -> n >= pos ? n + 1 : n));
+		Project.Written done = p.writeNotes(new FinishedGuard(p, List.of(), options), write, () -> {
 			t.setTrackName(fname);
 			t.setProgram(program);
 			t.setSongProgram(fsp);
@@ -233,11 +236,13 @@ public final class MmlImport {
 				score.moveTrack(i, pos - 1);
 			}
 		});
+		Snapshots.SnapshotInfo snap = done.snapshot();
+		warnings.addAll(done.cut());
+		done.guarded().stream().filter(w -> !w.startsWith("rank_over: 트랙 " + pos + " ")).forEach(warnings::add); // said below
 		Map<String, Integer> renumbered = new LinkedHashMap<>();
 		for (int n = pos; n <= count; n++) {
 			renumbered.put(String.valueOf(n), n + 1);
 		}
-		p.remapTrackRules(n -> n >= pos ? n + 1 : n);
 		List<Map<String, Object>> tAfter = tempoList(score.getTempoEventList(), p.measureMap());
 		boolean tempoChanged = !tBefore.equals(tAfter);
 		if (tempoChanged) {

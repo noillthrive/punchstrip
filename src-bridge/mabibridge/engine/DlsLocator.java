@@ -14,7 +14,7 @@ import java.util.Locale;
  *
  * <p>Order (first that applies wins):</p>
  * <ol>
- * <li>an explicit list ({@code --dls a.dls,b.dls}); entries may also be folders,</li>
+ * <li>an explicit list ({@code --dls C:\dls\a.dls,C:\dls\b.dls}, full paths); entries may also be folders,</li>
  * <li>environment variable {@code MABI_DLS}: a comma/semicolon list of files, or a folder holding
  * {@code MSXspirit0*.dls},</li>
  * <li>probing the usual install folders ({@link #PROBE_DIRS}),</li>
@@ -100,23 +100,57 @@ public final class DlsLocator {
 		return locate(explicit, System.getenv(ENV), defaultProbeDirs(), BridgeEngine.DEFAULT_DLS);
 	}
 
+	/**
+	 * Why the environment value cannot be used, or null: every entry must be a full path. A relative entry used to mean
+	 * "relative to the folder the server was started in" (whatever folder an agent app opened); since 0.8.0 the JVM runs
+	 * in {@code bridge\runtime}, so it is refused at start-up instead of silently pointing there.
+	 */
+	public static String envProblem(String env) {
+		if (env == null || env.isBlank()) {
+			return null;
+		}
+		try {
+			envPaths(env);
+			return null;
+		} catch (PathSetting.Bad e) {
+			return e.getMessage();
+		}
+	}
+
+	/** The entries of {@value #ENV}, each through {@link PathSetting} (blank entries skipped). */
+	static List<Path> envPaths(String env) {
+		List<Path> l = new ArrayList<>();
+		for (String s : env.split("[,;]")) {
+			if (s.isBlank() || s.strip().equals("\"\"")) {
+				continue;
+			}
+			try {
+				l.add(PathSetting.full(ENV, s, "C:\\Nexon\\Mabinogi\\mp3"));
+			} catch (PathSetting.Bad e) {
+				throw new PathSetting.Bad(e.relative()
+						? ENV + " must list full paths such as C:\\Nexon\\Mabinogi\\mp3, got: " + s.strip()
+						: e.getMessage(), e.relative());
+			}
+		}
+		return l;
+	}
+
+	/** {@link #envProblem(String)} for this process. */
+	public static String envProblem() {
+		return envProblem(System.getenv(ENV));
+	}
+
 	/** Testable core. */
 	static Result locate(List<Path> explicit, String env, List<Path> probeDirs, List<Path> fallback) {
 		if (explicit != null) {
 			return new Result(expand(explicit), Source.ARGUMENT, "");
 		}
 		if (env != null && !env.isBlank()) {
-			List<Path> l = new ArrayList<>();
-			for (String s : env.split("[,;]")) {
-				String t = s.trim();
-				if (t.startsWith("\"") && t.endsWith("\"") && t.length() >= 2) {
-					t = t.substring(1, t.length() - 1);
-				}
-				if (!t.isEmpty()) {
-					l.add(Path.of(t));
-				}
+			String problem = envProblem(env);
+			if (problem != null) {
+				throw new IllegalArgumentException(problem);
 			}
-			return new Result(expand(l), Source.ENV_VAR, env.trim());
+			return new Result(expand(envPaths(env)), Source.ENV_VAR, env.trim());
 		}
 		// prefer a folder with all five banks; otherwise the folder with the most banks (first one on a tie)
 		List<Path> best = null;

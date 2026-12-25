@@ -5,7 +5,6 @@ import static mabibridge.engine.EngineException.details;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,18 +25,17 @@ import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import jp.fourthline.mmlTools.MMLEvent;
 import jp.fourthline.mmlTools.MMLEventList;
 import jp.fourthline.mmlTools.MMLExceptionList;
 import jp.fourthline.mmlTools.MMLNoteEvent;
 import jp.fourthline.mmlTools.MMLScore;
-import jp.fourthline.mmlTools.MMLScoreSerializer;
 import jp.fourthline.mmlTools.MMLTempoEvent;
 import jp.fourthline.mmlTools.MMLTrack;
 import jp.fourthline.mmlTools.MMLVerifyException;
 import jp.fourthline.mmlTools.TimeSignature;
 import jp.fourthline.mmlTools.core.MMLText;
 import jp.fourthline.mmlTools.core.ResourceLoader;
-import jp.fourthline.mmlTools.parser.MMLParseException;
 import mabibridge.midi.MeasureMap;
 
 /**
@@ -55,12 +53,14 @@ public final class Project {
 	public static final String SONG_INCLUDED = "song_included";
 	public static final String MODE_STRICT = "strict";
 	public static final String MODE_MERGE = "merge";
-	public static final String COMPARE_NOTE = "compare는 구현 예정";
+	/** 엔진은 참조와 비교하지 않는다. MCP 도구 응답에서는 ScoreTools.editResponse가 비교 요약으로 바꾼다. */
+	public static final String COMPARE_NOTE = "엔진만 부른 결과라 참조와 비교하지 않음";
 
 	private final BridgeEngine engine;
 	private final MMLScore score;
 	private Path source;
 	private boolean dirty;
+	private List<String> openWarnings = List.of();
 	private String songRule = SONG_EXCLUDED;
 	private final Map<Integer, String> trackSongRule = new HashMap<>();
 
@@ -96,6 +96,8 @@ public final class Project {
 			throw new EngineException(BAD_ARGUMENT, "템포는 " + MIN_BPM + "~" + MAX_BPM + "(마비노기가 t 명령을 따르는 범위)",
 					details("tempo", tempo, "allowed_bpm", List.of(MIN_BPM, MAX_BPM)));
 		}
+		StateText.check("title", title);
+		StateText.check("author", author);
 		MMLScore s = new MMLScore();
 		s.setTitle(title == null ? "" : title);
 		s.setAuthor(author == null ? "" : author);
@@ -133,19 +135,45 @@ public final class Project {
 		if (!Files.isRegularFile(abs)) {
 			throw new EngineException(EngineException.FILE_NOT_FOUND, "파일이 없음: " + abs, details("path", abs.toString()));
 		}
-		MMLScore s = new MMLScore();
-		try (InputStream in = Files.newInputStream(abs)) {
-			new MMLScoreSerializer(s).parse(in);
-		} catch (MMLParseException | RuntimeException e) {
-			throw new EngineException(EngineException.PARSE_FAILED, ".mmi를 해석할 수 없음: " + e.getMessage(),
-					details("path", abs.toString()), e);
+		StateText.Loaded l;
+		try {
+			l = StateText.load(Files.readAllBytes(abs), abs.toString());
 		} catch (IOException e) {
 			throw new EngineException(EngineException.IO_ERROR, "파일을 읽을 수 없음: " + e.getMessage(),
 					details("path", abs.toString()), e);
 		}
-		Project p = new Project(engine, s, abs);
+		Project p = new Project(engine, l.score(), abs);
 		p.generate();
+		p.openWarnings = l.warnings();
+		p.dirty = !l.warnings().isEmpty(); // the open score is not what the file holds
 		return p;
+	}
+
+	/** What had to be changed to read the file whole ({@link StateText#load}); empty = nothing. */
+	public List<String> openWarnings() {
+		return openWarnings;
+	}
+
+	/** Review copy only. Keep the open score, its path and its dirty flag intact. */
+	public Path saveBlind(Path path) {
+		var signatures = Finalize.ownSignatures(this);
+		if (!signatures.isEmpty()) {
+			throw new EngineException(BAD_ARGUMENT, "곡 앞부분에 score_finalize 시그니처와 같은 구간이 있어 검토용 저장을 거부함. "
+					+ "signatures의 마디를 확인하고 시그니처 전 스냅샷을 restore한 뒤 score_finalize(signature: false) 후 blind: true로 저장할 것", details("signatures", signatures));
+		}
+		MMLScore copy = StateText.copy(score);
+		copy.setTitle("");
+		copy.setAuthor("");
+		copy.getMarkerList().clear();
+		for (MMLTrack t : copy.getTrackList()) {
+			var inst = engine.instrumentTable().get(t.getProgram());
+			if (inst == null || inst.name() == null) {
+				throw new EngineException(BAD_ARGUMENT, "악기 이름을 찾을 수 없음", details("program", t.getProgram()));
+			}
+			t.setTrackName(inst.name());
+			t.setImportedData(null);
+		}
+		return new Project(engine, copy, null).saveAs(path);
 	}
 
 	private static boolean isMmi(Path p) {
@@ -155,7 +183,7 @@ public final class Project {
 
 	/**
 	 * 새 이름으로 저장한다. {@code .mmi}만, 기존 파일이 있으면 FILE_EXISTS, 보호 폴더 안이면 PROTECTED_PATH.
-	 * 쓴 뒤 다시 읽어 {@code getObjectState()}와 바이트가 같은지 확인한다.
+	 * 쓰기 전에 그 글이 온전히 되읽히는지 보고({@link StateText#whole}), 쓴 뒤 다시 읽어 바이트가 같은지 확인한다.
 	 *
 	 * @return 저장한 절대 경로
 	 */
@@ -170,16 +198,13 @@ public final class Project {
 					details("path", abs.toString()));
 		}
 		generate();
-		byte[] expected = score.getObjectState();
+		byte[] expected = StateText.whole(score);
 		try {
 			Path parent = abs.getParent();
 			if (parent != null) {
 				Files.createDirectories(parent);
 			}
-			// writeToOutputStream은 스트림을 닫는다. try-with-resources의 두 번째 close는 무해하다.
-			try (OutputStream out = Files.newOutputStream(abs, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-				new MMLScoreSerializer(score).writeToOutputStream(out);
-			}
+			Files.write(abs, expected, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
 			byte[] written = Files.readAllBytes(abs);
 			if (!Arrays.equals(expected, written)) {
 				throw new EngineException(EngineException.IO_ERROR, "저장한 파일을 다시 읽은 내용이 다름: " + abs,
@@ -238,8 +263,8 @@ public final class Project {
 		if (title == null && author == null) {
 			throw new EngineException(BAD_ARGUMENT, "title, author 중 하나는 있어야 함");
 		}
-		checkInfoText("title", title);
-		checkInfoText("author", author);
+		StateText.check("title", title);
+		StateText.check("author", author);
 		mutate(() -> {
 			if (title != null) {
 				score.setTitle(title);
@@ -248,17 +273,6 @@ public final class Project {
 				score.setAuthor(author);
 			}
 		});
-	}
-
-	private static void checkInfoText(String key, String v) {
-		if (v == null) {
-			return;
-		}
-		for (int i = 0; i < v.length(); i++) {
-			if (Character.isISOControl(v.charAt(i))) {
-				throw new EngineException(BAD_ARGUMENT, key + "에 줄바꿈·제어 문자는 쓸 수 없음(.mmi는 한 줄에 하나)", details(key, v));
-			}
-		}
 	}
 
 	// ======================================================================
@@ -401,7 +415,12 @@ public final class Project {
 	 * BPM은 {@link #MIN_BPM}~{@link #MAX_BPM}.
 	 * 템포 목록은 악보 전역 하나({@code getTempoEventList()})이고 모든 트랙이 같은 목록 객체를 본다.
 	 */
-	public void setTempos(List<TempoSpec> list) {
+	public List<String> setTempos(List<TempoSpec> list) {
+		return setTempos(list, WriteOptions.DEFAULT);
+	}
+
+	/** Every track's MML carries the tempo commands, so the limits of all tracks are checked. Returns the warnings. */
+	public List<String> setTempos(List<TempoSpec> list, WriteOptions options) {
 		if (list == null || list.isEmpty()) {
 			throw new EngineException(BAD_ARGUMENT, "tempos는 항목이 하나 이상인 배열(틱 0 항목 필요)", details("argument", "tempos"));
 		}
@@ -430,6 +449,9 @@ public final class Project {
 			} else {
 				throw badTempo(i, e, "tick 또는 pos가 필요함");
 			}
+			if (tick >= MMLEvent.MAX_TICK) {
+				throw badTempo(i, e, "곡 길이 한도(" + MMLEvent.MAX_TICK + "틱)를 넘음");
+			}
 			if (!NoteSpec.onGrid(map, tick)) {
 				throw badTempo(i, e, "템포 위치는 " + NoteSpec.GRID_TEXT + "여야 함: 틱 " + tick);
 			}
@@ -451,7 +473,7 @@ public final class Project {
 			}
 			resolved.add(new long[] { tick, e.bpm() });
 		}
-		mutate(() -> {
+		return writeNotes(new FinishedGuard(this, List.of(), options), Write.plain(), () -> {
 			List<MMLTempoEvent> global = score.getTempoEventList();
 			global.clear();
 			for (long[] r : resolved) {
@@ -463,7 +485,7 @@ public final class Project {
 					t.setGlobalTempoList(global);
 				}
 			}
-		});
+		}).warnings();
 	}
 
 	private static final Pattern TEMPO_POS = Pattern.compile("\\s*(\\d{1,6})\\s*:\\s*(\\d{1,6})\\s*:\\s*(\\d{1,9})\\s*");
@@ -729,9 +751,10 @@ public final class Project {
 	}
 
 	private static void checkName(String name) {
-		if (name.length() > 32) {
+		if (name.length() > StateText.MAX_NAME) {
 			throw new EngineException(BAD_ARGUMENT, "트랙 이름은 32자까지(엔진 한도)", details("name", name));
 		}
+		StateText.check("name", name);
 	}
 
 	private void checkProgram(int program) {
@@ -784,6 +807,10 @@ public final class Project {
 	 *             입력 음표끼리 겹치면 두 모드 모두 OVERLAP.
 	 */
 	public EditResult putNotes(int track, String part, List<NoteSpec> notes, String mode, boolean align) {
+		return putNotes(track, part, notes, mode, align, WriteOptions.DEFAULT);
+	}
+
+	public EditResult putNotes(int track, String part, List<NoteSpec> notes, String mode, boolean align, WriteOptions options) {
 		MMLTrack t = track(track);
 		Part p = Part.of(part);
 		String m = (mode == null || mode.isBlank()) ? MODE_STRICT : mode.trim().toLowerCase(Locale.ROOT);
@@ -824,7 +851,7 @@ public final class Project {
 		warnings.addAll(silentWarnings(p, prog, rs, map));
 		List<EditResult.AffectedNote> affected = new ArrayList<>();
 		TreeSet<Integer> changed = new TreeSet<>();
-		mutate(() -> {
+		Written w = writeNotes(new FinishedGuard(this, List.of(track), options), Write.plain(), () -> {
 			MMLEventList l = score.getTrack(track - 1).getMMLEventAtIndex(p.index());
 			List<Before> before = before(l);
 			for (NoteSpec.Resolved r : rs) {
@@ -833,6 +860,7 @@ public final class Project {
 			}
 			diff(p, before, l, map, affected, changed, prog);
 		});
+		warnings.addAll(w.warnings());
 		int removed = (int) affected.stream().filter(a -> "removed".equals(a.change())).count();
 		addUnisonWarning(warnings, track);
 		return result(track, List.of(p.key()), changed, rs.size(), removed, aligned, affected, warnings);
@@ -840,13 +868,17 @@ public final class Project {
 
 	/** 시작 틱이 [from 마디 시작, to 마디 끝) 안인 음표를 지운다. */
 	public EditResult deleteNotes(int track, String part, int fromMeasure, int toMeasure) {
+		return deleteNotes(track, part, fromMeasure, toMeasure, WriteOptions.DEFAULT);
+	}
+
+	public EditResult deleteNotes(int track, String part, int fromMeasure, int toMeasure, WriteOptions options) {
 		int prog = soundingProgram(track(track), Part.of(part));
 		Part p = Part.of(part);
 		MeasureMap map = measureMap();
 		long[] r = range(map, fromMeasure, toMeasure);
 		List<EditResult.AffectedNote> affected = new ArrayList<>();
 		TreeSet<Integer> changed = new TreeSet<>();
-		mutate(() -> {
+		Written w = writeNotes(new FinishedGuard(this, List.of(track), options), Write.plain(), () -> {
 			List<MMLNoteEvent> l = score.getTrack(track - 1).getMMLEventAtIndex(p.index()).getMMLNoteEventList();
 			for (MMLNoteEvent e : new ArrayList<>(l)) {
 				if (e.getTickOffset() >= r[0] && e.getTickOffset() < r[1]) {
@@ -856,18 +888,22 @@ public final class Project {
 				}
 			}
 		});
-		return result(track, List.of(p.key()), changed, 0, affected.size(), List.of(), affected, new ArrayList<>());
+		return result(track, List.of(p.key()), changed, 0, affected.size(), List.of(), affected, w.warnings());
 	}
 
 	/** 시작 틱이 ticks 중 하나와 같은 음표를 지운다. 없는 틱은 warnings에 적는다. */
 	public EditResult deleteNotes(int track, String part, List<Integer> ticks) {
+		return deleteNotes(track, part, ticks, WriteOptions.DEFAULT);
+	}
+
+	public EditResult deleteNotes(int track, String part, List<Integer> ticks, WriteOptions options) {
 		int prog = soundingProgram(track(track), Part.of(part));
 		Part p = Part.of(part);
 		MeasureMap map = measureMap();
 		List<EditResult.AffectedNote> affected = new ArrayList<>();
 		List<String> warnings = new ArrayList<>();
 		TreeSet<Integer> changed = new TreeSet<>();
-		mutate(() -> {
+		Written w = writeNotes(new FinishedGuard(this, List.of(track), options), Write.plain(), () -> {
 			List<MMLNoteEvent> l = score.getTrack(track - 1).getMMLEventAtIndex(p.index()).getMMLNoteEventList();
 			for (Integer tick : (ticks == null ? List.<Integer>of() : ticks)) {
 				MMLNoteEvent found = null;
@@ -886,6 +922,7 @@ public final class Project {
 				l.remove(found);
 			}
 		});
+		warnings.addAll(w.warnings());
 		return result(track, List.of(p.key()), changed, 0, affected.size(), List.of(), affected, warnings);
 	}
 
@@ -896,6 +933,11 @@ public final class Project {
 	 */
 	public EditResult replaceRange(int track, int fromMeasure, int toMeasure, Map<String, List<NoteSpec>> parts,
 			boolean align) {
+		return replaceRange(track, fromMeasure, toMeasure, parts, align, WriteOptions.DEFAULT);
+	}
+
+	public EditResult replaceRange(int track, int fromMeasure, int toMeasure, Map<String, List<NoteSpec>> parts,
+			boolean align, WriteOptions options) {
 		MMLTrack t = track(track);
 		MeasureMap map = measureMap();
 		long[] r = range(map, fromMeasure, toMeasure);
@@ -932,7 +974,7 @@ public final class Project {
 		List<EditResult.AffectedNote> affected = new ArrayList<>();
 		TreeSet<Integer> changed = new TreeSet<>();
 		int[] counts = new int[2];
-		mutate(() -> {
+		Written w = writeNotes(new FinishedGuard(this, List.of(track), options), Write.plain(), () -> {
 			MMLTrack tt = score.getTrack(track - 1);
 			for (Map.Entry<Part, List<NoteSpec.Resolved>> en : resolved.entrySet()) {
 				Part p = en.getKey();
@@ -962,6 +1004,7 @@ public final class Project {
 				diff(p, before, el, map, affected, changed, prog);
 			}
 		});
+		warnings.addAll(w.warnings());
 		List<String> keys = new ArrayList<>();
 		for (Part p : resolved.keySet()) {
 			keys.add(p.key());
@@ -980,7 +1023,7 @@ public final class Project {
 				throw new EngineException(EngineException.BAD_NOTE, "음표 " + i + "번이 비어 있음", details("index", i, "part", p.key()));
 			}
 			try {
-				rs.add(s.resolve(map, align, i, al));
+				rs.add(s.resolve(map, align, s.indexOr(i), al));
 			} catch (EngineException e) {
 				Map<String, Object> d = new LinkedHashMap<>(e.details());
 				d.put("part", p.key());
@@ -1053,7 +1096,7 @@ public final class Project {
 		}
 	}
 
-	private static void addSpan(Set<Integer> set, MeasureMap map, long start, long end) {
+	static void addSpan(Set<Integer> set, MeasureMap map, long start, long end) {
 		if (end <= start) {
 			end = start + 1;
 		}
@@ -1130,13 +1173,14 @@ public final class Project {
 			}
 			int sounding;
 			try {
-				sounding = NoteSpec.parsePitch(s.pitch(), i);
+				sounding = NoteSpec.parsePitch(s.pitch(), s.indexOr(i));
 			} catch (EngineException e) {
 				Map<String, Object> d = new LinkedHashMap<>(e.details());
 				d.put("part", p.key());
 				throw new EngineException(e.code(), p.key() + " " + e.getMessage(), d, e);
 			}
-			Integer w = SoundingPitch.writtenFor(prog, sounding, tb);
+			// Drum kit 27 addresses samples by key, with no pitched inverse.
+			Integer w = prog == 27 ? Integer.valueOf(sounding) : SoundingPitch.writtenFor(prog, sounding, tb);
 			boolean inRange = w != null && (lo == null || w >= lo) && (hi == null || w <= hi)
 					&& w >= NoteSpec.MIN_MIDI && w <= NoteSpec.MAX_MIDI;
 			if (!inRange) {
@@ -1147,7 +1191,7 @@ public final class Project {
 				Map<String, Object> d = new LinkedHashMap<>();
 				d.put("track", track);
 				d.put("part", p.key());
-				d.put("index", i);
+				d.put("index", s.indexOr(i));
 				d.put("tick", s.tick());
 				d.put("pos", s.pos());
 				d.put("sounding_pitch", sounding);
@@ -1159,13 +1203,51 @@ public final class Project {
 				d.put("sounding", SoundingPitch.describe(prog));
 				d.put("producible", SoundingPitch.soundingRange(prog, lo, hi));
 				d.put("range_source", inst == null ? null : inst.rangeSource());
-				throw new EngineException(EngineException.PITCH_NOT_PRODUCIBLE, p.key() + " 음표 " + i + "번(0부터): 들리는 음 "
+				throw new EngineException(EngineException.PITCH_NOT_PRODUCIBLE, p.key() + " 음표 " + s.indexOr(i) + "번(0부터): 들리는 음 "
 						+ NoteSpec.pitchName(sounding) + "을(를) 악기 " + prog + (inst == null ? "" : "(" + inst.name() + ")")
 						+ "로 낼 수 없음 — " + why, d);
 			}
-			out.add(new NoteSpec(s.tick(), s.pos(), s.len(), w, s.vel()));
+			out.add(s.withPitch(w));
 		}
 		return out;
+	}
+
+	/** PITCH_NOT_PRODUCIBLE when the instrument of the part has a known range and the written pitch is outside it. */
+	void checkWritten(int track, Part p, int written) {
+		int prog = soundingProgram(track(track), p);
+		InstrumentTable.Instrument inst = engine.instrumentTable().get(prog);
+		InstrumentTable.Range r = inst == null ? null : inst.range();
+		if (written < NoteSpec.MIN_MIDI || written > NoteSpec.MAX_MIDI || (r != null && ((r.low() != null && written < r.low())
+				|| (r.high() != null && written > r.high())))) {
+			throw new EngineException(EngineException.PITCH_NOT_PRODUCIBLE, "적은 음 " + NoteSpec.pitchName(written) + "(MIDI " + written
+					+ ")이 악기 " + prog + (inst == null ? "" : "(" + inst.name() + ")") + "의 음역 밖"
+					+ (r == null ? "" : ": " + r.lowName() + "~" + r.highName()),
+					details("track", track, "part", p.key(), "written_pitch", written, "program", prog, "range_low", r == null ? null : r.low(),
+							"range_high", r == null ? null : r.high(), "range_source", inst == null ? null : inst.rangeSource()));
+		}
+	}
+
+	/** {@code score_edit_notes}: change, split or delete single notes of one part ({@link NoteEdits}). */
+	public NoteEdits.Result editNotes(int track, String part, NoteEdits.Options options) {
+		return NoteEdits.run(this, track, part, options);
+	}
+
+	/** Sounding notes only, across both tone sets and the song slot. */
+	public String soundingRange(int track) {
+		MMLTrack t = track(track);
+		int lo = Integer.MAX_VALUE;
+		int hi = -1;
+		for (Part part : Part.values()) {
+			int program = soundingProgram(t, part);
+			for (MMLNoteEvent e : t.getMMLEventAtIndex(part.index()).getMMLNoteEventList()) {
+				int pitch = SoundingPitch.soundingOf(program, e.getNote() + 12);
+				if (e.getVelocity() > 0 && pitch >= 0) {
+					lo = Math.min(lo, pitch);
+					hi = Math.max(hi, pitch);
+				}
+			}
+		}
+		return hi < 0 ? null : NoteSpec.pitchName(lo) + "–" + NoteSpec.pitchName(hi);
 	}
 
 	/** {@link #toWritten}가 쓰는 음역 출처(DLS를 읽었으면 "dls"). 악기가 표에 없으면 null. */
@@ -1441,6 +1523,63 @@ public final class Project {
 	 */
 	public TransformResult transform(int track, List<String> partKeys, Integer fromMeasure, Integer toMeasure,
 			TransformOp op) {
+		return transform(track, partKeys, fromMeasure, toMeasure, op, TransformOp.Filter.ALL, false, false, WriteOptions.DEFAULT).result();
+	}
+
+	/** Changed notes a filtered call lists. */
+	public static final int SELECTED_EXAMPLES = 40;
+
+	/** {@link #transform} with a note filter; matched = notes the call looked at (0 when it was not counted). */
+	public record Selected(TransformResult result, int matched) {}
+
+	/**
+	 * The same with a note filter and dry_run (no snapshot: snapshotId 0, snapshot null). {@code strict} (a call with a
+	 * filter or one of the operations that need one) refuses, with the score as it was, when no note matches, when the new
+	 * pitch is outside the instrument's range and when a part goes (further) over its character limit; the last also in
+	 * every other call on a finished score. What score_finalize put into the score is guarded in both ({@link #writeNotes}).
+	 */
+	public Selected transform(int track, List<String> partKeys, Integer fromMeasure, Integer toMeasure, TransformOp op,
+			TransformOp.Filter filter, boolean strict, boolean dryRun, WriteOptions options) {
+		if (TransformOp.DELETE.equals(op.op()) && filter.all()) {
+			throw new EngineException(BAD_ARGUMENT, "op delete에는 pitches·vel_min·vel_max 중 하나가 필요함(마디 범위를 통째로 지우려면 "
+					+ "score_delete_notes)", details("op", op.op()));
+		}
+		return dryRunIf(dryRun, () -> transformNow(track, partKeys, fromMeasure, toMeasure, op, filter, strict, dryRun, options));
+	}
+
+	/** Refuses what strict {@link #transform} refuses before the change; returns the number of matching notes. */
+	private int checkMatches(int track, List<Part> ps, long from, long to, TransformOp op, TransformOp.Filter filter,
+			FinishedGuard guard) {
+		int matched = 0;
+		Map<Integer, Integer> there = new HashMap<>();
+		for (Part p : ps) {
+			boolean any = false;
+			for (MMLNoteEvent e : track(track).getMMLEventAtIndex(p.index()).getMMLNoteEventList()) {
+				if (op.matches(e, from, to, TransformOp.Filter.ALL)) {
+					there.merge(e.getNote() + 12, 1, Integer::sum);
+				}
+				if (op.matches(e, from, to, filter)) {
+					guard.checkNote(track, e);
+					any = true;
+					matched++;
+				}
+			}
+			if (any && op.newPitch() != null) {
+				checkWritten(track, p, op.newPitch());
+			}
+		}
+		if (matched == 0) {
+			List<String> l = there.entrySet().stream().sorted(Map.Entry.<Integer, Integer>comparingByValue().reversed()
+					.thenComparing(Map.Entry.comparingByKey())).limit(12)
+					.map(e -> e.getKey() + "(" + NoteSpec.pitchName(e.getKey()) + ") " + e.getValue()).toList();
+			throw new EngineException(EngineException.NO_NOTE, "고른 음이 없음. 이 범위에 적힌 음높이와 수: "
+					+ (l.isEmpty() ? "음 없음" : String.join(", ", l)), details("track", track, "pitches_there", l));
+		}
+		return matched;
+	}
+
+	private Selected transformNow(int track, List<String> partKeys, Integer fromMeasure, Integer toMeasure, TransformOp op,
+			TransformOp.Filter filter, boolean strict, boolean dryRun, WriteOptions options) {
 		MMLTrack t = track(track);
 		List<Part> ps = parts(partKeys);
 		if (ps == null) {
@@ -1469,37 +1608,347 @@ public final class Project {
 			effTo = Math.max(effFrom, lastStart < 0 ? effFrom : map.measureOf(lastStart));
 		}
 		int[] before = TrackCopy.mmlChars(t);
-		Snapshots.SnapshotInfo snap = engine.snapshots().snapshot(score,
-				"auto: score_transform 트랙 " + track + " " + op.op() + " " + op.params());
+		FinishedGuard guard = new FinishedGuard(this, List.of(track), options);
+		int matched = strict ? checkMatches(track, ps, from, to, op, filter, guard) : 0;
+		String label = "auto: score_transform 트랙 " + track + " " + op.op() + " " + op.params();
 		List<Part> fps = ps;
 		List<TransformOp.Change> changes = new ArrayList<>();
 		Map<String, Integer> byPart = new LinkedHashMap<>();
-		mutate(() -> {
+		int[] silent = new int[1];
+		boolean signed = Finalize.signedTracks(this).contains(track);
+		Write write = new Write(() -> dryRun || strict && changes.isEmpty() ? null : label, strict, false, Write.SAME, null);
+		Written w = writeNotes(guard, write, () -> {
 			MMLTrack tt = score.getTrack(track - 1);
 			for (Part p : fps) {
+				silent[0] += TransformOp.silentIn(tt.getMMLEventAtIndex(p.index()).getMMLNoteEventList(), from, to);
 				List<TransformOp.Change> c = op.apply(p.key(), tt.getMMLEventAtIndex(p.index()).getMMLNoteEventList(), from, to,
-						map);
+						map, filter);
 				byPart.put(p.key(), c.size());
 				changes.addAll(c);
 			}
 		});
+		Snapshots.SnapshotInfo snap = w.snapshot();
+		int snapId = snap == null ? 0 : snap.id();
 		int[] after = TrackCopy.mmlChars(score.getTrack(track - 1));
 		Map<String, Integer> saved = new LinkedHashMap<>();
 		for (Part p : Part.values()) {
 			saved.put(p.key(), before[p.index()] - after[p.index()]);
 		}
-		List<String> warnings = new ArrayList<>();
+		List<String> warnings = w.warnings();
 		addUnisonWarning(warnings, track);
 		if (changes.isEmpty()) {
-			warnings.add("바뀐 음이 없음(악보는 그대로, 스냅샷 " + snap.id() + "번은 남김)");
+			warnings.add("바뀐 음이 없음(악보는 그대로" + (snap == null ? ")" : ", 스냅샷 " + snapId + "번은 남김)"));
+		}
+		if (signed && !Finalize.signedTracks(this).contains(track)) {
+			warnings.add(Finalize.signatureLost(track));
+		}
+		if (op.deletesSilent() && silent[0] > 0) {
+			warnings.add("silent_deleted: 세기 0 음 " + silent[0] + "개를 지움. score_finalize가 곡 끝을 맞추려고 둔 음이 들어 있었다면 "
+					+ "score_finalize로 다시 넣을 것");
+		}
+		long silenced = changes.stream().filter(c -> "velocity".equals(c.change()) && c.to() == 0).count();
+		if (silenced > 0) {
+			warnings.add("silenced: " + silenced + "음의 세기가 0이 되어 소리가 나지 않음. 세기 연산은 세기 0 음을 건드리지 않으므로 "
+					+ "되살리려면 restore" + (snap == null ? "" : "(스냅샷 " + snapId + "번)"));
 		}
 		List<String> keys = new ArrayList<>();
 		for (Part p : ps) {
 			keys.add(p.key());
 		}
-		return new TransformResult(true, track, op.op(), op.params(), keys, effFrom, effTo, changes.size(), byPart,
-				charMap(before), charMap(after), saved, snap.id(), snap, rankCheck(track, null, null),
-				List.copyOf(changes.subList(0, Math.min(10, changes.size()))), warnings);
+		return new Selected(new TransformResult(true, track, op.op(), op.params(), keys, effFrom, effTo, changes.size(), byPart,
+				charMap(before), charMap(after), saved, snapId, snap, rankCheck(track, options.rank(), options.songRule()),
+				List.copyOf(changes.subList(0, Math.min(strict ? SELECTED_EXAMPLES : 10, changes.size()))), warnings,
+				op.deletesSilent() ? 0 : silent[0]), matched);
+	}
+
+	// ======================================================================
+	// hygiene (0.8.0): swap parts, close gaps / drum fill, delete a track, audit
+	// ======================================================================
+
+	/**
+	 * {@code score_swap_parts}: exchanges the notes of two instrument parts of one track (melody / chord1 / chord2).
+	 * Lossless and its own inverse. The song part is refused, so are parts the instrument does not play.
+	 */
+	public Hygiene.SwapResult swapParts(int track, String a, String b, boolean dryRun, String rank, String rule) {
+		MMLTrack t = track(track);
+		Part pa = Part.of(a);
+		Part pb = Part.of(b);
+		if (pa == Part.SONG || pb == Part.SONG) {
+			throw new EngineException(BAD_ARGUMENT, "노래 파트는 바꾸지 않음(melody, chord1, chord2만)",
+					details("a", a, "b", b));
+		}
+		if (pa == pb) {
+			throw new EngineException(BAD_ARGUMENT, "a와 b는 서로 다른 파트여야 함", details("a", a, "b", b));
+		}
+		InstrumentTable.Instrument inst = engine.instrumentTable().get(t.getProgram());
+		if (inst != null && (!inst.allowsPart(pa) || !inst.allowsPart(pb))) {
+			throw new EngineException(BAD_ARGUMENT, "악기 " + t.getProgram() + "(" + inst.name() + ", 타입 "
+					+ inst.type() + ")는 " + inst.allowedParts() + " 파트만 연주함", details("allowed_parts", inst.allowedParts()));
+		}
+		CharLimits.Rank r = CharLimits.rank(rank);
+		String ru = (rule == null) ? ruleOf(track) : CharLimits.checkRule(rule);
+		var sounding = PartPacker.gameNotes(t);
+		Map<String, Integer> notesBefore = noteCounts(t);
+		Map<String, Integer> charsBefore = charMap(TrackCopy.mmlChars(t));
+		CharLimits.Evaluation evBefore = CharLimits.evaluate(t, r, ru);
+		Runnable swap = () -> {
+			MMLTrack tt = score.getTrack(track - 1);
+			List<MMLNoteEvent> la = tt.getMMLEventAtIndex(pa.index()).getMMLNoteEventList();
+			List<MMLNoteEvent> lb = tt.getMMLEventAtIndex(pb.index()).getMMLNoteEventList();
+			List<MMLNoteEvent> tmp = new ArrayList<>(la);
+			la.clear();
+			la.addAll(lb);
+			lb.clear();
+			lb.addAll(tmp);
+		};
+		java.util.function.Supplier<Hygiene.SwapResult> work = () -> {
+			Written done = writeNotes(new FinishedGuard(this, List.of(track), new WriteOptions(rank, rule, false)),
+					new Write(() -> null, false, true, Write.SAME, null), swap);
+			MMLTrack tt = score.getTrack(track - 1);
+			CharLimits.Evaluation evAfter = CharLimits.evaluate(tt, r, ru);
+			List<String> w = new ArrayList<>(done.fewerRanks());
+			if (!evAfter.fits()) {
+				w.add("rank_over: " + evAfter.overText() + " (랭크 " + evAfter.rank() + ", " + evAfter.songRule() + ")");
+			}
+			if (!sounding.equals(PartPacker.gameNotes(tt))) {
+				w.add(PartPacker.TEMPO_WARNING);
+			}
+			w.add("되돌리기: 같은 두 파트로 score_swap_parts를 한 번 더 부른다");
+			return new Hygiene.SwapResult(true, dryRun, track, tt.getTrackName(), List.of(pa.key(), pb.key()), notesBefore,
+					noteCounts(tt), charsBefore, charMap(TrackCopy.mmlChars(tt)), evBefore, evAfter, w);
+		};
+		return dryRun ? dryRun(work) : work.get();
+	}
+
+	private static Map<String, Integer> noteCounts(MMLTrack t) {
+		Map<String, Integer> m = new LinkedHashMap<>();
+		for (Part p : Part.values()) {
+			m.put(p.key(), t.getMMLEventAtIndex(p.index()).getMMLNoteEventList().size());
+		}
+		return m;
+	}
+
+	/**
+	 * {@code score_close_gaps}: mode "gaps" extends a note to the next onset when the rest between them is at most
+	 * max_gap_ticks (default per instrument, {@link Hygiene#defaultMaxGap}); mode "drum_fill" (percussion only) gives
+	 * every hit the length with the fewest characters up to the next onset. Onsets, pitches and velocities never change.
+	 * Parts whose characters would grow stay as they are when skipGrow. Snapshot before a real change.
+	 */
+	public Hygiene.GapResult closeGaps(int track, List<String> partKeys, Integer fromMeasure, Integer toMeasure,
+			Integer maxGap, String modeArg, boolean dryRun, boolean skipGrow, String rank, String rule) {
+		MMLTrack t = track(track);
+		String mode = Hygiene.mode(modeArg);
+		InstrumentTable.Instrument inst = engine.instrumentTable().get(t.getProgram());
+		String type = inst == null ? null : inst.type();
+		boolean perc = Hygiene.isDrumFill(t.getProgram());
+		boolean fill = Hygiene.MODE_DRUM_FILL.equals(mode);
+		if (fill && !perc) {
+			throw new EngineException(BAD_ARGUMENT, "mode drum_fill은 드럼 27·스네어드럼 65 트랙에만 쓴다(그 밖의 악기는 음 길이가 "
+					+ "소리를 바꿈). 트랙 " + track + "은 악기 " + t.getProgram() + (type == null ? "" : "(타입 " + type + ")")
+					+ " — mode gaps를 쓴다", details("track", track, "program", t.getProgram(), "type", type));
+		}
+		if (!fill && perc) {
+			throw new EngineException(BAD_ARGUMENT, "트랙 " + track + "은 드럼(악기 " + t.getProgram()
+					+ ")이라 mode \"drum_fill\"을 쓴다", details("track", track, "program", t.getProgram()));
+		}
+		if (fill && maxGap != null) {
+			throw new EngineException(BAD_ARGUMENT, "max_gap_ticks는 mode drum_fill에서 쓰지 않음", details("max_gap_ticks", maxGap));
+		}
+		if (maxGap != null && (maxGap < 1 || maxGap > Hygiene.MAX_GAP_LIMIT)) {
+			throw new EngineException(BAD_ARGUMENT, "max_gap_ticks는 1~" + Hygiene.MAX_GAP_LIMIT + "(4분음표 = 96)",
+					details("max_gap_ticks", maxGap));
+		}
+		List<Part> ps = Hygiene.parts(partKeys, inst, !fill);
+		MeasureMap map = measureMap();
+		if ((fromMeasure != null && fromMeasure < 1) || (toMeasure != null && toMeasure < 1)
+				|| (fromMeasure != null && toMeasure != null && toMeasure < fromMeasure)) {
+			throw new EngineException(BAD_ARGUMENT, "마디 범위가 틀림: " + fromMeasure + "~" + toMeasure + " (1 이상, from ≤ to)",
+					details("from_measure", fromMeasure, "to_measure", toMeasure));
+		}
+		long from = (fromMeasure == null) ? 0 : map.measureStart(fromMeasure);
+		long to = (toMeasure == null) ? Long.MAX_VALUE : map.measureEnd(toMeasure);
+		int effFrom = (fromMeasure == null) ? 1 : fromMeasure;
+		int effTo = toMeasure != null ? toMeasure : Math.max(effFrom, lastStartMeasure(t, map, effFrom));
+		CharLimits.Rank r = CharLimits.rank(rank);
+		String ru = (rule == null) ? ruleOf(track) : CharLimits.checkRule(rule);
+		CharLimits.Evaluation evBefore = CharLimits.evaluate(t, r, ru);
+		int[] charsBefore = TrackCopy.mmlChars(t);
+
+		MMLScore work = TrackCopy.singleTrack(score, track - 1);
+		List<List<MMLNoteEvent>> base = TrackCopy.copyNotes(t);
+		Hygiene.Outcome o = Hygiene.run(work, base, ps, from, to, maxGap, mode, skipGrow, engine.instrumentTable(), map);
+		MMLTrack wt = work.getTrack(0);
+		CharLimits.Evaluation evAfter = CharLimits.evaluate(wt, r, ru);
+		int[] charsAfter = TrackCopy.mmlChars(wt);
+
+		Snapshots.SnapshotInfo snap = null;
+		List<String> fewerRanks = List.of();
+		if (o.changed() > 0) {
+			List<List<MMLNoteEvent>> fin = o.notes();
+			String label = dryRun ? null : "auto: score_close_gaps track " + track + " " + mode;
+			// a preview goes the same way, so that it refuses what the real call refuses
+			Written w = dryRunIf(dryRun, () -> writeNotes(new FinishedGuard(this, List.of(track), new WriteOptions(rank, rule, false)),
+					Write.labelled(label), () -> {
+						MMLTrack tt = score.getTrack(track - 1);
+						for (Part p : ps) {
+							List<MMLNoteEvent> dst = tt.getMMLEventAtIndex(p.index()).getMMLNoteEventList();
+							dst.clear();
+							for (MMLNoteEvent e : fin.get(p.index())) {
+								dst.add(e.clone());
+							}
+						}
+					}));
+			snap = w.snapshot();
+			fewerRanks = w.fewerRanks();
+		}
+		if (!dryRun && o.changed() > 0) {
+			charsAfter = TrackCopy.mmlChars(score.getTrack(track - 1));
+			evAfter = CharLimits.evaluate(score.getTrack(track - 1), r, ru);
+		}
+		int saved = 0;
+		for (int i = 0; i < 4; i++) {
+			saved += charsBefore[i] - charsAfter[i];
+		}
+		List<String> warnings = new ArrayList<>(fewerRanks);
+		for (Hygiene.PartReport pr : o.reports().values()) {
+			Integer g = pr.skipped().get("part_would_grow");
+			if (g != null) {
+				warnings.add("part_would_grow: " + pr.part() + " 파트는 글자가 늘어서 그대로 둠(skip_parts_that_grow: false면 "
+						+ "그래도 적용)");
+			}
+		}
+		int[] dir = Hygiene.directions(o.changes(), null);
+		if (fill) {
+			warnings.add(DRUM_FILL_SOUND_NOTE);
+		} else if (maxGap != null) {
+			for (Part p : ps) {
+				int prog = SoundingPitch.programFor(t.getProgram(), t.getSongProgram(), p, type);
+				int[] pd = Hygiene.directions(o.changes(), p.key());
+				if (Hygiene.gapRule(prog).maxGap() == 0 && pd[0] > 0) {
+					warnings.add("default_gap_0: " + p.key() + " 파트의 악기 " + prog + "는 기본값이 0(쉼표를 메우지 않음)인데 "
+							+ "max_gap_ticks로 " + pd[0] + "개를 메움 — 짧은 원샷 표본(큰북·작은북·심벌즈·핸드벨·빈 병·새소리)은 음 길이가 "
+							+ "렌더를 크게 바꾼다(차이 신호가 원래보다 0~12 dB 작을 뿐, 시험 GapsPercussionRenderTest), 피시스 튜바는 "
+							+ "모든 쉼표가 들린다");
+				}
+			}
+		}
+		if (!dryRun && o.changed() > 0) {
+			addUnisonWarning(warnings, track);
+		}
+		List<String> keys = new ArrayList<>();
+		for (Part p : ps) {
+			keys.add(p.key());
+		}
+		String note = (dryRun ? "미리 보기(악보는 그대로): " : "") + "음 " + o.changed() + "개의 길이를 바꿔("
+				+ (fill ? "늘림 " + dir[0] + ", 줄임 " + dir[1] : "모두 늘림") + ") " + saved
+				+ "자 줄어듦, " + evAfter.overText() + "(랭크 " + evAfter.rank() + ", " + evAfter.songRule() + ")"
+				+ (dryRun && o.changed() > 0 ? ". 적용하려면 dry_run: false로 다시 부른다" : "");
+		return new Hygiene.GapResult(true, dryRun, track, t.getTrackName(), t.getProgram(), inst == null ? null : inst.name(),
+				mode, keys, effFrom, effTo, o.reports(), o.changed(), dir[0], dir[1], charMap(charsBefore), charMap(charsAfter),
+				saved, true,
+				evBefore, evAfter, List.copyOf(o.changes().subList(0, Math.min(10, o.changes().size()))),
+				snap == null ? null : snap.id(), snap, warnings, note);
+	}
+
+	private static int lastStartMeasure(MMLTrack t, MeasureMap map, int dflt) {
+		long lastStart = -1;
+		for (Part p : Part.values()) {
+			for (MMLNoteEvent e : t.getMMLEventAtIndex(p.index()).getMMLNoteEventList()) {
+				lastStart = Math.max(lastStart, e.getTickOffset());
+			}
+		}
+		return lastStart < 0 ? dflt : map.measureOf(lastStart);
+	}
+
+	/**
+	 * Warning of every drum_fill call (the render is not identical). Numbers: DrumFillRenderTest, DLS render, difference
+	 * signal RMS relative to the original.
+	 */
+	public static final String DRUM_FILL_SOUND_NOTE = "drum_fill: 음 시작·세기는 그대로지만 렌더가 표본 단위로 같지는 않음 — "
+			+ "타격 길이가 다음 타격까지 늘거나(잔향 꼬리가 늦게 시작) 줄어듦(24틱 아래로는 줄이지 않음, 꼬리가 일찍 시작). "
+			+ "시험 DrumFillRenderTest의 무늬에서 잰 차이 신호 RMS(원래 대비): 쉼표 사이 짧은 타격을 다음 타격까지 늘리면 키마다 "
+			+ "−19~−44 dB, 다음 타격까지 이어진 타격(간격 48~120틱)을 도구가 줄이면 키마다 −25~−69 dB, 크래시 60을 72~432틱 "
+			+ "간격으로 이어 친 무늬에서 도구 길이 −24.5~−49 dB(같은 무늬를 모두 24틱으로 자르면 −13.7~−20.6 dB — 도구가 스스로 "
+			+ "하지는 않음). 게임 클라이언트에서는 확인하지 않음";
+
+	/** Response of {@code track_delete}. renumbered: old number to new number (null = deleted). */
+	public record TrackDeleteResult(boolean ok, int track, TrackSummary deleted, int trackCount,
+			Map<String, Integer> renumbered, Integer snapshotId, Snapshots.SnapshotInfo snapshot, List<String> warnings) {}
+
+	/** {@code track_delete}: removes track n (snapshot first); later tracks move up by one. */
+	public TrackDeleteResult deleteTrack(int n) {
+		TrackSummary s = summary(n);
+		int before = score.getTrackCount();
+		Snapshots.SnapshotInfo snap = engine.snapshots().snapshot(score, "auto: track_delete " + n + " " + s.name());
+		mutate(() -> score.removeTrack(n - 1));
+		remapTrackRules(k -> k == n ? 0 : (k > n ? k - 1 : k));
+		Map<String, Integer> ren = new LinkedHashMap<>();
+		ren.put(String.valueOf(n), null);
+		for (int k = n + 1; k <= before; k++) {
+			ren.put(String.valueOf(k), k - 1);
+		}
+		List<String> w = new ArrayList<>();
+		if (score.getTrackCount() == 0) {
+			w.add("남은 트랙이 없음");
+		}
+		return new TrackDeleteResult(true, n, s, score.getTrackCount(), ren, snap.id(), snap, w);
+	}
+
+	/**
+	 * {@code score_audit} (read only). track null = all tracks. With {@code loadDls} the Mabinogi DLS is read first (as
+	 * {@code instruments} does), so that the instrument range check does not depend on what was called earlier in the
+	 * session; if it cannot be read the properties ranges are used and the result says so (range_check).
+	 */
+	public ScoreAudit.Result audit(Integer track, String rank, String rule, ScoreAudit.Options options, boolean loadDls) {
+		if (track != null) {
+			track(track);
+		}
+		CharLimits.Rank r = CharLimits.rank(rank);
+		if (rule != null) {
+			CharLimits.checkRule(rule);
+		}
+		String dlsError = loadDls ? null : "dls: false";
+		if (loadDls) {
+			try {
+				engine.ensureDls();
+			} catch (EngineException e) {
+				dlsError = e.code() + ": " + e.getMessage();
+			}
+		}
+		return ScoreAudit.run(this, track, r, rule, options, dlsError);
+	}
+
+	/** Instrument of track n (null if unknown). */
+	InstrumentTable.Instrument instrumentOf(int n) {
+		return engine.instrumentTable().get(track(n).getProgram());
+	}
+
+	/** {@code score_pack_parts}. Measure on a copy. Snapshot only an actual, verified improvement. */
+	public PartPacker.Result packParts(int track, boolean dryRun, String rank, String rule, int reserve) {
+		MMLTrack t = track(track);
+		var r = CharLimits.rank(rank);
+		String ru = rule == null ? ruleOf(track) : CharLimits.checkRule(rule);
+		var before = CharLimits.evaluate(t, r, ru);
+		int limit = before.parts().get("melody").limit();
+		if (reserve < 0 || reserve > limit) {
+			throw new EngineException(BAD_ARGUMENT, "reserve_melody는 0~" + limit, details("reserve_melody", reserve));
+		}
+		var base = TrackCopy.copyNotes(t);
+		var plan = PartPacker.plan(score, track, base, before, engine.instrumentTable().get(t.getProgram()),
+				r, ru, reserve, measureMap());
+		var after = plan.evaluation();
+		boolean change = plan.blocks() > 0;
+		Snapshots.SnapshotInfo snap = null;
+		if (change && !dryRun) {
+			PartPacker.verify(base, plan.notes());
+			snap = writeNotes(new FinishedGuard(this, List.of(track), new WriteOptions(rank, rule, false)),
+					Write.labelled("auto: score_pack_parts track " + track), () -> TrackCopy.putNotes(t, plan.notes())).snapshot();
+		}
+		int left = PartPacker.targetOver(after, reserve);
+		String text = plan.reason() + ". " + after.overText() + (reserve == 0 ? "" : ", 멜로디 " + reserve
+				+ "자 여유 목표까지 " + left + "자 남음") + (dryRun && change ? ". 적용하려면 dry_run: false" : "");
+		return new PartPacker.Result(true, track, dryRun, change && !dryRun, change, reserve, left, plan.blocks(), true,
+				FitSuggester.judged(before), FitSuggester.judged(after), before, after, snap == null ? null : snap.id(), snap, text);
 	}
 
 	/** {@code score_fit_suggest}(읽기만). */
@@ -1507,7 +1956,7 @@ public final class Project {
 		track(track);
 		CharLimits.Rank r = CharLimits.rank(rank);
 		String ru = (rule == null) ? ruleOf(track) : CharLimits.checkRule(rule);
-		return FitSuggester.suggest(score, track, r, ru, parts(partKeys), measureMap());
+		return FitSuggester.suggest(score, track, r, ru, parts(partKeys), measureMap(), engine.instrumentTable(), FinishedGuard.body(this, track));
 	}
 
 	/** 파일 이름에 쓸 수 없는 글자. */
@@ -1542,6 +1991,7 @@ public final class Project {
 				throw new EngineException(BAD_ARGUMENT, "name에 경로 글자(\\ / : * ? \" < > |)나 제어 문자는 쓸 수 없음(80자까지)",
 						details("name", name));
 			}
+			StateText.check("name", nm); // the title of the sheets when the score has none
 		}
 		SheetSplitter sp = new SheetSplitter(score, track, measureMap(), r, ru, carry);
 		SheetSplitter.SplitResult res = sp.split(maxSheets);
@@ -1565,15 +2015,11 @@ public final class Project {
 			Files.createDirectories(dir);
 			for (int i = 0; i < res.sheets().size(); i++) {
 				SheetSplitter.Sheet s = res.sheets().get(i);
-				MMLScore c = new MMLScore();
-				c.putObjectState(sp.stateOf(s));
+				MMLScore c = StateText.read(sp.stateOf(s));
 				String title = score.getTitle();
 				c.setTitle((title == null || title.isEmpty() ? nm : title) + " 장" + s.index());
 				Path f = targets.get(i);
-				// writeToOutputStream은 스트림을 닫는다. try-with-resources의 두 번째 close는 무해하다.
-				try (OutputStream out = Files.newOutputStream(f)) {
-					new MMLScoreSerializer(c).writeToOutputStream(out);
-				}
+				Files.write(f, StateText.whole(c));
 				withPath.add(s.withPath(f.toString()));
 			}
 		} catch (IOException e) {
@@ -1587,13 +2033,17 @@ public final class Project {
 	// 생성·되돌리기
 	// ======================================================================
 
-	/** 지금 상태 바이트({@code getObjectState()}). */
+	/** 지금 상태 바이트({@link StateText#of}). */
 	public byte[] state() {
-		return score.getObjectState();
+		return StateText.of(score);
 	}
 
-	/** 상태 바이트로 되돌린다({@code putObjectState} 뒤 {@code generateAll()}). 생성이 실패하면 원래 상태로 돌아간다. */
+	/**
+	 * 상태 바이트로 되돌린다({@code putObjectState} 뒤 {@code generateAll()}). 생성이 실패하면 원래 상태로 돌아간다. 온전히 읽히지 않는
+	 * 상태면 열린 악보를 건드리기 전에 PARSE_FAILED({@code putObjectState}는 읽기 실패를 삼키고 악보를 비운 채 돌아온다).
+	 */
 	public void restoreState(byte[] bytes) {
+		StateText.read(bytes);
 		mutate(() -> score.putObjectState(bytes));
 	}
 
@@ -1602,8 +2052,9 @@ public final class Project {
 	 * 트랙. dry_run이면 바꾼 뒤 수를 세고 원래 상태로 되돌린다(스냅샷 없음). 아니면 바꾸기 전에 스냅샷을 자동으로 남긴다.
 	 */
 	public RangeCopy.Result copyRange(int from, int to, int dest, List<Integer> tracks, int transpose, int velocityDelta,
-			String mode, String outOfRange, boolean dryRun, String rank, String rule) {
-		return RangeCopy.run(this, from, to, dest, tracks, transpose, velocityDelta, mode, outOfRange, dryRun, rank, rule);
+			String mode, String outOfRange, boolean dryRun, WriteOptions options) {
+		return dryRunIf(dryRun, () -> RangeCopy.run(this, from, to, dest, tracks, transpose, velocityDelta, mode, outOfRange,
+				dryRun, options));
 	}
 
 	/**
@@ -1611,37 +2062,58 @@ public final class Project {
 	 * change unless dry_run (then the score is restored after measuring).
 	 */
 	public TrackMerge.Result mergeTracks(List<Integer> tracks, Integer target, String strategy,
-			List<TrackMerge.OrderEntry> order, String rank, String rule, boolean dryRun, Integer maxLenTicks,
+			List<TrackMerge.OrderEntry> order, WriteOptions options, boolean dryRun, Integer maxLenTicks,
 			boolean keepSources) {
-		return TrackMerge.run(this, tracks, target, strategy, order, rank, rule, dryRun, maxLenTicks, keepSources);
+		return dryRunIf(dryRun, () -> TrackMerge.run(this, tracks, target, strategy, order, options, dryRun, maxLenTicks,
+				keepSources));
+	}
+
+	/** What a dry run or a failed call must leave as it was: the state text, the dirty flag, the song_rule settings. */
+	record Mark(byte[] state, boolean dirty, Object songRules) {}
+
+	Mark mark() {
+		return new Mark(score.getObjectState(), dirty, songRulesState());
+	}
+
+	/** Puts everything in {@code m} back; true when something had changed. */
+	boolean backTo(Mark m) {
+		boolean text = !Arrays.equals(m.state(), score.getObjectState());
+		boolean changed = text || dirty != m.dirty() || !m.songRules().equals(songRulesState());
+		if (text) {
+			restoreState(m.state());
+		}
+		dirty = m.dirty();
+		putSongRulesState(m.songRules());
+		return changed;
+	}
+
+	private <T> T dryRunIf(boolean dry, java.util.function.Supplier<T> work) {
+		return dry ? dryRun(work) : work.get();
 	}
 
 	/**
-	 * Runs {@code work} and then puts the score back exactly as it was (state bytes and dirty flag), also when it
-	 * throws. For dry runs of the editing tools ({@code score_put_notes dry_run}).
+	 * Runs {@code work} and then puts the score back exactly as it was (state bytes, dirty flag, song_rule settings), also
+	 * when it throws. Every dry run that edits the open score goes through here.
 	 */
 	public <T> T dryRun(java.util.function.Supplier<T> work) {
-		byte[] before = state();
-		boolean d = dirty;
+		StateText.whole(score);
+		Mark before = mark();
 		try {
 			return work.get();
 		} finally {
-			if (!Arrays.equals(before, state())) {
-				restoreState(before);
-			}
-			dirty = d;
+			backTo(before);
 		}
 	}
 
 	/** {@code score_finalize}: lead-in signature and silent end padding ({@link Finalize}). */
 	public Finalize.Result finalizeScore(Finalize.Options options) {
-		return Finalize.run(this, options);
+		return dryRunIf(options.dryRun(), () -> Finalize.run(this, options));
 	}
 
 	/** {@code track_import_mml}: add a track from MML text ({@link MmlImport}). */
 	public MmlImport.Result importMml(List<String> sheets, int program, String name, Integer songProgram, Integer panpot,
-			Integer volume, Integer insertAt, String rank, String rule) {
-		return MmlImport.run(this, sheets, program, name, songProgram, panpot, volume, insertAt, rank, rule);
+			Integer volume, Integer insertAt, WriteOptions options) {
+		return MmlImport.run(this, sheets, program, name, songProgram, panpot, volume, insertAt, options);
 	}
 
 	/** Track n (1-based) or NO_TRACK. */
@@ -1649,14 +2121,21 @@ public final class Project {
 		return track(n);
 	}
 
-	/** Copy of the per-track song_rule settings (keyed by track number). */
-	Map<Integer, String> trackRulesCopy() {
-		return new HashMap<>(trackSongRule);
+	/** Song rule settings for a snapshot: project default and per track. */
+	record SongRules(String project, Map<Integer, String> tracks) {}
+
+	/** Copy of the song_rule settings (for {@link Snapshots.Side}). */
+	Object songRulesState() {
+		return new SongRules(songRule, Map.copyOf(trackSongRule));
 	}
 
-	void setTrackRules(Map<Integer, String> m) {
-		trackSongRule.clear();
-		trackSongRule.putAll(m);
+	/** Puts back a copy from {@link #songRulesState()}. */
+	void putSongRulesState(Object saved) {
+		if (saved instanceof SongRules r) {
+			songRule = r.project();
+			trackSongRule.clear();
+			trackSongRule.putAll(r.tracks());
+		}
 	}
 
 	/** Renumbers the per-track song_rule settings after tracks were removed or inserted (f returns 0 = removed). */
@@ -1691,13 +2170,87 @@ public final class Project {
 		dirty = d;
 	}
 
-	/** 바꾸고 생성한다. 실패하면 바꾸기 전 상태로 되돌리고 예외를 다시 던진다. */
-	void mutate(Runnable change) {
-		byte[] before = score.getObjectState();
+	/**
+	 * Arguments every tool that writes notes takes. rank / songRule null = defaults. changeFinalized: the caller means to
+	 * change what score_finalize made, so it is not guarded.
+	 */
+	public record WriteOptions(String rank, String songRule, boolean changeFinalized) {
+		public static final WriteOptions DEFAULT = new WriteOptions(null, null, false);
+	}
+
+	/**
+	 * How one change of notes goes through {@link #writeNotes}.
+	 *
+	 * @param snapshot    asked after the change: the label of the snapshot of the state before it, or null for none
+	 * @param strict      a growing overflow is refused also in a score that is not finished
+	 * @param reportOnly  a growing overflow is never refused ({@link FinishedGuard#check})
+	 * @param origin      new track number to the old ones it holds
+	 * @param renumber    what follows the tracks to their new numbers, or null
+	 */
+	record Write(java.util.function.Supplier<String> snapshot, boolean strict, boolean reportOnly,
+			java.util.function.IntFunction<List<Integer>> origin, Runnable renumber) {
+		static final java.util.function.IntFunction<List<Integer>> SAME = n -> List.of(n);
+
+		/** No snapshot, the tracks keep their numbers. */
+		static Write plain() {
+			return labelled(null);
+		}
+
+		static Write labelled(String label) {
+			return new Write(() -> label, false, false, SAME, null);
+		}
+	}
+
+	/** cut: warnings of {@link #mutate}; over, fewerRanks: {@link FinishedGuard.Checked}; snapshot: null when none was asked for. */
+	record Written(List<String> cut, List<String> over, List<String> fewerRanks, Snapshots.SnapshotInfo snapshot) {
+		List<String> guarded() {
+			List<String> l = new ArrayList<>(over);
+			l.addAll(fewerRanks);
+			return l;
+		}
+
+		List<String> warnings() {
+			List<String> l = new ArrayList<>(cut);
+			l.addAll(guarded());
+			return l;
+		}
+	}
+
+	/**
+	 * The one way for a tool to change notes: {@link #mutate}, then {@link FinishedGuard#check}, then the snapshot of the
+	 * state before. A refusal or any other failure leaves the score, the song_rule settings and the snapshots as they were.
+	 */
+	Written writeNotes(FinishedGuard guard, Write w, Runnable change) {
+		Mark before = mark();
+		Map<String, Object> sides = engine.snapshots().captureSides();
+		byte[] state = state();
+		try {
+			List<String> cut = mutate(change);
+			if (w.renumber() != null) {
+				w.renumber().run();
+			}
+			FinishedGuard.Checked c = guard.check(w.origin(), w.strict(), w.reportOnly());
+			String label = w.snapshot().get();
+			return new Written(cut, c.over(), c.fewerRanks(), label == null ? null : engine.snapshots().snapshot(state, label, sides));
+		} catch (RuntimeException e) {
+			backTo(before);
+			throw e;
+		}
+	}
+
+	/**
+	 * 바꾸고 생성한다(음을 쓰는 도구는 {@link #writeNotes}로). 실패하면 바꾸기 전 상태로 되돌리고 예외를 다시 던진다. 바꾸면서 잘려 더는 조율음일 수 없는 음은 표시를 지우고
+	 * ({@link TuningMarks}), 응답에 넣을 경고를 돌려준다.
+	 */
+	List<String> mutate(Runnable change) {
+		byte[] before = StateText.of(score);
 		try {
 			change.run();
+			List<String> lost = new ArrayList<>();
+			TuningMarks.dropBroken(score).forEach((t, n) -> lost.add(TuningMarks.lost("트랙 " + t, n)));
 			generate();
 			dirty = true;
+			return lost;
 		} catch (RuntimeException e) {
 			rollback(before);
 			throw e;

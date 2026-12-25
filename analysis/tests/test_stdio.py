@@ -14,7 +14,8 @@ import synth
 # exercises the tree it lives in (not an editable install elsewhere).
 RUN_EAR = Path(__file__).resolve().parents[1] / "run_ear.py"
 
-EXPECTED = ["audio_info", "align", "chroma_compare", "onset_compare", "richness_compare", "balance", "compare_renders",
+EXPECTED = ["audio_info", "align", "chroma_compare", "onset_compare", "richness_compare", "balance", "loudness_compare",
+            "compare_renders",
             "report", "stem_drum_hits", "stem_bass_notes", "stem_melody_notes", "stem_chords",
             "structure_repeats", "phone_version", "excerpt_ab", "downbeat_check", "lead_check", "vocal_agreement"]
 
@@ -146,3 +147,34 @@ def test_stdio_rejects_loose_int_and_list_args(tmp_path: Path):
     ok0 = res[len(bad) + 2]
     assert ok0[0] is False and ok0[1]["summary"]["b_measure_offset"] == 0, ok0
     assert not (tmp_path / "out" / "a_align.json").exists()
+
+
+def test_calls_accepted_before_stdin_closes_are_all_answered(tmp_path: Path):
+    """Requests sent and stdin closed at once. The framework cancels the handlers that are still
+    running when its read side ends; the server holds the end of stdin back until every accepted request has its
+    reply (as the bridge does), so none is lost and the process still exits by itself."""
+    wav = synth.write_wav(tmp_path / "in" / "a.wav", synth.song([["C4", "E4", "G4"], ["A3", "C4", "E4"]], 120))
+    out = tmp_path / "out"
+    proc = subprocess.Popen([sys.executable, "-I", "-X", "utf8", str(RUN_EAR), "--out-dir", str(out),
+                             "--log", str(tmp_path / "ear.log")],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ))
+    msgs = [{"jsonrpc": "2.0", "id": 0, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"}]
+    ids = list(range(1, 7))
+    for i in ids:
+        args = {"path": str(wav)} if i % 2 else {"path": str(wav), "save": True, "name": f"n{i}"}
+        msgs.append({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "audio_info", "arguments": args}})
+    data = b"".join((json.dumps(m) + "\n").encode("utf-8") for m in msgs)
+    rest, err = proc.communicate(data, timeout=120)      # writes everything, closes stdin at once, waits for the exit
+    assert proc.returncode == 0, err[-600:]
+    replies = {}
+    for raw in rest.splitlines():
+        if raw.strip():
+            m = json.loads(raw.decode("utf-8"))
+            replies[m.get("id")] = m
+    assert set(ids) <= set(replies), (sorted(k for k in replies if k is not None), err[-600:])
+    for i in ids:
+        body = json.loads(replies[i]["result"]["content"][0]["text"])
+        assert body["ok"] is True, body
+    assert sorted(p.name for p in out.iterdir()) == ["n2_info.json", "n4_info.json", "n6_info.json"]

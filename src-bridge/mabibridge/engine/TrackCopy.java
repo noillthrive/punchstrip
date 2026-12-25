@@ -22,6 +22,10 @@ final class TrackCopy {
 	/** 트랙 index0(0부터)만 남긴 사본. 생성은 하지 않는다. */
 	static MMLScore singleTrack(MMLScore src, int index0) {
 		MMLScore c = src.clone();
+		if (c.getTrackCount() != src.getTrackCount()) { // clone() swallows a failed read
+			throw new EngineException(EngineException.PARSE_FAILED, "사본을 만들며 트랙을 잃어 멈춤(열린 악보는 그대로)",
+					EngineException.details("tracks", src.getTrackCount(), "tracks_read", c.getTrackCount()));
+		}
 		for (int i = c.getTrackCount() - 1; i >= 0; i--) {
 			if (i != index0) {
 				c.removeTrack(i);

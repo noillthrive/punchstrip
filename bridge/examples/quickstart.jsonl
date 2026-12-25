@@ -6,4 +6,7 @@
 {"tool": "score_notes", "args": {"track": 1, "part": "all", "from_measure": 1, "to_measure": 2}}
 {"tool": "score_mml", "args": {"track": 1}}
 {"tool": "score_stats", "args": {"track": 1}}
+# long replies are compact by default and say in "omitted" what they left out; detail: true (here with program) gives everything
+{"tool": "instruments", "args": {"type": "K"}}
+{"tool": "instruments", "args": {"program": 21, "detail": true}}
 {"tool": "render_wav", "args": {"name": "quickstart"}}

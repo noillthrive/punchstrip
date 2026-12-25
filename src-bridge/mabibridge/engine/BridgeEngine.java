@@ -127,7 +127,25 @@ public final class BridgeEngine {
 			warn("MMLTickTable.verify() 중 예외: " + e);
 		}
 		this.snapshots = new Snapshots(config.snapshotsDir());
+		// the song_rule settings belong to track numbers: keep them with every snapshot (a restore that undoes a
+		// track_delete or a merge would otherwise leave them on the wrong tracks)
+		this.snapshots.addSide(SIDE_SONG_RULES, new Snapshots.Side() {
+			@Override
+			public Object capture() {
+				return project == null ? null : project.songRulesState();
+			}
+
+			@Override
+			public void restore(Object saved) {
+				if (project != null) {
+					project.putSongRulesState(saved);
+				}
+			}
+		});
 	}
+
+	/** Side state key of the song_rule settings (project default and per track). */
+	public static final String SIDE_SONG_RULES = "song_rules";
 
 	/** 정적 설정 6개를 MabiIcco 앱의 기본값으로. */
 	static synchronized void applyStaticSettings(InstrumentTable table) {
@@ -244,20 +262,38 @@ public final class BridgeEngine {
 	/** 박자 목록({@link Project.TimeSigSpec})으로 새 악보. timeSignature와 함께 주면 BAD_ARGUMENT. */
 	public Project newProject(String title, String author, String timeSignature, List<Project.TimeSigSpec> timeSignatures,
 			Integer tempo) {
-		project = Project.create(this, title, author, timeSignature, timeSignatures, tempo);
-		return project;
+		return newProject(title, author, timeSignature, timeSignatures, tempo, null);
+	}
+
+	/** Same with the project's song_rule (null = default). The open project is replaced only when every argument is good. */
+	public Project newProject(String title, String author, String timeSignature, List<Project.TimeSigSpec> timeSignatures,
+			Integer tempo, String songRule) {
+		Project p = Project.create(this, title, author, timeSignature, timeSignatures, tempo);
+		if (songRule != null) {
+			p.setSongRule(songRule);
+		}
+		project = p;
+		return p;
 	}
 
 	/** .mmi를 연다(읽기만). */
 	public Project open(Path path) {
-		project = Project.open(this, path);
+		project = Project.open(this, checkReadable(path, "path"));
 		return project;
+	}
+
+	/** Reads a .mmi by the rules of {@link #open} beside the open project, which stays as it is. */
+	Project openAside(Path path) {
+		return Project.open(this, checkReadable(path, "path"));
 	}
 
 	/** 열린 프로젝트. 없으면 NO_PROJECT. */
 	public Project project() {
 		if (project == null) {
-			throw new EngineException(EngineException.NO_PROJECT, "열린 프로젝트가 없음. 먼저 새로 만들거나 열 것");
+			Path dir = snapshots.dir();
+			throw new EngineException(EngineException.NO_PROJECT, "열린 악보가 없음: 아직 아무것도 열지 않았거나 서버가 다시 시작됨"
+					+ "(열려 있던 악보는 서버와 함께 닫힌다). 저장한 .mmi는 project_open, 새 악보는 project_new를 부를 것"
+					+ (dir == null || !Files.isDirectory(dir) ? "" : ". 저장하지 못한 변경은 스냅샷 폴더의 가장 새 .mmi를 project_open으로 열어 확인: " + dir));
 		}
 		return project;
 	}
@@ -266,21 +302,68 @@ public final class BridgeEngine {
 		return project != null;
 	}
 
+	/** The open project and everything that belongs to it, as it was before a tool call. */
+	public static final class Checkpoint {
+		private final Project project;
+		private final Project.Mark mark;
+		private final java.util.Map<String, Object> sides;
+		private final int snapshots;
+
+		private Checkpoint(BridgeEngine e) {
+			project = e.project;
+			mark = project == null ? null : project.mark();
+			sides = e.snapshots.captureSides();
+			snapshots = e.snapshots.size();
+		}
+	}
+
+	public Checkpoint checkpoint() {
+		return new Checkpoint(this);
+	}
+
+	/**
+	 * After a failed call: the project that was open, its score, dirty flag and song_rule settings, the compare mapping
+	 * and the snapshot list are what they were at {@code c}. True when something had to be put back.
+	 */
+	public boolean undo(Checkpoint c) {
+		boolean changed = project != c.project || snapshots.size() != c.snapshots;
+		project = c.project;
+		if (project != null) {
+			changed |= project.backTo(c.mark);
+		}
+		if (!snapshots.captureSides().equals(c.sides)) {
+			snapshots.putSides(c.sides);
+			changed = true;
+		}
+		snapshots.keepFirst(c.snapshots);
+		return changed;
+	}
+
 	// ---- 스냅샷 ----
 
 	public Snapshots snapshots() {
 		return snapshots;
 	}
 
+	/** PARSE_FAILED, and no snapshot, when the state would not come back whole. */
 	public Snapshots.SnapshotInfo snapshot(String label) {
 		return snapshots.snapshot(project().score(), label);
 	}
 
-	/** 스냅샷으로 되돌린다({@code putObjectState} 뒤 {@code generateAll()}). */
+	/**
+	 * 스냅샷으로 되돌린다({@code putObjectState} 뒤 {@code generateAll()}). 스냅샷과 함께 저장한 곁 상태(트랙별 song_rule, MCP 서버의
+	 * compare 매핑)도 그때로 되돌린다.
+	 */
 	public ProjectInfo restore(int id) {
+		restoreWithSides(id);
+		return project().info();
+	}
+
+	/** Same as {@link #restore(int)}; returns the side-state keys put back. */
+	public List<String> restoreWithSides(int id) {
 		Project p = project();
 		p.restoreState(snapshots.bytes(id));
-		return p.info();
+		return snapshots.restoreSides(id);
 	}
 
 	// ---- 보호 폴더 ----
@@ -289,49 +372,74 @@ public final class BridgeEngine {
 		return config.protectedDirs();
 	}
 
-	/** 저장 경로가 보호 폴더 안이면 PROTECTED_PATH. 경로는 실제 경로(있는 부분까지)로 바꿔 대소문자 무시로 비교한다. */
+	/**
+	 * Network (UNC) paths in tool arguments: refused unless the server was started with {@value PathGuard#FLAG} or
+	 * {@value PathGuard#ENV}=1. Set from the trusted side only (start-up flag or environment), never from a tool argument.
+	 */
+	private volatile boolean allowNetworkPaths = PathGuard.envAllows(System.getenv());
+
+	public boolean allowNetworkPaths() {
+		return allowNetworkPaths;
+	}
+
+	/** Called by the server start-up ({@value PathGuard#FLAG}) and by tests; no tool can reach it. */
+	public void setAllowNetworkPaths(boolean allow) {
+		this.allowNetworkPaths = allow;
+	}
+
+	/**
+	 * A path to read (or to hand to a child process): absolute and normalised, refused when its root is not a local
+	 * drive letter unless network paths are allowed ({@link PathGuard#requireLocal}). Touches no file.
+	 *
+	 * @param arg tool argument name for the message, or null
+	 */
+	public Path checkReadable(Path p, String arg) {
+		return PathGuard.requireLocal(p, allowNetworkPaths, arg);
+	}
+
+	/**
+	 * A path to write: the {@link #checkReadable} rule, then PROTECTED_PATH when it is a protected folder or inside one,
+	 * compared by file identity ({@link PathGuard#protectedBy}: UNC loopback, subst, junctions, links, 8.3 names, case).
+	 */
 	public void checkNotProtected(Path target) {
-		Path d = protectedBy(target, config.protectedDirs());
+		Path abs = PathGuard.requireLocal(target, allowNetworkPaths, null);
+		Path legacy = unusedProjectFile;
+		if (legacy != null) {
+			throw new EngineException(EngineException.PROJECT_FILE_NOT_USED, ProjectConfig.legacyReply(legacy),
+					EngineException.details("project_file", legacy.toString(), "path", target.toString(), "use",
+							ProjectConfig.ENV + "=" + legacy, "ignore", ProjectConfig.ENV + "=none"));
+		}
+		Path d = PathGuard.protectedBy(abs, config.protectedDirs());
 		if (d != null) {
 			throw new EngineException(EngineException.PROTECTED_PATH, "보호 폴더 안에는 저장하지 않음: " + d,
 					EngineException.details("path", target.toString(), "protected", d.toString()));
 		}
 	}
 
-	/** target이 dirs 중 하나(또는 그 안)이면 그 폴더, 아니면 null. 실제 경로(정션·링크 풀기)로 대소문자 무시 비교. */
+	/**
+	 * A project file that 0.7 would have used near the starting folder and 0.8.0 does not ({@link
+	 * ProjectConfig#unusedLegacyFile}), or null. While it is set, every write ({@link #checkNotProtected}) is refused
+	 * with PROJECT_FILE_NOT_USED: the file's protected folders would otherwise be dropped without a word. Set
+	 * once by the server start-up from the trusted side; no tool can reach it.
+	 */
+	private volatile Path unusedProjectFile;
+
+	public void setUnusedProjectFile(Path file) {
+		this.unusedProjectFile = file;
+	}
+
+	public Path unusedProjectFile() {
+		return unusedProjectFile;
+	}
+
+	/** target이 dirs 중 하나(또는 그 안)이면 그 폴더, 아니면 null. {@link PathGuard#protectedBy}(파일 동일성 비교). */
 	public static Path protectedBy(Path target, List<Path> dirs) {
-		String t = canonical(target);
-		for (Path d : dirs) {
-			String dd = canonical(d);
-			if (t.equals(dd) || t.startsWith(dd.endsWith(File.separator) ? dd : dd + File.separator)) {
-				return d;
-			}
-		}
-		return null;
+		return PathGuard.protectedBy(target, dirs);
 	}
 
 	/** 있는 상위 폴더까지 toRealPath로 풀고 나머지를 붙인 소문자 경로. */
 	static String canonical(Path p) {
-		Path abs = p.toAbsolutePath().normalize();
-		Path existing = abs;
-		Path rest = null;
-		while (existing != null && !Files.exists(existing)) {
-			Path name = existing.getFileName();
-			rest = (rest == null) ? name : name.resolve(rest);
-			existing = existing.getParent();
-		}
-		Path base = abs;
-		if (existing != null) {
-			try {
-				base = existing.toRealPath();
-				if (rest != null) {
-					base = base.resolve(rest);
-				}
-			} catch (IOException e) {
-				base = abs;
-			}
-		}
-		return base.normalize().toString().toLowerCase(Locale.ROOT);
+		return PathGuard.canonical(p);
 	}
 
 	/** --dls 없이 쓸 DLS 경로: {@link DlsLocator#locate(List)} (MABI_DLS, 흔한 설치 폴더, 못 찾으면 {@link #DEFAULT_DLS}). */

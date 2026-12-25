@@ -13,10 +13,11 @@ import java.util.Map;
  * @param snapshot      적용 전에 자동으로 남긴 스냅샷(restore의 id)
  * @param check         적용 후 기본 랭크·기준 판정
  * @param examples      바뀐 음 예시(최대 10개)
- * @param warnings      적용 후 경고(unison_clash 등)
+ * @param warnings      적용 후 경고(unison_clash, silenced, silent_deleted, signature_lost 등)
+ * @param silentKept    범위 안의 세기 0 음(끝 맞춤 음 등) 가운데 건드리지 않고 둔 수
  */
 public record TransformResult(boolean ok, int track, String op, Map<String, Object> params, List<String> parts,
 		Integer fromMeasure, Integer toMeasure, int notesAffected, Map<String, Integer> byPart,
 		Map<String, Integer> charsBefore, Map<String, Integer> charsAfter, Map<String, Integer> saved, int snapshotId,
 		Snapshots.SnapshotInfo snapshot, CharLimits.Evaluation check, List<TransformOp.Change> examples,
-		List<String> warnings) {}
+		List<String> warnings, int silentKept) {}

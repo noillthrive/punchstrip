@@ -4,6 +4,7 @@
 *.bat text eol=crlf
 *.jar binary
 *.zip binary
+*.png binary
 *.wav binary
 *.mid binary
 # score fixtures are compared as text by the tests; keep them byte-stable

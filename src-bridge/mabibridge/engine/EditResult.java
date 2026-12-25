@@ -3,8 +3,8 @@ package mabibridge.engine;
 import java.util.List;
 
 /**
- * 쓰기 도구의 공통 응답. {@code compareSummary}는 compare 모듈의 몫이라 지금은 항상 null이고
- * {@code compareSummaryNote}에 이유를 적는다.
+ * 쓰기 도구의 공통 응답. {@code compareSummary}는 compare 모듈의 몫이라 엔진에서는 언제나 null이고
+ * {@code compareSummaryNote}에 이유를 적는다. MCP 도구는 두 값을 비교 요약과 그 설명으로 바꿔 돌려준다.
  *
  * @param track           1부터
  * @param parts           바뀐 파트 이름들

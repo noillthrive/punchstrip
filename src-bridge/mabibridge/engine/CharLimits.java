@@ -185,6 +185,17 @@ public final class CharLimits {
 				Collections.unmodifiableMap(parts), List.copyOf(over), over.isEmpty(), songNotAllowed);
 	}
 
+	/** The lowest rank the generated track fits, or null when it fits none. */
+	static Rank lowestRank(MMLTrack t, String songRule) {
+		int[] chars = judgedChars(t);
+		for (Rank r : ranks()) {
+			if (evaluate(chars, r, songRule).fits()) {
+				return r;
+			}
+		}
+		return null;
+	}
+
 	/** song_rule 확인(null이면 null). */
 	static String checkRule(String rule) {
 		if (rule == null) {

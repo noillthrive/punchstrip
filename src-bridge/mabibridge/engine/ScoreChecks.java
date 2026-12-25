@@ -29,7 +29,11 @@ public final class ScoreChecks {
 	public static final String TEMPO_MID_NOTE = "tempo_mid_note";
 	public static final String TEMPO_END_DIFFERS = "tempo_end_differs";
 
-	/** 예시 최대 수. */
+	/** 겹침의 종류({@link Clash#type}). */
+	static final String SAME_START = "same_start";
+	static final String RETRIGGER = "retrigger";
+
+	/** score_stats의 예시 최대 수. */
 	public static final int MAX_EXAMPLES = 10;
 	/** tempo_mid_note 항목 최대 수. */
 	public static final int MAX_TEMPO_ITEMS = 20;
@@ -45,8 +49,41 @@ public final class ScoreChecks {
 	 */
 	public record Clash(int tick, String pos, int pitch, String name, List<String> parts, String type) {}
 
-	/** 트랙 하나의 unison_clash 결과. kind는 "drum"(타입 D·P·M) 또는 "pitched". */
-	public record UnisonClash(int track, String kind, int count, int sameStart, int retrigger, List<Clash> examples) {}
+	/** 트랙 하나의 unison_clash 결과. kind는 "drum"(타입 D·P·M) 또는 "pitched", clashes는 겹침 전체(틱 순). */
+	public record UnisonClash(int track, String kind, int count, int sameStart, int retrigger, List<Clash> clashes) {
+
+		/** 틱 순 앞 {@link #MAX_EXAMPLES}개(score_stats). 그 안에 한 종류만 있으면 마지막 자리는 다른 종류의 첫 겹침이다(틱 순 그대로). */
+		public List<Clash> examples() {
+			if (clashes.size() <= MAX_EXAMPLES) {
+				return clashes;
+			}
+			List<Clash> l = new ArrayList<>(clashes.subList(0, MAX_EXAMPLES));
+			String kind = l.get(0).type();
+			if (l.stream().allMatch(c -> c.type().equals(kind))) {
+				clashes.stream().filter(c -> !c.type().equals(kind)).findFirst().ifPresent(c -> l.set(MAX_EXAMPLES - 1, c));
+			}
+			return List.copyOf(l);
+		}
+
+		/**
+		 * score_audit의 예시 limit개. 두 종류가 다 있으면 다시 치기·같은 틱을 번갈아(종류 안에서는 틱 순) 놓아서, 목록을 어디에서
+		 * 잘라도 한 종류가 다른 종류를 밀어내지 않는다. 다시 치기가 먼저인 것은 fix_tool이 그쪽 도구라서다. 한 종류뿐이면 틱 순.
+		 */
+		public List<Clash> examples(int limit) {
+			List<Clash> re = clashes.stream().filter(c -> RETRIGGER.equals(c.type())).toList();
+			List<Clash> same = clashes.stream().filter(c -> SAME_START.equals(c.type())).toList();
+			List<Clash> l = new ArrayList<>();
+			for (int i = 0; i < Math.max(re.size(), same.size()); i++) {
+				if (i < re.size()) {
+					l.add(re.get(i));
+				}
+				if (i < same.size()) {
+					l.add(same.get(i));
+				}
+			}
+			return List.copyOf(l.subList(0, Math.min(limit, l.size())));
+		}
+	}
 
 	/** 비교할 파트(같은 악기가 울리는 파트들). */
 	static List<Part> clashParts(MMLTrack t, String instrumentType) {
@@ -91,17 +128,17 @@ public final class ScoreChecks {
 						List<String> ps;
 						if (y.getTickOffset() == x.getTickOffset()) {
 							same++;
-							type = "same_start";
+							type = SAME_START;
 							later = y;
 							ps = List.of(parts.get(i).key(), parts.get(j).key());
 						} else if (y.getTickOffset() > x.getTickOffset()) {
 							re++;
-							type = "retrigger";
+							type = RETRIGGER;
 							later = y;
 							ps = List.of(parts.get(i).key(), parts.get(j).key());
 						} else {
 							re++;
-							type = "retrigger";
+							type = RETRIGGER;
 							later = x;
 							ps = List.of(parts.get(j).key(), parts.get(i).key());
 						}
@@ -113,9 +150,8 @@ public final class ScoreChecks {
 		}
 		ex.sort((p, q) -> p.tick() != q.tick() ? Integer.compare(p.tick(), q.tick())
 				: p.parts().toString().compareTo(q.parts().toString()));
-		List<Clash> top = List.copyOf(ex.subList(0, Math.min(MAX_EXAMPLES, ex.size())));
 		String kind = (instrumentType != null && DRUM_TYPES.contains(instrumentType)) ? "drum" : "pitched";
-		return new UnisonClash(trackNo, kind, count, same, re, top);
+		return new UnisonClash(trackNo, kind, count, same, re, List.copyOf(ex));
 	}
 
 	/** 쓰기 응답 warnings에 넣을 한 줄(겹침이 없으면 null). */
@@ -138,6 +174,38 @@ public final class ScoreChecks {
 			sb.append(c.pos()).append(' ').append(c.name()).append(' ').append(String.join("·", c.parts()));
 		}
 		sb.append(". 게임에서는 뒤 음이 앞 음을 끊는다(렌더로는 들리지 않음)");
+		return sb.toString();
+	}
+
+	/** 같은 틱 겹침만 있을 때 고치는 도구: 두 번 적힌 음 하나를 지운다. */
+	public static final String FIX_DUPLICATE = "score_delete_notes";
+	/** 음을 지우지 않고 줄이는 도구: 같은 자리에 짧게 다시 넣는다(음 수는 그대로). 다시 치기가 하나라도 있을 때, 너무 긴 마이크 음. */
+	public static final String FIX_SHORTEN = "score_put_notes mode merge";
+
+	/** score_audit의 fix_tool. 다시 치기는 두 타격이 모두 필요한 음이라, 하나라도 있으면 지우는 도구를 대지 않는다. */
+	public static String unisonFixTool(UnisonClash u) {
+		return u.retrigger() > 0 ? FIX_SHORTEN : FIX_DUPLICATE;
+	}
+
+	/**
+	 * score_audit의 message에 {@link #unisonWarning} 다음으로 붙일 고치는 방법. 다시 치기가 없으면 null. 같은 틱과 다시 치기가 섞여
+	 * 있으면 종류마다 한 문장씩 따로 적는다.
+	 */
+	public static String unisonAdvice(UnisonClash u) {
+		if (u.retrigger() == 0) {
+			return null;
+		}
+		StringBuilder sb = new StringBuilder();
+		if (u.sameStart() > 0) {
+			sb.append("같은 틱 ").append(u.sameStart()).append("곳(type same_start)은 같은 음이 두 번 적혔으니 한 파트에만 남기고 나머지는 ")
+					.append(FIX_DUPLICATE).append("의 ticks로 지운다. ");
+		}
+		sb.append("다시 치기 ").append(u.retrigger()).append("곳(type retrigger)은 새로 친 음이라 둘 다 남기고, 앞 음의 길이만 뒤 음 시작까지 줄인다. 앞 음은 parts의 첫 파트에 있다. ")
+				.append("score_notes로 앞 음을 확인한 뒤, ").append(FIX_SHORTEN)
+				.append("로 같은 tick·pitch·vel을 유지하고 len만 짧게 다시 넣는다. 음 수는 그대로 남는다. 악보 글자 수가 늘 수 있으니 dry_run: true로 먼저 확인한다");
+		if ("drum".equals(u.kind())) {
+			sb.append(". 타악기는 앞 타격의 여운만 끊기므로 그대로 두어도 대개 괜찮고, 줄여서 글자 수 한도를 넘으면 그대로 둔다");
+		}
 		return sb.toString();
 	}
 

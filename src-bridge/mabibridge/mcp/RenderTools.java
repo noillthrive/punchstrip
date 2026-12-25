@@ -31,9 +31,10 @@ final class RenderTools {
 		tail.addProperty("minimum", 0);
 		tail.addProperty("maximum", WavRender.MAX_TAIL_SEC);
 		r.add("render_wav",
-				"지금 악보(또는 마디·트랙·파트 일부)를 오디오 장치 없이 WAV(44.1kHz/16bit/스테레오)로 렌더하고, 옆에 같은 이름의 "
-						+ "메타 JSON(mabibridge.render/1: 마디·박 시각표, 트랙 설정, 신시사이저 설정)을 쓴다. 소리 분석 서버에 넘길 파일을 만들 때 쓴다. "
-						+ "범위 앞에서 시작해 걸친 음은 넣지 않는다(start_in_range).",
+				"지금 악보(또는 마디·트랙·파트 일부)를 WAV(44.1kHz/16bit/스테레오)로 렌더하고, 옆에 같은 이름의 메타 JSON(마디·박 시각표, 트랙 설정)을 쓴다. "
+						+ "mabi-ear에 넘길 파일을 만들 때 쓴다. 범위 앞에서 시작해 걸친 음은 넣지 않는다. 악기가 읽은 음원에 없어 빠진 음은 warnings에 트랙마다 적는다. 거절: 이미 "
+						+ "있는 파일 FILE_EXISTS, 보호 폴더 PROTECTED_PATH, 고른 범위에 음이 없으면 NOTHING_TO_RENDER, 고른 트랙의 악기가 모두 음원에 없으면 "
+						+ "DLS_INCOMPLETE, 음원을 못 읽으면 DLS_UNAVAILABLE. 렌더가 도중에 실패하면 RENDER_FAILED(메모리 부족이면 범위를 줄임), 신시사이저를 못 열면 SYNTH_UNAVAILABLE.",
 				props()
 						.add("from_measure", integer("시작 마디(1부터). 생략 = 1", 1, null))
 						.add("to_measure", integer("끝 마디(포함). 생략 = 음표가 있는 마지막 마디", 1, null))
@@ -58,6 +59,9 @@ final class RenderTools {
 				outDir = Path.of(od.trim());
 			} catch (InvalidPathException e) {
 				throw Args.bad("out_dir 경로 형식이 틀림: " + od, "out_dir", od);
+			}
+			if (outDir.isAbsolute()) { // a relative out_dir is refused by WavRender (BAD_ARGUMENT), as before
+				outDir = ProjectTools.path(s, od.trim(), "out_dir");
 			}
 		}
 		WavRender.Request req = new WavRender.Request(a.optInt("from_measure"), a.optInt("to_measure"),

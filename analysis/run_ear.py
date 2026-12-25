@@ -26,7 +26,14 @@ def main() -> None:
     _check()
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
+    from mabiear import io as ear_io
     from mabiear.server import main as server_main
+
+    # the folder run-ear.cmd was started in (the launcher prelude sets it; Windows passes the environment as UTF-16, so
+    # any folder name arrives intact). Used only to name a project file that 0.7 would have read there.
+    start = os.environ.get("PUNCHSTRIP_START_DIR", "").strip()
+    if start and os.path.isabs(start) and os.path.isdir(start):
+        ear_io.START_DIR = ear_io.Path(start)
 
     server_main()
 

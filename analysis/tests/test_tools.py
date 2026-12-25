@@ -464,6 +464,27 @@ def test_report(case):
     assert Path(res2["out_path"]) == op and op.is_file()
 
 
+def test_the_align_reply_leaves_the_measure_table_to_the_file(case):
+    """브리지 도구처럼 기본 답은 짧고, 뺀 것은 omitted 에 적는다. 결과 파일은 어느 쪽이든 같다."""
+    import asyncio
+
+    mcp = server.build_server()
+    args = {"render_wav": str(case["render"]), "render_meta": str(case["meta"]), "original_audio": str(case["orig"]),
+            "out_dir": str(case["out"]), "overwrite": True}
+    docs, sums = [], []
+    for more in ({}, {"detail": True}):
+        res = json.loads(asyncio.run(mcp.call_tool("align", {**args, **more})).content[0].text)
+        doc = json.loads(Path(res["out_path"]).read_text(encoding="utf-8"))
+        docs.append([(m["measure"], m["orig_start_sec"], m["orig_end_sec"]) for m in doc["measures"]])
+        sums.append(res["summary"])
+    short, full = sums
+    assert "measures" not in short and "2마디" in short["omitted"]["measures"] and "detail: true" in short["omitted"]["measures"]
+    assert docs[0] == docs[1] == [(m["measure"], m["orig_start_sec"], m["orig_end_sec"]) for m in full["measures"]] and "omitted" not in full
+    assert set(full) - {"measures"} == set(short) - {"omitted"}
+    r = server._run("align", lambda: do_align(case, detail="true"))
+    assert err_of(r)["error"] == "BAD_ARGUMENT"
+
+
 def test_audio_info(case):
     res = server.tool_audio_info(str(case["orig"]))
     s = res["summary"]

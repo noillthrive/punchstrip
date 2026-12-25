@@ -16,9 +16,9 @@
 
 	<property environment="env" />
 
-	<property name="version" value="0.7.1" />
-	<property name="bridge.version" value="0.7.0" />
-	<property name="ear.version" value="0.5.0" />
+	<property name="version" value="0.8.0" />
+	<property name="bridge.version" value="0.8.0" />
+	<property name="ear.version" value="0.8.0" />
 
 	<property name="src" location="src-bridge" />
 	<property name="test.src" location="test-bridge" />
@@ -182,13 +182,28 @@
 	<target name="dist" depends="jar" description="dist\punchstrip-version-win.zip">
 		<mkdir dir="${dist}" />
 		<delete file="${zip.file}" />
+		<!-- the pictures (docs\images\, with game art) stay in the repository: the zip's READMEs come without the picture lines -->
+		<copy todir="${build}/zip" overwrite="true" encoding="UTF-8" outputencoding="UTF-8">
+			<fileset dir="${basedir}" includes="README.md README.en.md" />
+			<filterchain>
+				<tokenfilter>
+					<filetokenizer />
+					<replaceregex pattern="!\[[^\]]*\]\(docs/images/[^)]*\)\r?\n(\r?\n)?" replace="" flags="g" />
+				</tokenfilter>
+			</filterchain>
+		</copy>
 		<zip destfile="${zip.file}" encoding="UTF-8">
 			<zipfileset file="${jar.file}" />
-			<zipfileset dir="${basedir}" includes="README.md INSTALL.md BUILD.md LICENSE NOTICE smoke-test.cmd" />
+			<zipfileset dir="${build}/zip" includes="README.md README.en.md" />
+			<zipfileset dir="${basedir}" includes="AGENTS.md INSTALL.md BUILD.md LICENSE NOTICE smoke-test.cmd docs/*.md" />
 			<zipfileset dir="${basedir}" includes="lib/gson/** lib/test/README.md" />
 			<zipfileset dir="${basedir}" includes="bridge/run-bridge.cmd bridge/README.md bridge/examples/**" />
 			<zipfileset dir="${basedir}"
 				includes="analysis/mabiear/** analysis/pyproject.toml analysis/README.md analysis/requirements.txt analysis/requirements-dev.txt analysis/run-ear.cmd analysis/run_ear.py analysis/scripts/ear_requests.py analysis/scripts/pipe_check.py"
+				excludes="**/__pycache__/** **/*.pyc" />
+			<!-- optional punchstrip-draft: source, launchers and docs only (no tests, no venv, models, cache or local settings) -->
+			<zipfileset dir="${basedir}"
+				includes="draft/punchstrip_draft/** draft/README.md draft/AGENTS.md draft/docs/*.md draft/CHANGELOG.md draft/pyproject.toml draft/requirements.txt draft/requirements-dev.txt draft/requirements-torch-cpu.txt draft/requirements-torch-gpu.txt draft/run-draft.cmd draft/setup-draft.cmd draft/setup-draft.ps1 draft/fetch-models.cmd draft/.gitignore"
 				excludes="**/__pycache__/** **/*.pyc" />
 		</zip>
 		<echo message="${zip.file}" />

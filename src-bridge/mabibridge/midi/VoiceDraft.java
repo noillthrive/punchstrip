@@ -21,7 +21,7 @@ import java.util.TreeMap;
  * <li>세기: round(velocity / 127 × 15), 1~15로 자름.</li>
  * </ol>
  * <p>같은 시작·같은 음이 여러 트랙에 있으면 하나만 남긴다(길이는 긴 쪽, 세기는 큰 쪽). 드럼 채널 음과
- * 길이 0 음(원본 길이 0틱)은 넣지 않는다.</p>
+ * 길이 0 음(원본 길이 0틱)은 넣지 않는다. 틱과 길이는 악보 격자 위의 값이다(셋잇단은 32처럼 그대로, {@link ExactTicks}).</p>
  */
 public final class VoiceDraft {
 
@@ -79,14 +79,15 @@ public final class VoiceDraft {
 	 * 초안을 만든다.
 	 *
 	 * @param notes 참조 음(아무 순서)
-	 * @param map96 96틱 마디 지도(pos 문자열용)
+	 * @param map96 96틱 마디 지도
+	 * @param resolution 참조의 4분음표당 틱(셋잇단 자리를 원본에서 읽는다)
 	 * @param voices 성부 수 1~3
 	 * @param homes 성부마다 기준음(길이 = voices)
 	 * @param maxNotes 내보낼 최대 음 수(넘으면 늦은 음부터 자름)
 	 * @param usePedal true면 길이를 페달 끝(pedal_end)까지로 본다
 	 */
-	public static Result draft(List<Note> notes, MeasureMap map96, int voices, List<Integer> homes, int maxNotes,
-			boolean usePedal) {
+	public static Result draft(List<Note> notes, MeasureMap map96, int resolution, int voices, List<Integer> homes,
+			int maxNotes, boolean usePedal) {
 		if (voices < 1 || voices > MAX_VOICES) {
 			throw new IllegalArgumentException("voices 1~3: " + voices);
 		}
@@ -96,6 +97,7 @@ public final class VoiceDraft {
 		int skippedDrum = 0;
 		int skippedZero = 0;
 		List<Dropped> dropped = new ArrayList<>();
+		ExactTicks grid = new ExactTicks(notes.stream().filter(n -> !n.isDrum() && n.srcLength() > 0).toList(), map96, resolution);
 		// 시작 틱 → (음 → 대표 음표)
 		TreeMap<Long, Map<Integer, Cand>> groups = new TreeMap<>();
 		for (Note n : notes) {
@@ -107,8 +109,8 @@ public final class VoiceDraft {
 				skippedZero++;
 				continue;
 			}
-			long len = usePedal ? n.pedalEnd96() - n.tick96() : n.len96();
-			Map<Integer, Cand> g = groups.computeIfAbsent(n.tick96(), k -> new LinkedHashMap<>());
+			long len = grid.at(n, usePedal).len();
+			Map<Integer, Cand> g = groups.computeIfAbsent(grid.tick(n), k -> new LinkedHashMap<>());
 			Cand c = g.get(n.pitch());
 			if (c == null) {
 				g.put(n.pitch(), new Cand(n, len));
@@ -117,7 +119,7 @@ public final class VoiceDraft {
 				Note keep = n.velocity() > c.note.velocity() ? n : c.note;
 				Note lose = keep == n ? c.note : n;
 				g.put(n.pitch(), new Cand(keep, Math.max(len, c.len)));
-				dropped.add(drop(lose, map96, "duplicate", "같은 시작·같은 음이 다른 트랙에도 있어 하나만 남김"));
+				dropped.add(drop(lose, grid.tick(n), map96, "duplicate", "같은 시작·같은 음이 다른 트랙에도 있어 하나만 남김"));
 			}
 		}
 
@@ -135,7 +137,7 @@ public final class VoiceDraft {
 			List<Cand> rest = new ArrayList<>(g.subList(1, g.size()));
 			if (voices == 1) {
 				for (Cand c : rest) {
-					dropped.add(drop(c.note, map96, "voices_1", "성부가 1개라 묶음의 가장 높은 음만 남김"));
+					dropped.add(drop(c.note, e.getKey(), map96, "voices_1", "성부가 1개라 묶음의 가장 높은 음만 남김"));
 				}
 				rest.clear();
 			} else if (!rest.isEmpty()) {
@@ -177,7 +179,7 @@ public final class VoiceDraft {
 			}
 			for (Cand c : rest) {
 				boolean samePc = pcs.contains(c.note.pitch() % 12);
-				dropped.add(drop(c.note, map96, samePc ? "same_pitch_class" : "no_free_voice",
+				dropped.add(drop(c.note, e.getKey(), map96, samePc ? "same_pitch_class" : "no_free_voice",
 						samePc ? "성부가 모자라 버림(같은 음이름이 이미 다른 성부에 있음)" : "성부가 모자라 버림(새 음이름이지만 빈 성부 없음)"));
 			}
 			for (int v = 0; v < voices; v++) {
@@ -186,8 +188,8 @@ public final class VoiceDraft {
 					continue;
 				}
 				Note n = c.note;
-				vs.get(v).add(new DraftNote(n.tick96(), c.len, n.pitch(), vel15(n.velocity()),
-						map96.position(n.tick96()).toString(), n.track(), n.velocity()));
+				vs.get(v).add(new DraftNote(e.getKey(), c.len, n.pitch(), vel15(n.velocity()),
+						map96.position(e.getKey()).toString(), n.track(), n.velocity()));
 				prev[v] = n.pitch();
 			}
 		}
@@ -221,7 +223,7 @@ public final class VoiceDraft {
 			skippedDrum = 0;
 			skippedZero = 0;
 			for (Note n : notes) {
-				if (n.tick96() >= limitTick) {
+				if (grid.tick(n) >= limitTick) {
 					continue;
 				}
 				inputCount++;
@@ -240,7 +242,7 @@ public final class VoiceDraft {
 				DraftNote x = l.get(i);
 				long next = l.get(i + 1).tick();
 				if (x.tick() + x.len() > next) {
-					l.set(i, new DraftNote(x.tick(), next - x.tick(), x.pitch(), x.vel(), x.pos(), x.track(), x.srcVelocity()));
+					l.set(i, new DraftNote(x.tick(), ExactTicks.fit(next - x.tick()), x.pitch(), x.vel(), x.pos(), x.track(), x.srcVelocity()));
 					trimmed++;
 				}
 			}
@@ -284,8 +286,8 @@ public final class VoiceDraft {
 
 	private record Cand(Note note, long len) {}
 
-	private static Dropped drop(Note n, MeasureMap map96, String reason, String text) {
-		return new Dropped(n.tick96(), map96.position(n.tick96()).toString(), n.pitch(), n.pitchName(), n.track(), reason,
+	private static Dropped drop(Note n, long tick, MeasureMap map96, String reason, String text) {
+		return new Dropped(tick, map96.position(tick).toString(), n.pitch(), n.pitchName(), n.track(), reason,
 				text);
 	}
 }

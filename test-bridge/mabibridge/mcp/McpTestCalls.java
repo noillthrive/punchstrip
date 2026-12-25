@@ -36,10 +36,50 @@ final class McpTestCalls {
 		tools = ToolRegistry.standard();
 	}
 
-	Object[] call(String tool, JsonObject args) {
+	/** Server on a given state (for example an engine with protected folders); tmp = the test's scratch folder. */
+	McpTestCalls(ServerState state, Path tmp) {
+		this.state = state;
+		this.tools = ToolRegistry.standard();
+		this.tmp = tmp;
+	}
+
+	private static final ToolRegistry REGISTRY = ToolRegistry.standard();
+
+	/**
+	 * Tests written before the compact default (0.8.0) check the full structure: they get {@code detail: true} on every
+	 * tool that has it, unless the call sets {@code detail} or {@code out_json} itself. The compact replies are tested in
+	 * {@code ReplySizeTest} (which calls without this).
+	 */
+	static JsonObject full(String tool, JsonObject args) {
+		ToolRegistry.Tool t = REGISTRY.get(tool);
+		if (t == null || args == null || args.has("detail") || args.has("out_json")
+				|| !t.inputSchema().getAsJsonObject("properties").has("detail")) {
+			return args;
+		}
+		JsonObject c = args.deepCopy();
+		c.addProperty("detail", true);
+		return c;
+	}
+
+	/** The reply text exactly as an agent reads it, without {@link #full}. */
+	String text(String tool, JsonObject args) {
 		JsonObject p = new JsonObject();
 		p.addProperty("name", tool);
 		p.add("arguments", args == null ? new JsonObject() : args);
+		JsonObject m = new JsonObject();
+		m.addProperty("jsonrpc", "2.0");
+		m.addProperty("id", 1);
+		m.addProperty("method", "tools/call");
+		m.add("params", p);
+		McpServer s = new McpServer(state, tools, new ByteArrayInputStream(new byte[0]), new ByteArrayOutputStream(), "t");
+		JsonObject r = s.handleMessage(m).getAsJsonObject("result");
+		return r.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
+	}
+
+	Object[] call(String tool, JsonObject args) {
+		JsonObject p = new JsonObject();
+		p.addProperty("name", tool);
+		p.add("arguments", McpTestCalls.full(tool, args == null ? new JsonObject() : args));
 		JsonObject m = new JsonObject();
 		m.addProperty("jsonrpc", "2.0");
 		m.addProperty("id", 1);
@@ -62,6 +102,7 @@ final class McpTestCalls {
 		Object[] b = call(tool, args);
 		assertTrue(tool + " should fail: " + b[1], (Boolean) b[0]);
 		assertEquals(String.valueOf(b[1]), code, ((JsonObject) b[1]).get("error").getAsString());
+		assertTrue(tool + " can answer " + code + ": say so in its description", ToolFactsTest.tells(tools.get(tool), code));
 		return (JsonObject) b[1];
 	}
 

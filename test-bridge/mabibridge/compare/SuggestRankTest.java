@@ -121,7 +121,7 @@ public class SuggestRankTest {
 		assertTrue(c.get(2).smallSample());
 
 		assertEquals(List.of(1), s.suggestedMapping().get("1").get("melody_from"));
-		assertTrue(s.text(), s.text().contains("참조 음이 적어 순위 뒤로"));
+		assertTrue(s.text(), s.text().contains("참조 음이 적음"));
 	}
 
 	/** small_sample 기준: total < max(8, 악보 트랙 음 수의 10%). score = matched − 0.5 × (total − matched). */
@@ -153,17 +153,25 @@ public class SuggestRankTest {
 		// 악보 5음: 5/5 다 맞은 참조 트랙(참조 음 5)은 small_sample이 아님, 4음짜리는 small_sample
 		assertFalse(MappingSuggester.smallSample(5, 5));
 		assertTrue(MappingSuggester.smallSample(4, 5));
-		assertEquals(0, MappingSuggester.rankGroup(false, 5));
-		assertEquals(1, MappingSuggester.rankGroup(true, 3));
-		assertEquals(2, MappingSuggester.rankGroup(false, 0));
-		assertEquals(2, MappingSuggester.rankGroup(false, -6.5));
-		assertEquals(3, MappingSuggester.rankGroup(true, 0));
-		assertEquals(3, MappingSuggester.rankGroup(true, -1));
+	}
+
+	/** rank_score: 악보 음을 얼마나 설명하는가가 위주, 참조 트랙이 얼마나 담겼는가가 보조. */
+	@Test
+	public void rankScoreWeighsTheScoreTrackMore() {
+		assertEquals(1.0, MappingSuggester.rankScore(100, 100, 100, 100, 100), 1e-9);
+		assertEquals(0.0, MappingSuggester.rankScore(0, 0, 100, 100, 100), 1e-9);
+		double source = MappingSuggester.rankScore(320, 320, 1280, 320, 320); // 원천의 4분의 1만 담은 악보 트랙
+		assertEquals(0.625, source, 1e-9);
+		assertTrue(source > MappingSuggester.rankScore(2, 2, 40, 320, 320)); // 거의 안 맞는 짧은 트랙
+		assertTrue(source > MappingSuggester.rankScore(40, 40, 40, 320, 320)); // 다 맞지만 악보의 8분의 1만 설명하는 트랙
+		assertTrue(source > MappingSuggester.rankScore(330 * 0.9, 330 * 0.9, 9000, 320, 320)); // 음이 아주 많아 우연히 많이 맞은 트랙
+		// 두 트랙을 합친 악보 트랙이면 멜로디 파트의 원천이 앞선다(화음 파트의 원천이 음은 더 많아도)
+		assertTrue(MappingSuggester.rankScore(100, 100, 100, 300, 100) > MappingSuggester.rankScore(200, 0, 800, 300, 100));
 	}
 
 	/**
-	 * 결함 재현(v2 트랙 4 플루트 5음 ↔ 참조 17 5/5): 악보 트랙이 3음뿐이고 그 3음이 참조 3(guitar, 3음)과 모두 맞는다.
-	 * 기준(max(8, …))으로는 3/3이 small_sample이 되어 3/16(score −3.5)인 piano가 1위였다. 는 기준이 3이라 guitar가 1위.
+	 * 음이 아주 적은 악보 트랙: 3음뿐이고 그 3음이 참조 3(guitar, 3음)과 모두 맞는다. 기준이 언제나 8음 이상이면(max(8, …))
+	 * 3/3이 small_sample이 되어 3/16(score −3.5)인 piano가 1위가 된다. 기준은 악보 음 수를 넘지 않으므로(여기서는 3) guitar가 1위.
 	 */
 	@Test
 	public void tinyScoreTrackKeepsItsFullMatch() {
@@ -193,7 +201,7 @@ public class SuggestRankTest {
 	}
 
 	/**
-	 * 묶음 ②가 ③보다 앞: small_sample이어도 score &gt; 0이면 small_sample 아닌 score ≤ 0 후보보다 앞선다.
+	 * 악보 음을 똑같이 설명하면 더 많이 담긴 참조 트랙이 앞선다(small_sample이어도).
 	 * 악보 15음(기준 8) 중 3음만 참조 3(guitar)·참조 1과 맞고, 12음은 반음 위(안 맞음).
 	 */
 	@Test
@@ -221,7 +229,7 @@ public class SuggestRankTest {
 	}
 
 	/**
-	 * 묶음 ③이 ④보다 앞: score ≤ 0끼리는 small_sample 아닌 후보가 score가 더 낮아도 앞선다.
+	 * small_sample이고 score ≤ 0인 후보는 맨 뒤다.
 	 * 악보 15음(기준 8) 중 5번째 음 하나만 참조 1(piano, 1/16, score −6.5)·참조 3(guitar, 1/3, score 0, small)과 맞는다.
 	 */
 	@Test
@@ -244,6 +252,81 @@ public class SuggestRankTest {
 		assertTrue(c.get(1).smallSample());
 		assertEquals(0.0, c.get(1).score(), 1e-9);
 		assertEquals(List.of(1), s.suggestedMapping().get("1").get("melody_from"));
+	}
+
+	/** 악보 음(4분음표 8개). */
+	private static final int[] LINE = { 72, 74, 76, 77, 79, 81, 83, 84 };
+
+	/** 악보 {@link #LINE}에 대한 제안. refs: 참조 트랙마다 첫 박부터 4분음표로 놓는 음(0 = 쉼). */
+	private static MappingSuggestion suggest(int[]... refs) throws Exception {
+		Sequence seq = new Sequence(Sequence.PPQ, 480);
+		for (int t = 0; t < refs.length; t++) {
+			Track tr = seq.createTrack();
+			for (int i = 0; i < refs[t].length; i++) {
+				if (refs[t][i] > 0) {
+					note(tr, t, refs[t][i], i * 480L, 480);
+				}
+			}
+		}
+		Path f = Files.createTempFile(Path.of(System.getProperty("java.io.tmpdir")), "suggest-line-", ".mid");
+		MidiSystem.write(seq, 1, f.toFile());
+		Project p = engine.newProject("line", "", "4/4", 120);
+		p.addTrack("t1", 0, null, null, null);
+		List<NoteSpec> l = new ArrayList<>();
+		for (int i = 0; i < LINE.length; i++) {
+			l.add(NoteSpec.at(i * 96L, 96, LINE[i]));
+		}
+		p.putNotes(1, "melody", l, "strict", false);
+		return MappingSuggester.suggest(p, ReferenceMidi.load(f), 1, 2, null, engine.instrumentTable(),
+				new Options(Comparer.WRITTEN, 0, false, false));
+	}
+
+	/** {@link #LINE}의 앞 total음 중 앞 same음은 octaves옥타브 옮긴 것, 나머지는 맞지 않는 음. */
+	private static int[] source(int octaves, int same, int total) {
+		int[] a = new int[total];
+		for (int i = 0; i < total; i++) {
+			a[i] = LINE[i] + 12 * octaves + (i < same ? 0 : 1);
+		}
+		return a;
+	}
+
+	/** 다른 옥타브에 있는 짧은 원천: 우연히 한 음이 그대로 맞은 트랙이 앞서지 않고, 원천은 목록에서 빠지지 않는다. */
+	@Test
+	public void aShortSourceInAnotherOctaveComesBeforeOneIncidentalNote() throws Exception {
+		int[] one = { LINE[0] };
+		MappingSuggestion s = suggest(new int[] { 60, 62, 64, 65, 67, 69, 83 }, one); // 여섯 음은 옥타브 아래, 한 음은 그대로
+		List<Candidate> c = s.tracks().get(0).suggestions();
+		assertEquals(List.of(1, 2), c.stream().map(Candidate::refTrack).toList());
+		assertTrue(c.get(0).rankScore() > c.get(1).rankScore());
+		assertEquals(-2.0, c.get(0).score(), 1e-9); // 보고하는 score는 그대로 맞은 음만 센다
+		assertEquals(List.of(1), s.suggestedMapping().get("1").get("melody_from"));
+		for (int octaves : new int[] { -2, -1, 1, 2 }) {
+			for (int total = 2; total <= LINE.length; total++) {
+				for (int hit = 1; hit <= total; hit++) {
+					int same = hit;
+					String label = octaves + " " + same + "/" + total;
+					c = suggest(source(octaves, same, total), one).tracks().get(0).suggestions();
+					double weighted = MappingSuggester.OCTAVE_WEIGHT * same;
+					boolean fits = total == LINE.length || weighted - 0.5 * (total - weighted) > 0;
+					double rank = MappingSuggester.rankScore(weighted, weighted, total, LINE.length, LINE.length);
+					boolean first = fits && rank > MappingSuggester.rankScore(1, 1, 1, LINE.length, LINE.length);
+					assertEquals(label, first ? 1 : 2, c.get(0).refTrack());
+					if (first || same * 3 >= LINE.length) {
+						assertTrue(label + " is listed", c.stream().anyMatch(x -> x.refTrack() == 1 && x.octaveShiftMatched() == same));
+					}
+				}
+			}
+		}
+	}
+
+	/** 그대로 맞는 1위 뒤에서도, 옥타브를 옮기면 악보의 절반을 설명하는 트랙은 보인다. 한두 음뿐이면 빼는 것은 그대로다. */
+	@Test
+	public void aSourceInAnotherOctaveIsListedBehindAnExactFirst() throws Exception {
+		List<Candidate> c = suggest(source(0, 3, 8), source(-1, 4, 8)).tracks().get(0).suggestions();
+		assertEquals(List.of(1, 2), c.stream().map(Candidate::refTrack).toList());
+		assertEquals(4, c.get(1).octaveShiftMatched());
+		c = suggest(source(0, 3, 8), source(-1, 2, 8)).tracks().get(0).suggestions();
+		assertEquals(List.of(1), c.stream().map(Candidate::refTrack).toList());
 	}
 
 	/**

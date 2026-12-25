@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "punchstrip-draft"
+version = "0.8.0"
+description = "A recording alone -> a role-based reference MIDI and an honest per-section report (optional front end of punchstrip)"
+requires-python = ">=3.11"
+license = { text = "PolyForm-Noncommercial-1.0.0" }
+
+[tool.setuptools]
+packages = ["punchstrip_draft"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["e2e: real end-to-end run with the big models (optional; needs GPU or minutes of CPU)"]
+addopts = "-m 'not e2e'"

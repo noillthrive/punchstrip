@@ -23,9 +23,9 @@ public final class ServerState {
 
 	/** compare 모듈이 없을 때의 오류 코드. */
 	public static final String NOT_WIRED = "NOT_WIRED";
-	public static final String NOT_WIRED_MESSAGE = "compare 모듈이 아직 연결되지 않았습니다";
+	public static final String NOT_WIRED_MESSAGE = "compare 모듈 없이 띄운 서버라 비교할 수 없습니다";
 
-	public static final String NOTE_NOT_WIRED = "compare 모듈 미연결";
+	public static final String NOTE_NOT_WIRED = "compare 모듈 없이 띄운 서버라 비교하지 않음";
 	public static final String NOTE_NO_REFERENCE = "참조 미로드";
 	public static final String NOTE_NO_MAPPING = "매핑 없음(화음 검사만)";
 
@@ -39,7 +39,23 @@ public final class ServerState {
 	public ServerState(BridgeEngine engine, CompareHook compareHook) {
 		this.engine = engine;
 		this.compareHook = compareHook;
+		// the mapping names score track numbers: keep it with every snapshot so that restore puts it back with the tracks
+		engine.snapshots().addSide(SIDE_MAPPING, new mabibridge.engine.Snapshots.Side() {
+			@Override
+			public Object capture() {
+				return mapping;
+			}
+
+			@Override
+			@SuppressWarnings("unchecked")
+			public void restore(Object saved) {
+				mapping = (Map<Integer, MappingEntry>) saved;
+			}
+		});
 	}
+
+	/** Side state key of the compare mapping in snapshots. */
+	public static final String SIDE_MAPPING = "compare_mapping";
 
 	/** render_wav 기본 출력 폴더(없으면 null). */
 	public java.nio.file.Path renderDir() {
@@ -48,6 +64,18 @@ public final class ServerState {
 
 	public void setRenderDir(java.nio.file.Path dir) {
 		this.renderDir = dir;
+	}
+
+	/** The server's environment (set by the user when registering the server; tools read it, tool arguments never write it). */
+	private volatile Map<String, String> environment = System.getenv();
+
+	public Map<String, String> environment() {
+		return environment;
+	}
+
+	/** Tests only: another environment for this in-process server. */
+	void setEnvironment(Map<String, String> env) {
+		this.environment = Map.copyOf(env);
 	}
 
 	public BridgeEngine engine() {
@@ -83,7 +111,7 @@ public final class ServerState {
 	/** 참조 MIDI. 없으면 NO_REFERENCE. */
 	public ReferenceMidi requireReference() {
 		if (reference == null) {
-			throw new EngineException(EngineException.NO_REFERENCE, "참조 MIDI가 없음. 먼저 reference_load를 부를 것");
+			throw new EngineException(EngineException.NO_REFERENCE, "참조가 없음: 아직 읽지 않았거나 서버가 다시 시작됨(읽은 참조는 서버와 함께 사라진다). reference_load를 부를 것");
 		}
 		return reference;
 	}
@@ -109,6 +137,19 @@ public final class ServerState {
 		this.referenceBytes = bytes;
 		this.referenceRegrid = null;
 		this.referenceCleanups.clear();
+		this.referenceMusicXml = null;
+	}
+
+	private JsonObject referenceMusicXml;
+
+	/** Load report of a MusicXML reference (null when the reference is a MIDI file). */
+	public JsonObject referenceMusicXml() {
+		return referenceMusicXml;
+	}
+
+	/** Sets the MusicXML load report (after {@link #setReferenceOrigin}). */
+	public void setReferenceMusicXml(JsonObject report) {
+		this.referenceMusicXml = report;
 	}
 
 	/** 원본(없으면 null). */

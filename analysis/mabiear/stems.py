@@ -1,6 +1,6 @@
 """Stem clues: drum-stem hits and bass-stem notes on the MabiIcco grid.
 
-Ported from an earlier prototype script of this project (rules only, no learning).
+Rules only, no learning.
 
 Timeline: the tool measure ``measure_offset`` (default 1) starts at ``first_downbeat_sec`` (+ the estimated phase),
 quarter = 96 ticks, ``bpm`` is quarter notes per minute (MabiIcco ``t``), one time signature for the whole stem.
@@ -19,6 +19,9 @@ picking gives three event lists (so a kick and a hat on the same 16th are both k
 Cross-band clean-up drops the snare body seen in the low band, the kick click seen in the mid/high band and the snare
 wires seen as an open hat. Hits are quantised to the 16th grid (24 ticks), or to the 32nd grid (12 ticks) when the
 residual exceeds 7 ticks or two same-class hits collide (``grid: 16``); ``grid: 32`` always uses 12 ticks.
+Hits more than half a 16th before the start (``first_downbeat_sec``) are left out and counted in
+``dropped.before_start``: a score that starts there has no place for them. A component with its own bars before that
+point (punchstrip-draft: the pickup) passes ``keep_before_start`` and gets them, at ticks before the start.
 
 Levels: every hit gets a K-weighted level (BS.1770 filter, 100 ms from the onset) relative to the stem's
 99.5th-percentile 100 ms level (``level_db``). A hit that starts within 30 ms of a hit of another band group takes its
@@ -34,6 +37,7 @@ voiced frames (sounding pitch). Notes are quantised to the grid, same-pitch touc
 """
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import math
@@ -41,7 +45,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import io
+from . import detect, io
 from .io import EarError, r
 
 log = logging.getLogger("mabiear.stems")
@@ -175,7 +179,8 @@ class Grid:
         return f"{m}:{b}:{rr % self.beat_ticks}", m, b, rr % self.beat_ticks
 
     def measure_of(self, t: float) -> int:
-        return int(max(0, t) // self.tpm) + 1
+        # a time on a barline that float arithmetic puts a hair before it (383.99999999999994) belongs to the next bar
+        return int((max(0, t) + 1e-6) // self.tpm) + 1
 
 
 def quant(tk: float, grid: int) -> int:
@@ -294,7 +299,7 @@ def comb_search(env, sp: Spec, grid: Grid, bpm_ratio_range=(0.97, 1.03), ratio_s
     n_frames = env.size
     dur = sp.t[-1] if sp.t.size else 0.0
     step16 = grid.quarter_sec / 4
-    k = np.arange(0, max(1, int((dur - grid.first) / step16)))
+    k = np.arange(0, max(1, int((dur - grid.first) / step16 + 1e-6)))
     phases = np.arange(-phase_ms, phase_ms + 1e-9, phase_step_ms) / 1000.0 if phase_ms > 0 else np.array([0.0])
 
     def score(ratio, ph):
@@ -375,7 +380,11 @@ def _k_levels(y, sr, times, win=LEVEL_WIN_SEC):
 
 
 def analyse_drums(path: Path, bpm: float, first: float, num: int, den: int, grid_kind: int, measure_offset: int,
-                  sections: list[dict], min_conf: float, low_tom_layer: bool, phase_ms: float) -> dict:
+                  sections: list[dict], min_conf: float, low_tom_layer: bool, phase_ms: float,
+                  detectors: tuple = (), keep_before_start: bool = False) -> dict:
+    """stem_drum_hits (module text). keep_before_start: keep the hits before the start too (their ticks lie before the
+    start, measure 0 and lower with measure_offset 1; placements hold only ticks from 0); by default they are left out
+    and counted in dropped.before_start."""
     import librosa
     import numpy as np
 
@@ -461,7 +470,7 @@ def analyse_drums(path: Path, bpm: float, first: float, num: int, den: int, grid
         elif dh < 450:
             cls, conf, margin = "open_hat", ("medium" if jh >= 6 else "low"), (jh - 6) / 6
         elif jh >= 9:
-            # (not in the prototype): 6-16k rings >= 450 ms after a big jump but the 3-16k band fell fast
+            # 6-16k rings >= 450 ms after a big jump but the 3-16k band fell fast
             # (a crash on top of a snare, whose 3-6k noise decays first) -> crash
             cls, conf, margin = "crash", "medium", (jh - 12) / 6
         else:
@@ -479,7 +488,7 @@ def analyse_drums(path: Path, bpm: float, first: float, num: int, den: int, grid
     for h in hits:
         h["section"] = section_of(rule_secs, h["measure"])
 
-    # cross-band clean-up (as in the prototype)
+    # cross-band clean-up
     def near(arr, s, w=0.025):
         return len(arr) and float(np.min(np.abs(arr - s))) <= w
 
@@ -520,7 +529,12 @@ def analyse_drums(path: Path, bpm: float, first: float, num: int, den: int, grid
     for h in hits:
         if h["cls"] == "tom":
             h["cls"] = "low_tom" if h["f0_hz"] < 110 else ("mid_tom" if h["f0_hz"] < 170 else "high_tom")
-    hits = [h for h in hits if h["tick_f"] >= g.tick0 - 12]
+    first_tick, n_before = None, 0           # the earliest tick a hit may get (None = no limit)
+    if not keep_before_start:
+        first_tick = g.tick0
+        n_all = len(hits)
+        hits = [h for h in hits if h["tick_f"] >= first_tick - 12]
+        n_before = n_all - len(hits)
     hits.sort(key=lambda h: h["sec"])
     # quantise
     for h in hits:
@@ -530,13 +544,13 @@ def analyse_drums(path: Path, bpm: float, first: float, num: int, den: int, grid
             q, gname = quant(h["tick_f"], 24), "16th"
             if abs(h["tick_f"] - q) > 7:
                 q, gname = quant(h["tick_f"], 12), "32nd"
-        h["tick"], h["grid"] = max(g.tick0, q), gname
+        h["tick"], h["grid"] = q if first_tick is None else max(first_tick, q), gname
     seen = {}
     for h in hits:
         key = (h["cls"], h["tick"])
         if key in seen:
             q = quant(h["tick_f"], 12)
-            if (h["cls"], q) not in seen and q >= g.tick0:
+            if (h["cls"], q) not in seen and (first_tick is None or q >= first_tick):
                 h["tick"], h["grid"] = q, "32nd"
             else:
                 h["dup"] = True
@@ -599,14 +613,15 @@ def analyse_drums(path: Path, bpm: float, first: float, num: int, den: int, grid
         if "flatness" in h:
             o["flatness"] = h["flatness"]
         out_hits.append(o)
+    out_hits, det_info = _drum_detectors(path, hits, out_hits, keys, kick_ref, detectors, min_conf)
     total_before_conf = len(out_hits)
     out_hits = [h for h in out_hits if h["confidence"] >= min_conf]
     # placements (score_put_notes notes for a drum-27 track, melody part)
     pd_ = {}
     for h in out_hits:
-        if h["key"] is None:
+        if h["key"] is None or h["tick"] < 0:
             continue
-        if h["rel_db_class"] < -14 or (h["confidence_label"] == "low" and h["rel_db_class"] < -8):
+        if not _placeable(h):
             continue
         k = (h["tick"], h["key"])
         if k not in pd_ or pd_[k]["vel"] < h["velocity"]:
@@ -616,7 +631,8 @@ def analyse_drums(path: Path, bpm: float, first: float, num: int, den: int, grid
     if low_tom_layer:
         lt = keys["low_tom"]["key"]
         for h in out_hits:
-            if h["class"] == "kick" and h["tick_in_beat"] == 0 and h["beat"] in (1, 3) and (h["tick"], lt) not in pd_:
+            if (h["class"] == "kick" and h["tick"] >= 0 and h["tick_in_beat"] == 0 and h["beat"] in (1, 3)
+                    and (h["tick"], lt) not in pd_):
                 pd_[(h["tick"], lt)] = {"tick": h["tick"], "len": 24, "pitch": lt, "vel": 9, "pos": h["pos"],
                                         "class": "low_tom_layer", "confidence": h["confidence"]}
                 layered += 1
@@ -657,9 +673,9 @@ def analyse_drums(path: Path, bpm: float, first: float, num: int, den: int, grid
             "placements": placements, "placements_note": "score_put_notes notes for a drum (27) track, part melody "
                                                          "(pitch = key, len 24); low-confidence quiet hits left out",
             "low_tom_layer_added": layered, "shaker_beats": shaker,
-            "dropped": {**dict(dropped), "duplicate_on_grid": n_dup,
+            "dropped": {**dict(dropped), "before_start": n_before, "duplicate_on_grid": n_dup,
                         "below_min_confidence": total_before_conf - len(out_hits)},
-            "notes": DRUM_NOTES}
+            "detectors": det_info, "notes": DRUM_NOTES}
 
 
 # ---------------------------------------------------------------- bass
@@ -733,7 +749,155 @@ def _bass_notes_raw(y, sr, f0, vp, t, hop, fmin_band, fmax_band, min_ms=60, vthr
     return notes
 
 
-def _octave_check(Sb, fb, tb, note) -> tuple[bool, list[str]]:
+def _placeable(h) -> bool:
+    """Placements leave out quiet low-confidence hits; a crash the crash detector wrote stays in: its strength was
+    measured against the song's clear crashes (crash_db) and is in its velocity, while rel_db_class is the level of
+    the hat it was or of the hit it was added on, within that hit's own class."""
+    if h.get("detector") == "crash":
+        return True
+    return not (h["rel_db_class"] < -14 or (h["confidence_label"] == "low" and h["rel_db_class"] < -8))
+
+
+def _drum_detectors(path, hits, out_hits, keys, kick_ref, detectors, min_conf=0.0):
+    """The optional drum detectors (detect.py): verdicts for every hit (the signs, also when off), applied to the
+    hits only for the detectors switched on. hits and out_hits are parallel lists. min_conf: the caller leaves out the
+    hits under it afterwards."""
+    on = [d for d in detectors if d in detect.DRUM_DETECTORS]
+    feat = detect.drum_features(path)
+    odd = [int(round(h["tick_f"] / 24)) % 2 == 1 for h in hits]          # nearest 16th is off the eighths
+    verd = detect.drum_verdicts(feat, [(h["sec"], o["class"], od) for h, o, od in zip(hits, out_hits, odd)])
+    would = {"hats": Counter(verd["hats"][i] for i in range(len(out_hits)) if verd["hats"][i]),
+             "crash": len(_new_crash_hits(hits, out_hits, verd))}
+    changes = {"hats": Counter(), "crash": Counter()}
+    for i, o in enumerate(out_hits):          # the verdicts travel with the hit (other tools apply them themselves)
+        w = {k: verd[k][i] for k in ("hats", "crash", "hats_on_eighth", "hats_off_eighth") if verd[k][i]}
+        if verd["crash_at"][i] is not None:
+            w["crash_at"] = round(verd["crash_at"][i], 3)
+        if verd["crash"][i] or verd["crash_at"][i] is not None:
+            w["crash_db"] = verd["crash_db"][i]
+        if w:
+            o["would"] = w
+    kept = []
+    for i, o in enumerate(out_hits):
+        new = detect.combine(verd, o["class"], i, on)
+        if new is None or new == o["class"]:
+            kept.append(o)
+            continue
+        by = "crash" if new == "crash" and "crash" in on and verd["crash"][i] else "hats"
+        if new == "drop":
+            changes[by]["removed"] += 1
+            continue
+        changes[by][f"{o['class']}->{new}"] += 1
+        key = keys.get(CLASS_KEY_ID[new])
+        vel, capped = velocity_for(key, o["rel_kick_db"]) if key else (None, False)
+        if by == "crash" and key:
+            # the hit's level window also holds the drums under it: the crash's strength is its own cymbal level
+            # against the song's clear crashes, which sit at the key's suggested velocity
+            full = int(key.get("suggested_vel") or drum_table().get("velocity_max", 15))
+            vel, capped = max(1, detect.crash_velocity(full, verd["crash_db"][i])), False
+            o["crash_db"] = verd["crash_db"][i]
+        o.update({"class": new, "key": key["key"] if key else None, "key_name": key["name_en"] if key else None,
+                  "velocity": vel, "velocity_capped": capped, "detector": by})
+        kept.append(o)
+    if "crash" in on and any(a is not None for a in verd["crash_at"]):
+        kept = _late_wash_crashes(hits, out_hits, kept, verd, keys, changes, min_conf)
+    n_closed = sum(1 for o in out_hits if o["class"] == "closed_hat")
+    n_crash = sum(1 for o in out_hits if o["class"] == "crash")
+    usable = feat["stereo"] == "stereo"
+    info = {"on": on, "stereo": feat["stereo"], "stereo_width_db": feat["width_db"],
+            "hats": {"ran": "hats" in on and usable, "changed": dict(changes["hats"]),
+                     "would_change": dict(would["hats"]),
+                     "sign": usable and "hats" not in on and detect.sign(sum(would["hats"].values()), n_closed)},
+            "crash": {"ran": "crash" in on and usable, "changed": dict(changes["crash"]),
+                      "would_add": would["crash"],
+                      "sign": usable and "crash" not in on and would["crash"] >= 4 and would["crash"] > n_crash}}
+    if on and not usable:
+        info["skipped"] = ("모노이거나 좌우 폭이 좁은 스템이라 좌우 차이를 쓰는 검출기를 돌리지 않았습니다"
+                           f"(폭 {feat['width_db']} dB)." if feat["width_db"] is not None else
+                           "모노 스템이라 좌우 차이를 쓰는 검출기를 돌리지 않았습니다.")
+    return kept, info
+
+
+LATE_MATCH_SEC = 0.001     # crash_at names a hit's second; a caller that rounds otherwise still finds it
+CAP_CLASSES = ("snare", "kick")    # the hits a moved crash must not cover (its velocity cap)
+
+
+def _target_rank(cls) -> tuple:
+    """Ties between hits at one second: a crash already there first, then a snare or kick, then the rest (by name, so
+    the order of the list never decides)."""
+    return (cls != "crash", cls not in CAP_CLASSES, str(cls))
+
+
+def _crash_at_index(hits, out_hits, at):
+    """The hit a late-wash crash goes on: crash_at is that hit's second. Among the hits within LATE_MATCH_SEC of it a
+    crash first, then a snare or kick, then the rest; with none that close, the nearest hit within
+    detect.LATE_HIT_SEC; with none, None."""
+    d = {j: abs(hits[j]["sec"] - at) for j in range(len(hits))}
+    near = [j for j, x in d.items() if x <= detect.LATE_HIT_SEC]
+    if not near:
+        return None
+    return min(near, key=lambda j: (d[j] > LATE_MATCH_SEC, d[j] if d[j] > LATE_MATCH_SEC else 0.0,
+                                    _target_rank(out_hits[j]["class"]), d[j], j))
+
+
+def _new_crash_hits(hits, out_hits, verd) -> set:
+    """The ticks where `crash` on would add a crash, one per tick: the ticks of the candidates promoted on their own
+    tick and of the hits a late wash goes to, less the ticks a crash the default found is already on. Counted for
+    would_add and the suggestion."""
+    ticks = {out_hits[i].get("tick") for i, v in enumerate(verd["crash"]) if v}
+    for at in verd["crash_at"]:
+        if at is None:
+            continue
+        m = _crash_at_index(hits, out_hits, at)
+        if m is not None:
+            ticks.add(out_hits[m].get("tick"))
+    return ticks - {o.get("tick") for o in out_hits if o["class"] == "crash"}
+
+
+def _late_wash_crashes(hits, out_hits, kept, verd, keys, changes, min_conf=0.0):
+    """A candidate whose wash begins later, at another hit (verd["crash_at"]): the candidate stays, and a crash goes
+    on that hit's tick at the wash's strength. Where a snare or kick is on that tick, every wash that adds a crash
+    there is capped at the quietest crash the default would write at their levels (velocity_for at their
+    rel_kick_db), so it covers none of them more than such a crash would; on any other tick (a hat, ride, ghost, side
+    stick, tom or a dropped hit) the crash keeps the wash's own velocity. A snare or kick that placements leave out
+    (_placeable) or that is under min_conf caps nothing: it will not sound. One crash per tick: where another late wash
+    already added one, it takes the louder of the two capped velocities; a crash that was there before (found by the
+    default or a promoted candidate) takes the louder of its velocity and the wash's, and nothing is added. The
+    result does not depend on the order of the washes. A new crash takes the position, confidence and level fields
+    of the hit it goes on (crash_from = the candidate's pos)."""
+    key = keys.get(CLASS_KEY_ID["crash"])
+    if not key:
+        return kept
+    full = int(key.get("suggested_vel") or drum_table().get("velocity_max", 15))
+    before = {o["tick"] for o in kept if o["class"] == "crash"}        # default or promoted, before any late wash
+    for i, at in enumerate(verd["crash_at"]):
+        if at is None:
+            continue
+        m = _crash_at_index(hits, out_hits, at)
+        if m is None:
+            continue
+        vel = max(1, detect.crash_velocity(full, verd["crash_db"][i]))
+        there = out_hits[m]
+        caps = [velocity_for(key, o["rel_kick_db"])[0] for o in kept
+                if o["class"] in CAP_CLASSES and o["tick"] == there["tick"] and o.get("rel_kick_db") is not None
+                and o["confidence"] >= min_conf and _placeable(o)]
+        if caps and there["tick"] not in before:
+            vel = min(vel, min(caps))
+        same = [o for o in kept if o["class"] == "crash" and o["tick"] == there["tick"]]
+        if same:
+            same[0]["velocity"] = max(same[0]["velocity"] or 0, vel)
+            changes["crash"]["late_wash_on_crash"] += 1
+            continue
+        o = {k: v for k, v in there.items() if k != "would"}
+        o.update({"class": "crash", "key": key["key"], "key_name": key["name_en"], "velocity": vel,
+                  "velocity_capped": False, "detector": "crash", "crash_db": verd["crash_db"][i],
+                  "crash_from": out_hits[i]["pos"]})
+        kept.append(o)
+        changes["crash"]["late_wash->crash"] += 1
+    return sorted(kept, key=lambda o: o["sec"])
+
+
+def _octave_check(Sb, fb, tb, note, interp: bool = False) -> tuple[bool, list[str]]:
     """Spectral octave-ambiguity flags for one note (STFT power Sb with bins fb, frame times tb)."""
     import librosa
     import numpy as np
@@ -744,6 +908,8 @@ def _octave_check(Sb, fb, tb, note) -> tuple[bool, list[str]]:
     f0 = float(librosa.midi_to_hz(note["pitch"]))
 
     def e(fc):
+        if interp:            # bass-octave detector: an empty band (B0 at this resolution) is interpolated
+            return detect.band_power_db(col, fb, fc)
         sel = (fb >= fc * 2 ** (-0.6 / 12)) & (fb <= fc * 2 ** (0.6 / 12))
         return float(10 * np.log10(col[sel].sum() + 1e-12)) if sel.any() else -120.0
 
@@ -758,18 +924,12 @@ def _octave_check(Sb, fb, tb, note) -> tuple[bool, list[str]]:
     return bool(reasons), reasons
 
 
-def analyse_bass(path: Path, bpm: float, first: float, num: int, den: int, grid_kind: int, measure_offset: int,
-                 min_note_ticks: int, range_low: int, range_high: int, min_conf: float) -> dict:
+def _bass_track(y, sr: int, range_low: int, range_high: int) -> dict:
+    """pYIN over the bass range, the raw notes (seconds, before any grid or merge) and the STFT the octave check
+    reads. Shared by stem_bass_notes and bass_notes_sec."""
     import librosa
     import numpy as np
 
-    y = _load(path, BASS_SR)
-    sr = BASS_SR
-    g = Grid(bpm, first, num, den, measure_offset)
-    dur = y.size / sr
-    if first >= dur:
-        raise EarError("BAD_ARGUMENT", "first_downbeat_sec가 스템 길이보다 깁니다.",
-                       {"first_downbeat_sec": first, "duration_sec": r(dur, 3)})
     fmin = max(25.0, float(librosa.midi_to_hz(range_low - 0.5)))
     fmax = min(sr / 4, float(librosa.midi_to_hz(range_high + 0.5)))
     f0, _, vp = librosa.pyin(y, fmin=fmin, fmax=fmax, sr=sr, frame_length=2048, hop_length=256)
@@ -778,20 +938,223 @@ def analyse_bass(path: Path, bpm: float, first: float, num: int, den: int, grid_
     Sb = np.abs(librosa.stft(y, n_fft=8192, hop_length=256)) ** 2
     fb = librosa.fft_frequencies(sr=sr, n_fft=8192)
     tb = librosa.frames_to_time(np.arange(Sb.shape[1]), sr=sr, hop_length=256)
+    return {"fmin": fmin, "fmax": fmax, "f0": f0, "vp": vp, "raw": raw, "Sb": Sb, "fb": fb, "tb": tb}
+
+
+def _bass_conf_label(x: dict) -> str:
+    return ("high" if (x["stable"] >= 0.8 and x["voiced"] >= 0.5 and x["peak_db"] > -25)
+            else ("medium" if x["stable"] >= 0.6 else "low"))
+
+
+def bass_notes_sec(path, range_low: int = 23, range_high: int = 71) -> dict:
+    """Public entry point for other components (punchstrip-draft): the bass notes of a stem in SECONDS, straight from
+    pYIN, before stem_bass_notes places them on a grid and merges touching same-pitch notes (that merge also joins a
+    re-struck repeated note, e.g. an eighth-note bass line; the caller decides about repeats itself).
+    -> {"notes": [{t0, t1, pitch, peak_db, stable, voiced, onset, confidence, conf_label, octave_ambiguous,
+    octave_reasons}], "frames": {"hop_s", "voiced": [0/1 per frame: pitched with voicing prob >= 0.25]},
+    "pyin": {fmin_hz, fmax_hz, range_low, range_high}}. Notes outside range_low..range_high (MIDI) are left out."""
+    import numpy as np
+
+    y = _load(Path(path), BASS_SR)
+    sr = BASS_SR
+    lo, hi = int(range_low), int(range_high)
+    tr = _bass_track(y, sr, lo, hi)
+    out = []
+    for x in tr["raw"]:
+        if not lo <= x["pitch"] <= hi:
+            continue
+        lab = _bass_conf_label(x)
+        conf = CONF_VALUE[lab] + 0.1 * max(-1.0, min(1.0, (x["stable"] - 0.8) * 5))
+        amb, why = _octave_check(tr["Sb"], tr["fb"], tr["tb"], x)
+        out.append({"t0": round(x["t0"], 4), "t1": round(x["t1"], 4), "pitch": int(x["pitch"]),
+                    "peak_db": round(x["peak_db"], 2), "stable": round(x["stable"], 3), "voiced": round(x["voiced"], 3),
+                    "onset": bool(x["onset"]), "confidence": round(max(0.05, min(1.0, conf)), 2),
+                    "conf_label": lab, "octave_ambiguous": bool(amb), "octave_reasons": why})
+    voiced = np.isfinite(tr["f0"]) & (tr["vp"] >= 0.25)
+    return {"notes": out, "frames": {"hop_s": 256 / sr, "voiced": voiced.astype(int).tolist()},
+            "pyin": {"fmin_hz": round(tr["fmin"], 2), "fmax_hz": round(tr["fmax"], 2), "range_low": lo,
+                     "range_high": hi}}
+
+
+def measure_roots(notes: list[dict], tpm: int) -> list[dict]:
+    """Per-measure root guesses: pitch classes weighted by the note's duration INSIDE the measure x amplitude, x2 for
+    a note that sounds on the downbeat (struck there or held through it), x1.5 for the lowest pitch sounding in the
+    measure. A held note counts in every measure it sounds in, not only in the one it starts in: otherwise
+    a bar under a held note has no root and the next bar goes to a short later note."""
+    by_m: dict[int, list[tuple[dict, int, bool]]] = defaultdict(list)
+    for n in notes:
+        t0, t1 = n["tick"], n["tick"] + max(1, n["len"])
+        m0, m1 = t0 // tpm + 1, (t1 - 1) // tpm + 1
+        for m in range(m0, m1 + 1):
+            a, b = max(t0, (m - 1) * tpm), min(t1, m * tpm)
+            if b > a:
+                by_m[m].append((n, b - a, t0 <= (m - 1) * tpm < t1))
+    roots = []
+    for m in sorted(by_m):
+        xs = by_m[m]
+        low = min((n for n, _, _ in xs), key=lambda n: n["pitch"])
+        w = Counter()
+        for n, dur, on_down in xs:
+            f = (2.0 if on_down else 1.0) * (1.5 if n["pitch"] == low["pitch"] else 1.0)
+            w[n["pitch"] % 12] += max(12, dur) * 10 ** (n["strength_db"] / 20) * f
+        tot = sum(w.values())
+        pc, top_w = w.most_common(1)[0]
+        roots.append({"measure": m, "root": io.PITCH_NAMES[pc], "root_pc": pc, "share": r(top_w / tot, 2),
+                      "lowest": low["name"], "lowest_pitch": low["pitch"], "notes": len(xs),
+                      "held_in": sum(1 for n, _, _ in xs if n["tick"] < (m - 1) * tpm),
+                      "pitch_classes": {io.PITCH_NAMES[k]: r(v / tot, 2) for k, v in w.most_common(4)}})
+    return roots
+
+
+def bass_detect(path, cells, notes) -> dict:
+    """Public entry point for other components (punchstrip-draft): the signal tests of the bass detectors
+    (detect.py) on the consumer's own grid. cells: [[t, cell_sec]] (every grid cell), notes: [[t0, t1, pitch]] (the
+    consumer's bass notes). -> {"attacks": per cell {t, pitch | None, ...}, "octave": per note {t0, pitch, ac1, ac2,
+    lower, lean, lean_late, third, both} (detect.octave_tests; t1 sets whether the later lean window fits),
+    "octave_reasons_interp": per note the spectral octave reasons with the interpolated band power}. The
+    consumer adds the grid tests (empty cell, poorly voiced bar) and applies only the detectors switched on."""
+    import librosa
+    import numpy as np
+
+    bs = detect.bass_signal(Path(path))
+    y = _load(Path(path), BASS_SR)
+    Sb = np.abs(librosa.stft(y, n_fft=8192, hop_length=256)) ** 2
+    fb = librosa.fft_frequencies(sr=BASS_SR, n_fft=8192)
+    tb = librosa.frames_to_time(np.arange(Sb.shape[1]), sr=BASS_SR, hop_length=256)
+    reasons = [_octave_check(Sb, fb, tb, {"t0": float(a), "t1": float(b), "pitch": int(p)}, interp=True)[1]
+               for a, b, p in notes]
+    return {"attacks": detect.attack_cells(bs, cells),
+            "octave": detect.octave_tests(bs, [(a, p, b) for a, b, p in notes]), "octave_reasons_interp": reasons}
+
+
+def _measure_voiced(y, sr, tr, g) -> dict[int, float | None]:
+    """pYIN voiced share among each measure's loud frames (frame level > the stem's 90th percentile - 15 dB); None
+    when a measure has fewer than 4 loud frames (as the draft tool's bar flags)."""
+    import librosa
+    import numpy as np
+
+    rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=256)[0]
+    lv = 20 * np.log10(rms + 1e-9)
+    n = min(lv.size, len(tr["f0"]))
+    lv, voiced = lv[:n], (np.isfinite(tr["f0"][:n]) & (tr["vp"][:n] >= 0.25))
+    loud = lv > np.percentile(lv, 90) - 15
+    t = np.arange(n) * 256 / sr
+    m_of = np.array([g.measure_of(g.sec2tick(x)) for x in t])
+    out = {}
+    for m in np.unique(m_of):
+        sel = (m_of == m) & loud
+        out[int(m)] = round(float(voiced[sel].mean()), 2) if sel.sum() >= 4 else None
+    return out
+
+
+def _bass_detectors(path, y, sr, g, tr, notes, detectors, range_low, range_high):
+    """The optional bass detectors (detect.py) on this tool's grid: verdicts always (the signs), changes only for the
+    detectors switched on. Returns (notes, info)."""
+    on = [d for d in detectors if d in detect.BASS_DETECTORS]
+    bs = detect.bass_signal(path)
+    vm = _measure_voiced(y, sr, tr, g)
+    poor = lambda m: vm.get(m) is not None and vm[m] < detect.VOICED_POOR          # noqa: E731
+    step = 24
+    cell_sec = step / TPQ * g.quarter_sec
+    last = int(g.sec2tick(y.size / sr))
+    ticks = list(range(g.tick0, max(g.tick0, last), step))
+    att = detect.attack_cells(bs, [(g.tick2sec(t), cell_sec) for t in ticks])
+    starts = {n["tick"] for n in notes}
+    adds = [(t, a) for t, a in zip(ticks, att) if a["pitch"] is not None and t not in starts
+            and range_low <= a["pitch"] <= range_high and poor(g.measure_of(t))]
+    span = [(n["sec"], g.tick2sec(n["tick"] + n["len"]), n["pitch"]) for n in notes]
+    # the test windows end where the note does, or at the next onset when that comes first: another note, or an attack
+    # the bass detector adds (it cuts the note there; the draft tool does the same)
+    onsets = sorted({float(n["sec"]) for n in notes} | ({float(a["t"]) for _, a in adds} if "bass" in on else set()))
+    ends = [min(b, onsets[k]) if k < len(onsets) else b
+            for (a, b, _), k in ((x, bisect.bisect_right(onsets, float(x[0]) + 1e-6)) for x in span)]
+    octs = detect.octave_tests(bs, [(a, p, e) for (a, _, p), e in zip(span, ends)])
+    ok = [poor(n["measure"]) and n["pitch"] - 12 >= range_low for n in notes]
+    low = detect.follow_lowered(span, [o["lower"] for o in octs],
+                                [bool(o.get("lean") or o.get("lean_late")) for o in octs], ok)
+    lows = [i for i, x in enumerate(low) if x]
+    thirds = [i for i, (n, o, x) in enumerate(zip(notes, octs, low)) if not x and o.get("third")
+              and poor(n["measure"]) and n["pitch"] - detect.THIRD_SEMITONES >= range_low]
+    line = {id(n): (n["pitch"], x, y and bool(o.get("both"))) for n, x, y, o in zip(notes, low, ok, octs)}
+    if "bass-octave" in on:
+        for i in lows:
+            n = notes[i]
+            n["pitch"] -= 12
+            n["name"] = io.PITCH_NAMES[n["pitch"] % 12] + str(n["pitch"] // 12 - 1)
+            n["octave_ambiguous"] = True
+            n["octave_reasons"] = sorted(set(n["octave_reasons"]) | {"octave_lowered"})
+            n["detector"] = "bass-octave"
+        for i in thirds:            # listed for review, left as written (the evidence cannot rule out a true note)
+            n = notes[i]
+            n["octave_ambiguous"] = True
+            n["octave_reasons"] = sorted(set(n["octave_reasons"]) | {"third_harmonic_suspect"})
+
+    def listing(n, down):
+        p = n["pitch"] - down
+        return {"pos": n["pos"], "pitch": n["pitch"], "name": n["name"],
+                "if_lower": io.PITCH_NAMES[p % 12] + str(p // 12 - 1)}
+    listed = [listing(notes[i], detect.THIRD_SEMITONES) for i in thirds]
+    if "bass" in on and adds:
+        for t, a in adds:
+            p, m, b, tib = g.pos(t)
+            notes.append({"pos": p, "tick": t, "measure": m, "beat": b, "tick_in_beat": tib, "len": step,
+                          "pitch": a["pitch"], "name": io.PITCH_NAMES[a["pitch"] % 12] + str(a["pitch"] // 12 - 1),
+                          "confidence": 0.5, "confidence_label": "low", "octave_ambiguous": False, "octave_reasons": [],
+                          "strength_db": a["peak"], "stable": None, "voiced": None, "reattacks": 0, "sec": a["t"],
+                          "grid_error_ticks": 0.0, "detector": "bass"})
+        notes.sort(key=lambda n: n["tick"])
+        for a, b in zip(notes[:-1], notes[1:]):           # the previous note stops at the new attack
+            if a["tick"] + a["len"] > b["tick"]:
+                a["len"] = b["tick"] - a["tick"]
+    # read on the finished line: an added attack between two notes parts them
+    was = [line.get(id(n), (None, False, False)) for n in notes]
+    beside = [n for n, x in zip(notes, detect.beside_lowered(
+        [(n["tick"], n["tick"] + n["len"], p) for n, (p, _, _) in zip(notes, was)], [x for _, x, _ in was],
+        [y for _, _, y in was], [step] * len(notes))) if x]
+    if "bass-octave" in on:
+        for n in beside:            # listed for review, left as written (a true high note reads the same)
+            n["octave_ambiguous"] = True
+            n["octave_reasons"] = sorted(set(n["octave_reasons"]) | {"octave_high_suspect"})
+    info = {"on": on, "measures_poorly_voiced": sum(1 for m in vm if poor(m)),
+            "bass": {"ran": "bass" in on, "added": len(adds) if "bass" in on else 0, "would_add": len(adds),
+                     "sign": "bass" not in on and detect.sign(len(adds), len(notes))},
+            "bass-octave": {"ran": "bass-octave" in on, "lowered": len(lows) if "bass-octave" in on else 0,
+                            "would_lower": len(lows),
+                            "listed_19": len(thirds) if "bass-octave" in on else 0, "would_list_19": len(thirds),
+                            "listed_19_at": listed if "bass-octave" in on else [],
+                            "listed_12": len(beside) if "bass-octave" in on else 0, "would_list_12": len(beside),
+                            "listed_12_at": [listing(n, 12) for n in beside] if "bass-octave" in on else [],
+                            "sign": "bass-octave" not in on and detect.sign(len(lows), len(notes))}}
+    return notes, info
+
+
+def analyse_bass(path: Path, bpm: float, first: float, num: int, den: int, grid_kind: int, measure_offset: int,
+                 min_note_ticks: int, range_low: int, range_high: int, min_conf: float,
+                 detectors: tuple = ()) -> dict:
+    y = _load(path, BASS_SR)
+    sr = BASS_SR
+    g = Grid(bpm, first, num, den, measure_offset)
+    dur = y.size / sr
+    if first >= dur:
+        raise EarError("BAD_ARGUMENT", "first_downbeat_sec가 스템 길이보다 깁니다.",
+                       {"first_downbeat_sec": first, "duration_sec": r(dur, 3)})
+    tr = _bass_track(y, sr, range_low, range_high)
+    fmin, fmax, raw, Sb, fb, tb = tr["fmin"], tr["fmax"], tr["raw"], tr["Sb"], tr["fb"], tr["tb"]
     gt = 12 if grid_kind == 32 else 24
     placed = []
+    n_early = 0
     for x in raw:
         if not range_low <= x["pitch"] <= range_high:
             continue
         tk = g.sec2tick(x["t0"])
         tk1 = g.sec2tick(x["t1"])
         if tk < g.tick0 - 12:
+            n_early += 1
             continue
         q = max(g.tick0, quant(tk, gt))
         ln = max(12, int(round((tk1 - tk) / 12) * 12))
-        conf_l = ("high" if (x["stable"] >= 0.8 and x["voiced"] >= 0.5 and x["peak_db"] > -25)
-                  else ("medium" if x["stable"] >= 0.6 else "low"))
-        amb, why = _octave_check(Sb, fb, tb, x)
+        conf_l = _bass_conf_label(x)
+        amb, why = _octave_check(Sb, fb, tb, x, interp="bass-octave" in detectors)
         placed.append({"tick": q, "len": ln, "pitch": x["pitch"], "strength_db": x["peak_db"], "conf": conf_l,
                        "stable": x["stable"], "voiced": x["voiced"], "sec": x["t0"], "grid_error": tk - q,
                        "amb": amb, "why": why})
@@ -831,24 +1194,9 @@ def analyse_bass(path: Path, bpm: float, first: float, num: int, den: int, grid_
                       "grid_error_ticks": r(x["grid_error"], 1)})
     n_before = len(notes)
     notes = [n for n in notes if n["confidence"] >= min_conf]
-    # per-measure root guesses: pitch classes weighted by duration in the measure x amplitude, x2 for a note on the
-    # downbeat, x1.5 for the lowest pitch of the measure
-    roots = []
-    by_m = defaultdict(list)
-    for n in notes:
-        by_m[n["measure"]].append(n)
-    for m in sorted(by_m):
-        w = Counter()
-        low = min(by_m[m], key=lambda n: n["pitch"])
-        for n in by_m[m]:
-            end_in = min(n["tick"] + n["len"], m * g.tpm) - n["tick"]
-            f = (2.0 if n["tick"] % g.tpm == 0 else 1.0) * (1.5 if n["pitch"] == low["pitch"] else 1.0)
-            w[n["pitch"] % 12] += max(12, end_in) * 10 ** (n["strength_db"] / 20) * f
-        tot = sum(w.values())
-        pc, top_w = w.most_common(1)[0]
-        roots.append({"measure": m, "root": io.PITCH_NAMES[pc], "root_pc": pc, "share": r(top_w / tot, 2),
-                      "lowest": low["name"], "lowest_pitch": low["pitch"], "notes": len(by_m[m]),
-                      "pitch_classes": {io.PITCH_NAMES[k]: r(v / tot, 2) for k, v in w.most_common(4)}})
+    n_low_conf = n_before - len(notes)
+    notes, det_info = _bass_detectors(path, y, sr, g, tr, notes, detectors, range_low, range_high)
+    roots = measure_roots(notes, g.tpm)
     placements = [{"tick": n["tick"], "len": n["len"], "pitch": n["pitch"],
                    "vel": int(min(15, max(6, round(13 * 10 ** (min(0.0, n["strength_db"] + 6) / 40))))),
                    "pos": n["pos"], "confidence": n["confidence"]} for n in notes]
@@ -860,5 +1208,6 @@ def analyse_bass(path: Path, bpm: float, first: float, num: int, den: int, grid_
             "placements_note": "score_put_notes notes with pitch_mode \"sounding\" (bass 29 or another bass track); "
                                "vel is a rough guess from the stem level",
             "counts": {"notes": len(notes), "octave_ambiguous": sum(1 for n in notes if n["octave_ambiguous"]),
-                       "dropped_short": short, "dropped_low_confidence": n_before - len(notes)},
-            "limits": BASS_NOTES}
+                       "dropped_short": short, "dropped_before_start": n_early,
+                       "dropped_low_confidence": n_low_conf},
+            "detectors": det_info, "limits": BASS_NOTES}

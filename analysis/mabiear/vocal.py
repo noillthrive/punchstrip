@@ -5,7 +5,7 @@ with a header, or the same three columns tab-separated without a header (``.txt`
 vocal file, pitch = float MIDI (60 = C4, the singer's real octave). mabi-ear only reads that file; it does not run
 the transcriber.
 
-Rules (the trust rules of the transcriber's notes, measured on earlier songs):
+Rules (which of the transcriber's notes to trust):
 
 - transcribed notes shorter than ``min_note_sec`` (0.12 s) are slides or scoops and are ignored;
 - an out-of-key transcribed note that sits ``slide_cents`` (40) or more from the nearest semitone is a slide and is
@@ -21,7 +21,10 @@ Two directions, pitch class only (octave reported separately):
   the note's pitch class.
 - **recording -> score**: for each transcribed note (after the rules, outside ``exclude_measures``) the score covers it
   when a lead note of the same pitch class starts at most ``onset_tolerance_ticks`` (24, a 16th) before the sung onset
-  and is still sounding at it.
+  and is still sounding at it. With an align made of ``segments`` a sung note is looked up wherever the arrangement plays
+  that moment of the recording: twice when it uses the passage twice, not at all when it leaves the passage out (counted
+  as ``sung_not_in_arrangement``, not as a miss). Each of these places is judged by its own score notes: one that has the
+  note never covers for another that lacks it.
 """
 from __future__ import annotations
 
@@ -119,15 +122,13 @@ def run_vocal_agreement(trans: list[dict], notes: list[dict], tmap, sections: li
         if key_pcs is not None and abs(cents) >= slide_cents and pr_ % 12 not in key_pcs:
             ign_slide += 1
             continue
-        k = float(tmap.tick(g["on"]))
-        kept.append({**g, "p": pr_, "cents": cents, "tick": k, "measure": tmap.pos(int(np.floor(k)))[1]})
+        kept.append({**g, "p": pr_, "cents": cents})
     ons = [g["on"] for g in kept]
 
     # score -> recording
     s2r = []
     for n in notes:
-        t0 = float(tmap.sec(n["tick"]))
-        t1n = float(tmap.sec(n["tick"] + n["len"]))
+        t0, t1n = tmap.span(n["tick"], n["len"])
         t1 = t0 + min(t1n - t0, head_sec)
         i = bisect.bisect_left(ons, t0 - 5.0)
         cands = []
@@ -151,23 +152,27 @@ def run_vocal_agreement(trans: list[dict], notes: list[dict], tmap, sections: li
     # recording -> score
     starts = sorted((n["tick"], n["tick"] + n["len"], n["pitch"], n["name"]) for n in notes)
     st_ticks = [x[0] for x in starts]
-    r2s = []
-    for g in kept:
-        if excluded(g["measure"]):
-            continue
-        k = g["tick"]
+    r2s, unused = [], 0
+
+    def lead_at(k, part):  # only notes of the same unbroken passage: past a cut the score plays other music
         j = bisect.bisect_right(st_ticks, k + tol_ticks)
-        cover = False
-        there = []
-        for a, b, p, nm in starts[max(0, j - 64):j]:
-            if a - tol_ticks <= k < b:
-                there.append(nm)
-                if p % 12 == g["p"] % 12:
-                    cover = True
-        pos, meas, _ = tmap.pos(int(round(k)))
-        r2s.append({"pos": pos, "measure": meas, "sec": r(g["on"], 3), "dur_sec": r(g["off"] - g["on"], 3),
-                    "sung": _name(g["p"]), "pitch": r(g["pitch"], 2), "cents": r(g["cents"], 0), "covered": cover,
-                    "score_has": there})
+        return [(p, nm) for a, b, p, nm in starts[max(0, j - 64):j] if a - tol_ticks <= k < b and tmap.part(a) == part]
+
+    for g in kept:
+        at = tmap.sung_at(g["on"], g["off"], tol_ticks)
+        unused += not at
+        for k, part, leaving in at:
+            if excluded(tmap.pos(int(np.floor(k)))[1]):
+                continue
+            there = lead_at(k, part)
+            cover = any(p % 12 == g["p"] % 12 for p, _ in there)
+            if not cover and leaving:
+                unused += 1
+                continue
+            pos, meas, _ = tmap.pos(int(round(k)))
+            r2s.append({"pos": pos, "measure": meas, "sec": r(g["on"], 3), "dur_sec": r(g["off"] - g["on"], 3),
+                        "sung": _name(g["p"]), "pitch": r(g["pitch"], 2), "cents": r(g["cents"], 0), "covered": cover,
+                        "score_has": [nm for _, nm in there]})
 
     def sec_of(m):
         for s in sections:
@@ -195,6 +200,7 @@ def run_vocal_agreement(trans: list[dict], notes: list[dict], tmap, sections: li
              "score_to_recording_pct": r(100 * sum(x["agree"] for x in heard) / len(heard), 1) if heard else None,
              "sung_notes": len(r2s), "covered": sum(x["covered"] for x in r2s),
              "recording_to_score_pct": r(100 * sum(x["covered"] for x in r2s) / len(r2s), 1) if r2s else None,
+             "sung_not_in_arrangement": unused,
              "transcribed_notes": len(trans), "ignored_short": ign_short, "ignored_out_of_key_slides": ign_slide,
              "excluded_measures": exclude,
              "onset_offset_ms_median": r(float(np.median(offs)), 0) if offs else None,

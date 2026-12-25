@@ -40,6 +40,10 @@ public final class Args {
 		return new EngineException(EngineException.BAD_ARGUMENT, message, d);
 	}
 
+	/** Arguments that were removed on purpose, with what to do instead (said when one is still given). */
+	static final Map<String, String> REMOVED = Map.of("audiveris", "audiveris 인자는 없앴다(0.8.0) — Audiveris 위치는 사용자가 MCP "
+			+ "서버를 등록할 때 환경 변수 AUDIVERIS_APP로만 정한다(도구 인자가 실행할 프로그램을 고르지 못하게)");
+
 	/** 스키마에 없는 인자가 있으면 거부한다(오타로 인자가 조용히 무시되는 것을 막는다). */
 	public void checkKnown(Set<String> allowed) {
 		List<String> unknown = new ArrayList<>();
@@ -49,7 +53,14 @@ public final class Args {
 			}
 		}
 		if (!unknown.isEmpty()) {
-			throw bad("모르는 인자: " + unknown + " (쓸 수 있는 인자: " + new TreeSet<>(allowed) + ")", "unknown", unknown,
+			StringBuilder hint = new StringBuilder();
+			for (String k : unknown) {
+				String h = REMOVED.get(k);
+				if (h != null) {
+					hint.append(". ").append(h);
+				}
+			}
+			throw bad("모르는 인자: " + unknown + " (쓸 수 있는 인자: " + new TreeSet<>(allowed) + ")" + hint, "unknown", unknown,
 					"allowed", new TreeSet<>(allowed));
 		}
 	}
@@ -221,7 +232,7 @@ public final class Args {
 		return new NoteSpec(tick, pos, len, pitch, vel);
 	}
 
-	private static Object numberOrString(JsonElement e, int index, String where, String field) {
+	static Object numberOrString(JsonElement e, int index, String where, String field) {
 		if (e == null || e.isJsonNull()) {
 			return null;
 		}
@@ -242,7 +253,7 @@ public final class Args {
 		throw badNote(index, where, field + "는 정수 또는 문자열");
 	}
 
-	private static EngineException badNote(int index, String where, String reason) {
+	static EngineException badNote(int index, String where, String reason) {
 		Map<String, Object> d = new LinkedHashMap<>();
 		d.put("index", index);
 		d.put("part", where);

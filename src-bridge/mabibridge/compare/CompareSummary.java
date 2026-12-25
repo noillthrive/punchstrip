@@ -11,7 +11,7 @@ import java.util.List;
  * @param summary  그 마디들의 합계(3~6항목은 skipped여도 들어 있다). 바뀐 마디가 없으면 null
  * @param text     두 문장 이내의 한국어 요약
  * @param pitchMode 쓴 비교 방식("sounding" | "written"). 매핑 항목에 적힌 값이 있으면 그것, 없으면 sounding
- * @param measureOffsetUsed 쓴 마디 차(악보 마디 = 참조 마디 + 이 값, 매핑 항목의 공통 값 또는 0)
+ * @param measureOffsetUsed 쓴 마디 차(악보 마디 = 참조 마디 + 이 값, 매핑 항목의 공통 값, 항목마다 다르거나 없으면 0. 다르면 text에 트랙마다의 값을 적는다)
  */
 public record CompareSummary(boolean skipped, String reason, List<Integer> measures, CompareReport.Summary summary,
 		String text, String pitchMode, int measureOffsetUsed) {
