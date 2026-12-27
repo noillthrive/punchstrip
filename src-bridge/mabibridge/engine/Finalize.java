@@ -35,12 +35,16 @@ import mabibridge.midi.MeasureMap;
  * signature home pitch ({@link SignatureHome}, {@code signature_home.properties}; ties: higher; no entry: middle of the
  * producible range). It depends on the instrument only, so the passage sounds the same in every score. Voice / chorus
  * tracks (type V/C): the
- * same in the song slot. Drums (27): snare at 0, u, 2u (the velocity argument), crash at 3u (velocity 15).</p>
+ * same in the song slot. Drums (27): snare at 0, u, 2u, crash at 3u. The velocity
+ * argument reaches every note; what an instrument needs on top of it (scale, offset, the {@value #CRASH_LIFT} steps of the
+ * crash) is a change relative to it.</p>
  *
  * <p><b>Lead-in</b>: n whole measures of the tick-0 time signature, n the smallest integer ≥ 1 with n × measure ≥ 8u +
  * 96. Inserted with MabiIcco's own measure insertion ({@code MMLScore.addTicks(0, true)}: notes, tempo changes, markers,
  * time signatures, bar-line types) and the tempo events of tick 0 kept at tick 0 so the tick-0 tempo also covers the
  * lead-in.</p>
+ *
+ * <p><b>A signature that does not fit</b> the instrument of its track ({@link OpeningCues}) is reported and left as it is.</p>
  *
  * <p><b>End padding</b>: T_end = the latest note end. Each track with notes whose own last end is more than
  * {@value #PAD_LEN} ticks before T_end gets one velocity-0 note ending at T_end (length {@value #PAD_LEN}; longer only
@@ -52,7 +56,8 @@ public final class Finalize {
 	public static final String TUNING_SKIP = "skip";
 	public static final String TUNING_PREPEND = "prepend";
 	public static final int DEFAULT_VELOCITY = 12;
-	public static final int CRASH_VELOCITY = 15;
+	/** The crash is written this much above the velocity asked for (at most 15): at the default velocity as loud as it can be. */
+	public static final int CRASH_LIFT = 3;
 	public static final int PAD_LEN = 6;
 	/** Room after the passage inside the lead-in (one quarter). */
 	public static final int LEAD_IN_GAP = 96;
@@ -62,11 +67,14 @@ public final class Finalize {
 	public record Options(boolean signature, boolean endPadding, int velocity, String onExistingTuning, boolean dryRun,
 			String rank, String songRule) {}
 
-	/** One track's signature result. status: added | skipped. */
+	/**
+	 * One track's signature result. status: added | already_present | skipped. velocities: as written, note by
+	 * note; requestedVelocity: the argument they come from; velocityNote: said when score_audit will warn about them.
+	 */
 	public record SignatureTrack(int track, String name, int program, String instrument, String kind, String status,
 			String slot, List<String> sounding, List<Integer> written, String timbre, Double targetPitch,
 			String targetSource, Integer charsAdded, String reason, Map<String, Object> detail, List<Integer> velocities,
-			String velocityRule, Integer velocityOffset) {}
+			String velocityRule, Integer velocityOffset, Integer requestedVelocity, String velocityNote) {}
 
 	/**
 	 * Signature section. status: added (every eligible track), partial (some tracks skipped), skipped (nothing added,
@@ -212,8 +220,10 @@ public final class Finalize {
 			}
 		}
 
+		List<OpeningCues.Cue> misfits = OpeningCues.misfits(p);
 		Signature sig = o.signature() ? signature(c, onTuning, evalBefore, warnings) : disabledSignature();
 		Padding pad = o.endPadding() ? padding(c) : new Padding("disabled", null, null, List.of());
+		misfits.forEach(x -> warnings.add(x.warning(p, sig.shiftTicks() == null ? 0 : sig.shiftTicks())));
 
 		List<int[]> charsAfter = c.allChars();
 		List<CharLimits.Evaluation> evalAfter = c.allEvals();
@@ -420,7 +430,7 @@ public final class Finalize {
 				}
 				if (with.contains(t)) {
 					tracks.add(new SignatureTrack(t, tr.getTrackName(), tr.getProgram(), inst == null ? null : inst.name(), kind,
-							"already_present", slot, null, null, null, null, null, null, null, null, null, null, null));
+							"already_present", slot, null, null, null, null, null, null, null, null, null, null, null, null, null));
 				} else {
 					missing.add(t + "(" + tr.getTrackName() + ")");
 					tracks.add(skip(t, tr.getTrackName(), tr.getProgram(), inst == null ? null : inst.name(), kind,
@@ -603,6 +613,11 @@ public final class Finalize {
 				&& (pitches[3] == b + 17 || pitches[3] == b + 5);
 	}
 
+	/** These four notes have the keys of the signature of the drum set (27); on any other instrument they are ordinary pitches. */
+	static boolean drumContour(List<MMLNoteEvent> four) {
+		return contour(four, 0, 27);
+	}
+
 	/** Track numbers that carry the opening signature of this tool. */
 	static java.util.Set<Integer> signedTracks(Project p) {
 		var l = new java.util.TreeSet<Integer>();
@@ -616,24 +631,43 @@ public final class Finalize {
 				+ "않음. 뜻한 것이 아니면 restore로 되돌리고 머리 마디를 뺀 범위에 다시 할 것";
 	}
 
+	/** The first signature of each part that its present instrument plays as one: what decides whether score_finalize adds any. */
 	static List<Map<String, Object>> ownSignatures(Project p) {
+		return signatures(p, false);
+	}
+
+	/** anyInstrument: a part without one of its own instrument has the first that some other instrument would play as one. */
+	static List<Map<String, Object>> signatures(Project p, boolean anyInstrument) {
 		var matches = new ArrayList<Map<String, Object>>();
 		var map = p.measureMap();
 		for (int t = 1; t <= p.trackCount(); t++) {
 			for (Part pt : Part.values()) {
-				var notes = p.trackRef(t).getMMLEventAtIndex(pt.index()).getMMLNoteEventList();
-				for (int i = 0; i + 3 < notes.size(); i++) {
-					var n = notes.get(i);
-					if (i > 0 && n.getTickOffset() >= map.measureStart(17)) break;
-					if (openingSignature(notes, i, map) > 0 && contour(notes, i, p.soundingProgram(t, pt))) {
-						matches.add(details("track", t, "slot", pt.key(), "measure", map.measureOf(n.getTickOffset()),
-								"unit_ticks", n.getTick()));
-						break;
-					}
+				List<Integer> at = signaturesAt(p, t, pt, false);
+				if (at.isEmpty() && anyInstrument) {
+					at = signaturesAt(p, t, pt, true);
+				}
+				if (!at.isEmpty()) {
+					var n = p.trackRef(t).getMMLEventAtIndex(pt.index()).getMMLNoteEventList().get(at.get(0));
+					matches.add(details("track", t, "slot", pt.key(), "measure", map.measureOf(n.getTickOffset()), "unit_ticks", n.getTick()));
 				}
 			}
 		}
 		return matches;
+	}
+
+	/** Index of the first note of every signature in the opening of this part. anyInstrument: those that some other instrument would play as one count too. */
+	static List<Integer> signaturesAt(Project p, int track, Part part, boolean anyInstrument) {
+		var l = new ArrayList<Integer>();
+		var map = p.measureMap();
+		var notes = p.trackRef(track).getMMLEventAtIndex(part.index()).getMMLNoteEventList();
+		for (int i = 0; i + 3 < notes.size() && (i == 0 || notes.get(i).getTickOffset() < map.measureStart(17)); i++) {
+			int at = i;
+			if (openingSignature(notes, i, map) > 0 && (contour(notes, i, p.soundingProgram(track, part))
+					|| anyInstrument && SoundingPitch.programs().stream().anyMatch(x -> contour(notes, at, x)))) {
+				l.add(i);
+			}
+		}
+		return l;
 	}
 
 	/** MabiIcco tuning notes (tie chains of 4 or more equal notes) starting at tick 0. */
@@ -743,6 +777,59 @@ public final class Finalize {
 		return lo == null ? null : (lo + hi) / 2.0;
 	}
 
+	/**
+	 * The signature for one instrument: written pitches, what they sound and their velocities. An instrument that cannot
+	 * play it has no written pitches but a reason.
+	 */
+	record Cue(int[] written, List<String> sounding, String timbre, Double target, String targetSource, int[] velocities,
+			String velocityRule, Integer velocityOffset, String reason, String velocityNote) {
+		private static Cue none(String reason) {
+			return new Cue(null, List.of(), null, null, null, new int[4], null, null, reason, null);
+		}
+	}
+
+	static Cue cue(InstrumentTable table, int prog, int velocity) {
+		// per-program offset from signature_home.properties (velocity_offset.<program>), after the scale conversion
+		Integer offset = SignatureHome.velocityOffset(prog);
+		if (prog == 27) {
+			int[] k = drumKeys();
+			int v = clamp(velocity + (offset == null ? 0 : offset));
+			return new Cue(new int[] { k[0], k[0], k[0], k[1] }, List.of("snare", "snare", "snare", "crash"), null, null, null,
+					new int[] { v, v, v, clamp(velocity + CRASH_LIFT) }, "x8", offset, null, null);
+		}
+		if (!SoundingPitch.rule(prog).kind().pitched()) {
+			return Cue.none("음높이를 고를 수 없는 악기(" + SoundingPitch.summary(prog) + ")라 시그니처를 넣지 않음");
+		}
+		InstrumentTable.Instrument inst = table.get(prog);
+		Double home = SignatureHome.of(prog);
+		Double target = home != null ? home : producibleMiddle(inst, prog);
+		Passage ps = target == null ? null : choosePassage(inst, prog, target);
+		if (ps == null) {
+			return Cue.none("B·D·G·E를 모두 낼 수 있는 옥타브가 없음");
+		}
+		// same MIDI velocity as `velocity` on an ordinary (x8) instrument: e.g. xylophone 77 (x11) v12 → v9
+		String rule = inst == null ? null : InstrumentTable.velocityRule(inst.type());
+		int v = scaledVelocity(rule, velocity);
+		v = offset == null ? v : clamp(v + offset);
+		return new Cue(ps.written(), java.util.Arrays.stream(ps.sounding()).mapToObj(NoteSpec::pitchName).toList(),
+				SoundingPitch.rule(prog).kind() == SoundingPitch.Kind.REGIONS ? ps.timbre() : null, target, home != null ? "home_table" : "range_middle",
+				new int[] { v, v, v, v }, rule, offset, null, velocityNote(prog, v));
+	}
+
+	/** A quiet signature is the arranger's choice; only that score_audit will name it should not come as a surprise. */
+	private static String velocityNote(int prog, int v) {
+		Integer floor = ScoreAudit.floor(prog);
+		return floor == null || v >= floor ? null : "v" + v + "는 score_audit velocity_floor의 하한 v" + floor + "보다 작아 경고가 나옴(적은 그대로 둠)";
+	}
+
+	private static List<Integer> ints(int[] a) {
+		return java.util.Arrays.stream(a).boxed().toList();
+	}
+
+	private static int clamp(int velocity) {
+		return Math.max(1, Math.min(15, velocity));
+	}
+
 	private static SignatureTrack placeSignature(Ctx c, int t, int u, CharLimits.Evaluation base) {
 		Project p = c.p;
 		MMLTrack tr = c.track(t);
@@ -757,62 +844,10 @@ public final class Finalize {
 		if (slots.isEmpty()) {
 			return skip(t, name, program, instName, kind, "이 악기는 쓸 수 있는 칸이 없음", null);
 		}
-		int[] written;
-		List<String> soundingNames = new ArrayList<>();
-		String timbre = null;
-		Double target = null;
-		String targetSource = null;
-		int[] vels = { c.velocity, c.velocity, c.velocity, c.velocity };
-		String velRule = "x8";
-		// per-program offset from signature_home.properties (velocity_offset.<program>), after the scale conversion
-		Integer velOffset = SignatureHome.velocityOffset(program);
-		if (velOffset != null) {
-			for (int i = 0; i < 3; i++) {
-				vels[i] = Math.max(1, Math.min(15, vels[i] + velOffset));
-			}
-			if (program != 27) {
-				vels[3] = vels[0];
-			}
+		Cue cue = cue(c.table, p.soundingProgram(t, slots.get(0)), c.velocity);
+		if (cue.written() == null) {
+			return skip(t, name, program, instName, kind, cue.reason(), null);
 		}
-		if (drums) {
-			int[] k = drumKeys();
-			written = new int[] { k[0], k[0], k[0], k[1] };
-			vels[3] = CRASH_VELOCITY;
-			soundingNames = List.of("snare", "snare", "snare", "crash");
-		} else {
-			int prog = p.soundingProgram(t, slots.get(0));
-			InstrumentTable.Instrument pi = c.table.get(prog);
-			// same MIDI velocity as `velocity` on an ordinary (x8) instrument: e.g. xylophone 77 (x11) v12 → v9
-			velRule = pi == null ? null : InstrumentTable.velocityRule(pi.type());
-			int v = scaledVelocity(velRule, c.velocity);
-			if (velOffset != null) {
-				v = Math.max(1, Math.min(15, v + velOffset));
-			}
-			vels = new int[] { v, v, v, v };
-			if (!SoundingPitch.rule(prog).kind().pitched()) {
-				return skip(t, name, program, instName, kind,
-						"음높이를 고를 수 없는 악기(" + SoundingPitch.summary(prog) + ")라 시그니처를 넣지 않음", null);
-			}
-			Double home = SignatureHome.of(prog);
-			if (home != null) {
-				target = home;
-				targetSource = "home_table";
-			} else {
-				target = producibleMiddle(pi, prog);
-				targetSource = "range_middle";
-			}
-			Passage ps = target == null ? null : choosePassage(pi, prog, target);
-			if (ps == null) {
-				return skip(t, name, program, instName, kind, "B·D·G·E를 모두 낼 수 있는 옥타브가 없음", null);
-			}
-			written = ps.written();
-			timbre = SoundingPitch.rule(prog).kind() == SoundingPitch.Kind.REGIONS ? ps.timbre() : null;
-			for (int s : ps.sounding()) {
-				soundingNames.add(NoteSpec.pitchName(s));
-			}
-		}
-		int[] fw = written;
-		int[] fv = vels;
 		Map<String, Object> tried = new LinkedHashMap<>();
 		for (Part slot : slots) {
 			if (base.parts().get(slot.key()).overBy() > 0) {
@@ -825,7 +860,7 @@ public final class Finalize {
 				p.mutate(() -> {
 					MMLEventList el = c.track(t).getMMLEventAtIndex(slot.index());
 					for (int i = 0; i < 4; i++) {
-						el.addMMLNoteEvent(new MMLNoteEvent(fw[i] - 12, i == 3 ? 5 * u : u, i * u, fv[i]));
+						el.addMMLNoteEvent(new MMLNoteEvent(cue.written()[i] - 12, i == 3 ? 5 * u : u, i * u, cue.velocities()[i]));
 					}
 				});
 			} catch (EngineException e) {
@@ -836,20 +871,17 @@ public final class Finalize {
 			Map<String, Integer> over = increasedOverflow(ev, base);
 			if (over.isEmpty()) {
 				int[] ca = TrackCopy.mmlChars(c.track(t));
-				List<Integer> wl = new ArrayList<>();
-				for (int w : fw) {
-					wl.add(w);
-				}
-				return new SignatureTrack(t, name, program, instName, kind, "added", slot.key(), List.copyOf(soundingNames),
-						wl, timbre, target, targetSource, ca[slot.index()] - cb[slot.index()], null,
-						tried.isEmpty() ? null : details("tried", tried), List.of(vels[0], vels[1], vels[2], vels[3]), velRule, velOffset);
+				return new SignatureTrack(t, name, program, instName, kind, "added", slot.key(), cue.sounding(),
+						ints(cue.written()), cue.timbre(), cue.target(), cue.targetSource(), ca[slot.index()] - cb[slot.index()], null,
+						tried.isEmpty() ? null : details("tried", tried), ints(cue.velocities()), cue.velocityRule(), cue.velocityOffset(),
+						c.velocity, cue.velocityNote());
 			}
 			tried.put(slot.key(), overReason(slot, over, ev));
 			p.restoreState(before);
 		}
 		StringBuilder why = new StringBuilder("어느 칸에도 자리가 없음 — ");
 		why.append(String.join("; ", tried.values().stream().map(String::valueOf).toList()));
-		return skip(t, name, program, instName, kind, why.toString(), details("tried", tried, "sounding", soundingNames));
+		return skip(t, name, program, instName, kind, why.toString(), details("tried", tried, "sounding", cue.sounding()));
 	}
 
 	/**
@@ -874,7 +906,7 @@ public final class Finalize {
 	private static SignatureTrack skip(int t, String name, int program, String inst, String kind, String reason,
 			Map<String, Object> detail) {
 		return new SignatureTrack(t, name, program, inst, kind, "skipped", null, null, null, null, null, null, null, reason,
-				detail, null, null, null);
+				detail, null, null, null, null, null);
 	}
 
 	// ======================================================================

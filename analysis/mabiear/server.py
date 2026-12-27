@@ -10,6 +10,7 @@ import time
 _T0 = time.perf_counter()
 
 import argparse  # noqa: E402
+import functools  # noqa: E402
 import types  # noqa: E402
 import typing  # noqa: E402
 import json  # noqa: E402
@@ -26,7 +27,7 @@ from . import io  # noqa: E402
 from .io import EarError, r  # noqa: E402
 
 log = logging.getLogger("mabiear")
-_tool_lock = threading.Lock()  # 도구는 한 번에 하나씩(단일 스레드 처리)
+_tool_lock = threading.Lock()  # 도구는 한 번에 하나씩(단일 스레드 처리). 순서는 EarServer.call_tool 이 정한다
 
 SERVER_NAME = "mabi-ear"
 
@@ -105,9 +106,33 @@ def _stereo(res: dict, *signals: dict) -> str:
 
 
 def _doc(schema: str, tool: str, inputs: dict, body: dict, summary_text: str) -> dict:
+    hurt, said = _damage(paths=True)
     return {"schema": schema, "tool": tool, "engine": f"mabi-ear {__version__}", "created_at": _now(),
             "caution": "유사도는 '원곡과 닮았나'이고 '좋게 들리나'가 아니다.",
-            "inputs": inputs, "summary_text": summary_text, **body}
+            "inputs": inputs, "summary_text": summary_text + said, **hurt, **body}
+
+
+def _damage(paths: bool = False) -> tuple[dict, str]:
+    """The ``damaged`` entry of a result (``io.damaged_files``) and its line for the reply: where the files read so far hold samples
+    that are no numbers. Both empty when there are none."""
+    from .stereo import damage_text
+
+    hurt = io.damaged_files(paths)
+    return ({"damaged": hurt}, f"\n경고: {damage_text(hurt)}") if hurt else ({}, "")
+
+
+def _reads_audio(fn):
+    """For every tool that opens recordings: such samples do not count as sound (io.silence_damage), and the reply says where, as the
+    file that ``_doc`` writes does."""
+    @functools.wraps(fn)
+    def call(*args, **kwargs):
+        with io.files_noted():
+            out = fn(*args, **kwargs)
+            hurt, said = _damage()
+        out["summary_text"] += said
+        out["summary" if "summary" in out else "result"].update(hurt)
+        return out
+    return call
 
 
 def _bool(v: Any, arg: str) -> bool:
@@ -119,7 +144,10 @@ def _bool(v: Any, arg: str) -> bool:
 def _num(v: Any, arg: str, lo: float | None = None, hi: float | None = None) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise EarError("BAD_ARGUMENT", f"'{arg}'는 숫자여야 합니다.", {arg: v})
-    v = float(v)
+    try:
+        v = float(v)
+    except OverflowError:                                    # a whole number beyond every float
+        v = float("inf") if v > 0 else float("-inf")
     if v != v or v in (float("inf"), float("-inf")):
         raise EarError("BAD_ARGUMENT", f"'{arg}'는 유한한 숫자여야 합니다(NaN·무한대 안 됨).", {arg: str(v)})
     if (lo is not None and v < lo) or (hi is not None and v > hi):
@@ -135,6 +163,7 @@ def _int(v: Any, arg: str, lo: int, hi: int) -> int:
 
 # ---------------------------------------------------------------- 도구 구현(동기)
 
+@_reads_audio
 def tool_audio_info(path, save=False, out_dir=None, name=None, overwrite=False) -> dict:
     p = io.input_file(path, "path")
     save, overwrite = _bool(save, "save"), _bool(overwrite, "overwrite")
@@ -156,34 +185,40 @@ RATIO_SOURCES = {"own": "", "global": "(전역 비율)", "shared": "(구간들�
                  "neighbours": "(앞뒤 구간 사이의 비율)"}
 
 
+@_reads_audio
 def tool_align(render_wav, render_meta, original_audio, search_sec=None, mapping="auto",
                out_dir=None, name=None, overwrite=False, tempo_ratio_range=(0.9, 1.1),
                auto_median_beats=0.5, auto_max_beats=1.0, segments=None, offset_sec=None, first_downbeat_sec=None,
-               measure_offset=None, tempo_ratio=None, orig_bpm=None, detail=True) -> dict:
+               measure_offset=None, tempo_ratio=None, orig_bpm=None, detail=True, keep_lead_in=False) -> dict:
     """detail: the measure table in the summary as well. The registered tool passes False unless asked."""
-    from .align import MAPPINGS, SCHEMA, bars_text, parse_fixed, parse_ratio_range, run_align, sec_text
+    from .align import MAPPINGS, ONLY_THE_SIGNATURE, SCHEMA, bars_text, parse_fixed, parse_ratio_range, run_align, sec_text
+    from .stems import TIME_LIMIT_SEC, outside_text
+    from .stereo import align_spans, between_spans
 
     rw = io.input_file(render_wav, "render_wav")
     rm = io.input_file(render_meta, "render_meta")
     oa = io.input_file(original_audio, "original_audio")
-    overwrite, detail = _bool(overwrite, "overwrite"), _bool(detail, "detail")
+    overwrite, detail, keep = _bool(overwrite, "overwrite"), _bool(detail, "detail"), _bool(keep_lead_in, "keep_lead_in")
     if mapping not in MAPPINGS:
         raise EarError("BAD_ARGUMENT", "'mapping'은 'auto', 'path', 'linear' 중 하나입니다.", {"mapping": mapping})
     amed = _num(auto_median_beats, "auto_median_beats", 0.0, 16.0)
     amax = _num(auto_max_beats, "auto_max_beats", 0.0, 16.0)
     rng = parse_ratio_range(None if tempo_ratio_range is None else
                             (list(tempo_ratio_range) if isinstance(tempo_ratio_range, tuple) else tempo_ratio_range))
-    offs = None if offset_sec is None else _num(offset_sec, "offset_sec", -36000.0, 36000.0)
-    fds = None if first_downbeat_sec is None else _num(first_downbeat_sec, "first_downbeat_sec", -36000.0, 36000.0)
+    offs = None if offset_sec is None else _num(offset_sec, "offset_sec", -TIME_LIMIT_SEC, TIME_LIMIT_SEC)
+    fds = None if first_downbeat_sec is None else _num(first_downbeat_sec, "first_downbeat_sec", -TIME_LIMIT_SEC, TIME_LIMIT_SEC)
     mof = None if measure_offset is None else _int(measure_offset, "measure_offset", 1, 100000)
     tr_ = None if tempo_ratio is None else _num(tempo_ratio, "tempo_ratio", 0.5, 2.0)
     obpm = None if orig_bpm is None else _num(orig_bpm, "orig_bpm", 20.0, 400.0)
     target = io.plan_output(out_dir, io.check_name(name, rw), "_align.json", overwrite, [rw, rm, oa])
     meta = io.load_meta(rm)
     fixed = parse_fixed(meta, offs, fds, mof, tr_, obpm)
-    res = run_align(rw, meta, oa, search_sec, mapping, rng, amed, amax, segments, fixed)
+    res = run_align(rw, meta, oa, search_sec, mapping, rng, amed, amax, segments, fixed, keep_lead_in=keep)
     c = res["confidence"]
-    m0, m1 = res["measures"][0], res["measures"][-1]
+    gone, out = res.get("not_placed") or {}, (res.get("outside_recording") or {}).get("measures", [])
+    ms = [m for m in res["measures"] if m["measure"] not in {*gone.get("before", ()), *gone.get("after", ())}
+          and not any(x <= m["measure"] <= y for x, y in out)] or res["measures"]
+    m0, m1 = ms[0], ms[-1]
     mode = "자유 DTW" if rng is None else f"비율 범위 {rng[0]}~{rng[1]}"
     if fixed is not None:
         fx = res["fixed"]
@@ -194,7 +229,10 @@ def tool_align(render_wav, render_meta, original_audio, search_sec=None, mapping
             f"({MAP_NAMES[used]} 지도)\n"
             f"전역 직선: 렌더 0초 = 원곡 {res['offset_sec']:.3f}초, 템포 비율 {res['tempo_ratio']:.4f}(원곡÷렌더, {mode})"
             + ("" if used == "linear" else ". 참고값이고 마디 시각은 위 지도를 따른다") + "\n"
-            + f"{res['mapping_decision']['text']}\n"
+            + f"{res['mapping_decision']['text']}\n" + (f"{gone['text']}\n" if gone else "")
+            + "".join(f"{res[k]['text']}\n" for k in ("lead_in", "extrapolated") if res.get(k))
+            + (f"keep_lead_in: true는 {ONLY_THE_SIGNATURE}\n" if keep and not res.get("lead_in") else "")
+            + (outside_text(res).lstrip("\n") + "\n" if out else "")
             + "".join(f"구간 {sec_text(sg['render_from_sec'])}~{sec_text(sg['render_to_sec'])}초: 원곡 {sg['orig_from_sec']:.2f}~"
                       f"{sg['orig_to_sec']:.2f}초, 비율 {sg['tempo_ratio']:.4f}{RATIO_SOURCES[sg['ratio_source']]}, "
                       f"신뢰도 {sg['confidence']}(warp {sg['warp_score']:.3f})\n" for sg in (res.get("segments") or []))
@@ -202,10 +240,17 @@ def tool_align(render_wav, render_meta, original_audio, search_sec=None, mapping
             f"{res['timing_sec']['total']:.1f}초 걸림")
     for w in c.get("warnings") or []:
         text += f"\n경고: {w}"
+    ms = res["measures"]
+    at = align_spans(res, [m["measure"] for m in ms])
+    # an alignment that is in doubt may have missed the right place because that place cancels: then the rest of the recording too
+    rest = [] if c["level"] == "높음" else [dict(name="original", plus=[oa], whole=between_spans(at, *res["params"]["search_sec"]), seconds=True)]
+    text += _stereo(res, dict(name="original", plus=[oa], whole=at), *rest, dict(
+        name="render", plus=[rw], whole=[(m["measure"], m["render_start_sec"], m["render_end_sec"]) for m in ms]))
     inputs = {"render_wav": str(rw), "render_meta": str(rm), "original_audio": str(oa), "search_sec": search_sec,
               "tempo_ratio_range": None if rng is None else list(rng), "mapping": mapping,
               "auto_median_beats": amed, "auto_max_beats": amax, "segments": segments, "offset_sec": offs,
-              "first_downbeat_sec": fds, "measure_offset": mof, "tempo_ratio": tr_, "orig_bpm": obpm}
+              "first_downbeat_sec": fds, "measure_offset": mof, "tempo_ratio": tr_, "orig_bpm": obpm,
+              **({"keep_lead_in": True} if keep else {})}
     io.write_json(target, _doc(SCHEMA, "align", inputs, res, text), overwrite)
     summary = {k: res[k] for k in ("offset_sec", "tempo_ratio", "first_measure_orig_sec", "fit_method", "warp_score",
                                    "ratio_at_bound", "fixed", "alternatives", "repeat_ambiguous")}
@@ -215,6 +260,11 @@ def tool_align(render_wav, render_meta, original_audio, search_sec=None, mapping
     summary["mapping_requested"] = res["mapping_requested"]
     summary["mapping_used"] = res["mapping_used"]
     summary["mapping_reason"] = res["mapping_decision"].get("mapping_reason")
+    if gone:
+        summary["not_placed"] = gone
+    summary.update({k: res[k] for k in ("lead_in", "extrapolated") if res.get(k)})
+    if out:
+        summary["outside_recording"] = res["outside_recording"]
     summary["segments"] = res["segments"]
     summary["segment_candidates"] = res["segment_candidates"]
     summary["orig_gaps"] = res["orig_gaps"]
@@ -247,11 +297,21 @@ def _doubt_lines(doubts: dict | None) -> str:
     return "".join(f"\n경고: {w}" for w in (doubts or {}).get("warnings") or [])
 
 
+def _both_sides(res: dict, sel: list[dict], al: dict, rw: Path, oa: Path) -> list[tuple]:
+    """(signal, file, spans) of the recording and the render in the measures that a comparison with an alignment used."""
+    from .stereo import align_spans
+
+    used = {x["measure"] for x in res["measures"]}
+    return [("original", oa, align_spans(al, sorted(used))),
+            ("render", rw, [(m["measure"], m["start_sec"], m["end_sec"]) for m in sel if m["measure"] in used])]
+
+
+@_reads_audio
 def tool_chroma_compare(render_wav, render_meta, original_audio, align_json, from_measure=None, to_measure=None,
                         missing_hi=0.5, missing_lo=0.25, top_n=5, out_dir=None, name=None, overwrite=False) -> dict:
     from .align import align_doubts
     from .chroma import load_align, run_chroma_compare
-    from .stereo import CHROMA_RANGE, align_spans
+    from .stereo import CHROMA_RANGE
 
     rw, rm, oa, aj = _common_compare_inputs(render_wav, render_meta, original_audio, align_json)
     overwrite = _bool(overwrite, "overwrite")
@@ -268,12 +328,10 @@ def tool_chroma_compare(render_wav, render_meta, original_audio, align_json, fro
     lines = [f"{len(res['measures'])}마디 크로마 유사도 평균 {res['mean_score']:.3f}(1=같은 음 구성)",
              "가장 낮은 마디: " + ", ".join(f"{b['measure']}({b['score']:.2f})" for b in res["bottom"]),
              f"{worst['measure']}마디 빠진 음: {' '.join(worst['missing']) or '없음'}, 더한 음: {' '.join(worst['added']) or '없음'}"]
-    lines += silence_lines(res["one_sided_silence"], {"render": "렌더", "original": "원곡"})
-    used = {x["measure"] for x in res["measures"]}
-    text = "\n".join(lines) + _doubt_lines(doubts) + _stereo(
-        res, dict(name="original", plus=[oa], spans=align_spans(al, sorted(used)), lo=CHROMA_RANGE[0], hi=CHROMA_RANGE[1]),
-        dict(name="render", plus=[rw], spans=[(m["measure"], m["start_sec"], m["end_sec"]) for m in sel if m["measure"] in used],
-             lo=CHROMA_RANGE[0], hi=CHROMA_RANGE[1]))
+    warned = _stereo(res, *(dict(name=n, plus=[p], spans=at, whole=at, lo=CHROMA_RANGE[0], hi=CHROMA_RANGE[1])
+                            for n, p, at in _both_sides(res, sel, al, rw, oa)))
+    lines += silence_lines(res["one_sided_silence"], {"render": "렌더", "original": "원곡"}, stereo=res.get("stereo"))
+    text = "\n".join(lines) + _doubt_lines(doubts) + warned
     inputs = {"render_wav": str(rw), "render_meta": str(rm), "original_audio": str(oa), "align_json": str(aj),
               "from_measure": from_measure, "to_measure": to_measure}
     io.write_json(target, _doc("mabiear.chroma/1", "chroma_compare", inputs, res, text), overwrite)
@@ -282,6 +340,7 @@ def tool_chroma_compare(render_wav, render_meta, original_audio, align_json, fro
                         "one_sided_silence": res["one_sided_silence"], "alignment": doubts}}
 
 
+@_reads_audio
 def tool_onset_compare(render_wav, render_meta, original_audio, align_json, from_measure=None, to_measure=None,
                        tolerance_ms=50.0, top_n=5, out_dir=None, name=None, overwrite=False) -> dict:
     from .align import align_doubts
@@ -308,6 +367,7 @@ def tool_onset_compare(render_wav, render_meta, original_audio, align_json, from
     if out["count"]:
         lines.insert(1, left_out_line(out))
     text = "\n".join(lines) + _doubt_lines(doubts)
+    text += _stereo(res, *(dict(name=n, plus=[p], whole=at) for n, p, at in _both_sides(res, sel, al, rw, oa)))
     inputs = {"render_wav": str(rw), "render_meta": str(rm), "original_audio": str(oa), "align_json": str(aj),
               "from_measure": from_measure, "to_measure": to_measure}
     io.write_json(target, _doc("mabiear.onset/1", "onset_compare", inputs, res, text), overwrite)
@@ -329,15 +389,27 @@ def _db_text(v) -> str:
     return "-" if v is None else f"{v:+.1f}dB"
 
 
-def _silent_line(silent: list[dict], limit: int = 12) -> str:
-    """세기 계산에서 빠진 무음 마디 한 줄(없으면 빈 글)."""
-    if not silent:
-        return ""
-    return (f"\n무음이라 세기 차에서 뺀 마디 {len(silent)}개: "
-            + ", ".join(f"{x['measure']}({SILENT_KO[x['silent']]})" for x in silent[:limit])
-            + (" …" if len(silent) > limit else ""))
+def _silent_line(silent: list[dict], limit: int = 12, stereo: dict | None = None) -> str:
+    """세기 계산에서 빠진 무음 마디 한 줄(없으면 빈 글). ``stereo`` 블록이 이름을 댄 마디는 무음이 아니라 좌우 상쇄이므로 따로 한 줄."""
+    from .stereo import measures_of
+
+    lost = {side: measures_of(stereo, side) for side in ("original", "render")}
+    still, gone = [], []
+    for x in silent:
+        sides = ("original", "render") if x["silent"] == "both" else (x["silent"],)
+        got = [side for side in sides if x["measure"] in lost[side]]
+        if got:
+            what = "둘 다" if len(got) == 2 else SILENT_KO[got[0]].split()[0]
+            gone.append(f"{x['measure']}({what}" + "".join(f"; {SILENT_KO[side].replace(' ', '는 ' if side == 'render' else '은 ')}"
+                                                           for side in sides if side not in got) + ")")
+        else:
+            still.append(f"{x['measure']}({SILENT_KO[x['silent']]})")
+    return "".join(f"\n{head} {len(xs)}개{note}: " + ", ".join(xs[:limit]) + (" …" if len(xs) > limit else "") for head, note, xs in (
+        ("무음이라 세기 차에서 뺀 마디", "", still),
+        ("좌우 상쇄로 무음처럼 읽혀 세기 차에서 뺀 마디", "(왼쪽과 오른쪽에는 소리가 있다)", gone)) if xs)
 
 
+@_reads_audio
 def tool_richness_compare(render_wav, render_meta, original_audio, align_json, from_measure=None, to_measure=None,
                           name=None, out_dir=None, overwrite=False, top_n=3, low_hz=250.0, high_hz=2000.0) -> dict:
     from .align import align_doubts
@@ -360,21 +432,23 @@ def tool_richness_compare(render_wav, render_meta, original_audio, align_json, f
     sm = res["summary"]
     mr, tr = sm["mean_onset_ratio"], sm["total_onset_ratio"]
     rel = sm["band_db_rel_mean"]
+    warned = _stereo(res, *(dict(name=n, plus=[p], whole=at) for n, p, at in _both_sides(res, sel, al, rw, oa)))
     lines = [f"{sm['measures']}마디 음 시작 수 렌더/원곡 마디 평균 {_ratio_text(mr)}"
              f"(합 {sm['render_onsets']}/{sm['orig_onsets']}개 = {_ratio_text(tr)})",
              f"대역 세기 차(렌더−원곡, 전체 세기 차 {_db_text(sm['level_offset_db'])}를 뺀 값): "
              f"저(<{lo:g}Hz) {_db_text(rel['low'])}, 중 {_db_text(rel['mid'])}, 고(≥{hi:g}Hz) {_db_text(rel['high'])}"
-             + _silent_line(sm["silent_measures"]),
+             + _silent_line(sm["silent_measures"], stereo=res.get("stereo")),
              "가장 빈 마디: " + ", ".join(
                  f"{x['measure']}({_ratio_text(x['onset_ratio'])}, {x['render_onsets']}/{x['orig_onsets']}개)"
                  for x in res["emptiest"])]
-    text = "\n".join(lines) + _doubt_lines(doubts)
+    text = "\n".join(lines) + _doubt_lines(doubts) + warned
     inputs = {"render_wav": str(rw), "render_meta": str(rm), "original_audio": str(oa), "align_json": str(aj),
               "from_measure": from_measure, "to_measure": to_measure, "low_hz": lo, "high_hz": hi}
     io.write_json(target, _doc("mabiear.richness/1", "richness_compare", inputs, res, text), overwrite)
     return {"out_path": str(target), "summary_text": text, "summary": {**sm, "alignment": doubts}}
 
 
+@_reads_audio
 def tool_balance(render_meta, mix_wav=None, from_measure=None, to_measure=None, buried_db=12.0, silence_db=-60.0,
                  low_hz=200.0, low_min_db=-40.0, low_rel_db=6.0, out_dir=None, name=None, overwrite=False,
                  buried_mode="relative", buried_margin_db=12.0, low_min_parts=3,
@@ -446,6 +520,7 @@ def tool_balance(render_meta, mix_wav=None, from_measure=None, to_measure=None, 
                                         if lm else None)}}
 
 
+@_reads_audio
 def tool_loudness_compare(pairs, render_meta, align_json, ours_mix=None, original_mix=None, sections=None,
                           from_measure=None, to_measure=None, window_measures=None, threshold_lu=6.0,
                           silent_below_lu=-30.0, top_n=8, out_dir=None, name=None, overwrite=False) -> dict:
@@ -521,19 +596,26 @@ def ab_label(a: int, b: int | None, offset: int) -> str:
     return f"{a}마디" if not offset or b is None else f"{a}마디(B {b}마디)"
 
 
-def silence_lines(rows: list[dict], names: dict[str, str], offset: int = 0) -> list[str]:
+def silence_lines(rows: list[dict], names: dict[str, str], offset: int = 0, stereo: dict | None = None) -> list[str]:
     """Summary lines for measures where only one side is silent (chroma.one_sided): said apart from the chroma score,
-    which rates a silent measure against noise-like sound (lost percussion) as nearly identical."""
+    which rates a silent measure against noise-like sound (lost percussion) as nearly identical. A measure that the block
+    ``stereo`` names for that side is not silent: its channels cancel, and its line says so."""
+    from .stereo import measures_of
+
     out = []
     for side, nm in names.items():
-        ms = [x for x in rows if x["silent"] == side]
-        if ms:
-            lab = [ab_label(x["measure"], x.get("b_measure"), offset) if offset else f"{x['measure']}" for x in ms]
-            out.append(f"{nm}만 무음인 마디 {len(ms)}개(크로마 점수와 따로 봄): " + ", ".join(lab[:12])
-                       + (" …" if len(lab) > 12 else ""))
+        lost = measures_of(stereo, side)                    # by the numbers of its own file
+        ms = [(x, x.get("b_measure", x["measure"]) if side == "b" else x["measure"]) for x in rows if x["silent"] == side]
+        for head, note, xs in ((f"{nm}만 무음인 마디", "", [x for x, m in ms if m not in lost]),
+                               (f"좌우 상쇄로 무음처럼 읽힌 {nm} 마디", "왼쪽과 오른쪽에는 소리가 있다, ", [x for x, m in ms if m in lost])):
+            if xs:
+                lab = [ab_label(x["measure"], x.get("b_measure"), offset) if offset else f"{x['measure']}" for x in xs]
+                out.append(f"{head} {len(xs)}개({note}크로마 점수와 따로 봄): " + ", ".join(lab[:12])
+                           + (" …" if len(lab) > 12 else ""))
     return out
 
 
+@_reads_audio
 def tool_compare_renders(a_wav, a_meta, b_wav, b_meta, from_measure=None, to_measure=None, top_n=5,
                          out_dir=None, name=None, overwrite=False, b_measure_offset=0) -> dict:
     from .chroma import run_compare_renders
@@ -559,12 +641,15 @@ def tool_compare_renders(a_wav, a_meta, b_wav, b_meta, from_measure=None, to_mea
     lines.append("가장 다른 마디: " + ", ".join(
         f"{ab_label(b['measure'], b['b_measure'], off)} {b['score']:.2f}({b['rms_diff_db']:+.1f}dB)"
         for b in res["bottom"]))
-    lines += silence_lines(res["one_sided_silence"], {"a": "A", "b": "B"}, off)
+    warned = _stereo(res, *(dict(name=n, plus=[p], whole=[(m["measure"], m["start_sec"], m["end_sec"]) for m in meta["measures"]
+                                                          if m["measure"] in used])
+                            for n, p, meta, used in (("a", aw, ma, {x["measure"] for x in rows}), ("b", bw, mb, {x["b_measure"] for x in rows}))))
+    lines += silence_lines(res["one_sided_silence"], {"a": "A", "b": "B"}, off, stereo=res.get("stereo"))
     if res["skipped_count"]:
         sk = res["skipped_measures"]
         lines.append(f"B에 짝이 없어 건너뛴 A 마디 {res['skipped_count']}개: "
                      + ", ".join(str(x) for x in sk[:10]) + (" …" if len(sk) > 10 else ""))
-    text = "\n".join(lines)
+    text = "\n".join(lines) + warned
     inputs = {"a_wav": str(aw), "a_meta": str(am), "b_wav": str(bw), "b_meta": str(bm),
               "from_measure": from_measure, "to_measure": to_measure, "b_measure_offset": off}
     io.write_json(target, _doc("mabiear.ab/1", "compare_renders", inputs, res, text), overwrite)
@@ -679,10 +764,10 @@ def _detectors(x, allowed) -> tuple:
 
 
 def _stem_common(bpm, first_downbeat_sec, time_signature, grid, measure_offset):
-    from .stems import parse_time_signature
+    from .stems import TIME_LIMIT_SEC, parse_time_signature
 
     bpm = _num(bpm, "bpm", 20.0, 400.0)
-    first = _num(first_downbeat_sec, "first_downbeat_sec", 0.0, 36000.0)
+    first = _num(first_downbeat_sec, "first_downbeat_sec", -TIME_LIMIT_SEC, TIME_LIMIT_SEC)       # before the recording by any time: see bars_outside
     num, den = parse_time_signature(time_signature)
     grid = _int(grid, "grid", 16, 32)
     if grid not in (16, 32):
@@ -695,7 +780,7 @@ DETECTOR_SIGN_KO = {
     "hats": "오픈 하이햇(길게 '츠-' 하고 울리는 소리)이 닫힌 하이햇으로 잡힌 것 같습니다: detectors ['hats']로 다시 들어 보세요.",
     "crash": "크래시가 덜 잡힌 것 같습니다: detectors ['crash']로 다시 들어 보세요.",
     "bass": "낮은 베이스의 되풀이 타격이 빠진 것 같습니다: detectors ['bass']로 다시 들어 보세요.",
-    "bass-octave": "낮은 베이스 음이 한 옥타브 높게 잡힌 것 같습니다: detectors ['bass-octave']로 다시 들어 보세요.",
+    "bass-octave": "낮은 베이스 음이 한 옥타브 어긋나게 잡힌 것 같습니다: detectors ['bass-octave']로 다시 들어 보세요.",
 }
 
 
@@ -714,7 +799,8 @@ def detector_text(info: dict | None) -> str:
             if isinstance(ch, dict):
                 what = ", ".join(f"{k} {v}" for k, v in ch.items()) or "바뀐 것 없음"
             else:
-                what = f"더한 음 {d.get('added', 0)}" if name == "bass" else f"옥타브 내린 음 {d.get('lowered', 0)}"
+                what = (f"더한 음 {d.get('added', 0)}" if name == "bass"
+                        else f"옥타브 내린 음 {d.get('lowered', 0)}, 올린 음 {d.get('raised', 0)}")
             out.append(f"검출기 {name}: {what}")
         elif d.get("sign"):
             out.append("제안: " + DETECTOR_SIGN_KO[name])
@@ -723,13 +809,15 @@ def detector_text(info: dict | None) -> str:
     return ("\n" + "\n".join(out)) if out else ""
 
 
+@_reads_audio
 def tool_stem_drum_hits(drum_stem_path, bpm, first_downbeat_sec, time_signature="4/4", grid=16, measure_offset=1,
                         sections=None, min_confidence=0.0, low_tom_layer=False, phase_search_ms=60.0,
                         out_json=None, overwrite=False, detectors=None, keep_before_start=False) -> dict:
     """keep_before_start (not an argument of the MCP tool): for a component that has its own bars before
     first_downbeat_sec (punchstrip-draft's pickup); see stems.analyse_drums."""
     from .detect import DRUM_DETECTORS
-    from .stems import SCHEMA_DRUMS, analyse_drums, check_sections
+    from .stems import SCHEMA_DRUMS, analyse_drums, check_sections, outside_text
+    from .stereo import file_spans
 
     p = io.input_file(drum_stem_path, "drum_stem_path")
     bpm, first, num, den, grid, mo = _stem_common(bpm, first_downbeat_sec, time_signature, grid, measure_offset)
@@ -754,9 +842,12 @@ def tool_stem_drum_hits(drum_stem_path, bpm, first_downbeat_sec, time_signature=
     if res["dropped"]["before_start"]:
         text += (f"\n시작({first:g}초)보다 앞선 타격 {res['dropped']['before_start']}개는 넣지 않았습니다"
                  "(dropped.before_start).")
+    text += outside_text(res["grid"])
     if tc["warning"]:
         text += "\n경고: " + tc["warning"]
     text += detector_text(res["detectors"])
+    bars = {**res["grid"], "first_downbeat_sec": first + res["grid"]["phase_sec"]}
+    text += _stereo(res, dict(name="stem", plus=[p], whole=file_spans(p, bars)))
     inputs = {"drum_stem_path": str(p), "bpm": bpm, "first_downbeat_sec": first, "time_signature": f"{num}/{den}",
               "grid": grid, "measure_offset": mo, "sections": secs, "min_confidence": mc, "low_tom_layer": ltl,
               "phase_search_ms": ph, "detectors": list(det), **({"keep_before_start": True} if kbs else {})}
@@ -770,11 +861,12 @@ def tool_stem_drum_hits(drum_stem_path, bpm, first_downbeat_sec, time_signature=
     return {"out_path": None, "summary_text": text, "result": res}
 
 
+@_reads_audio
 def tool_stem_bass_notes(bass_stem_path, bpm, first_downbeat_sec, time_signature="4/4", grid=16, measure_offset=1,
                          min_note_ticks=12, range_low=23, range_high=71, min_confidence=0.0, out_json=None,
                          overwrite=False, detectors=None) -> dict:
     from .detect import BASS_DETECTORS
-    from .stems import SCHEMA_BASS, analyse_bass
+    from .stems import SCHEMA_BASS, analyse_bass, outside_text
     from .stereo import file_spans
 
     p = io.input_file(bass_stem_path, "bass_stem_path")
@@ -793,7 +885,7 @@ def tool_stem_bass_notes(bass_stem_path, bpm, first_downbeat_sec, time_signature
     text = (f"{p.name}: 음 {c['notes']}개(옥타브 애매 {c['octave_ambiguous']}개), "
             + f"마디 근음 추정 {len(res['measure_roots'])}마디\n"
             + "처음 음: " + ", ".join(f"{n['pos']} {n['name']} {n['len']}t" for n in res["notes"][:8]))
-    text += detector_text(res["detectors"])
+    text += outside_text(res["grid"]) + detector_text(res["detectors"])
     text += _stereo(res, dict(name="stem", plus=[p], spans=file_spans(p, res["grid"]), lo=lo, hi=hi + 12))
     inputs = {"bass_stem_path": str(p), "bpm": bpm, "first_downbeat_sec": first, "time_signature": f"{num}/{den}",
               "grid": grid, "measure_offset": mo, "min_note_ticks": mnt, "range_low": lo, "range_high": hi,
@@ -808,12 +900,13 @@ def tool_stem_bass_notes(bass_stem_path, bpm, first_downbeat_sec, time_signature
 
 # ---------------------------------------------------------------- 전사(멜로디·화음·반복 구조)
 
+@_reads_audio
 def tool_stem_melody_notes(stem_path, bpm, first_downbeat_sec, time_signature="4/4", grid=16, range_low=45,
                            range_high=86, min_note_ticks=None, method="auto", measure_offset=1, sections=None,
                            min_confidence=0.0, merge_gap_ticks=None, out_json=None, overwrite=False, triplets=False,
                            from_sec=None, to_sec=None) -> dict:
     from .melody import SCHEMA_MELODY, analyse_melody
-    from .stems import check_sections
+    from .stems import check_sections, outside_text
     from .stereo import sung_spans
 
     METHODS = ("salience", "pyin", "auto", "ridge")
@@ -857,6 +950,7 @@ def tool_stem_melody_notes(stem_path, bpm, first_downbeat_sec, time_signature="4
             + (f"음역 {io.PITCH_NAMES[rg['low'] % 12]}{rg['low'] // 12 - 1}~{io.PITCH_NAMES[rg['high'] % 12]}"
                f"{rg['high'] // 12 - 1} (p5 {rg['p5']}, 중앙 {rg['p50']}, p95 {rg['p95']})\n" if rg else "음 없음\n")
             + "처음 음: " + ", ".join(f"{n['pos']} {n['name']} {n['length_ticks']}t" for n in res["notes"][:8]))
+    text += outside_text(res["grid"])
     text += _stereo(res, dict(name="stem", plus=[p], spans=sung_spans(p, res["grid"], res["notes"], fs, ts), lo=lo, hi=hi + 12))
     inputs = {"stem_path": str(p), "bpm": bpm, "first_downbeat_sec": first, "time_signature": f"{num}/{den}",
               "grid": grid, "range_low": lo, "range_high": hi, "min_note_ticks": mnt, "method": method,
@@ -878,9 +972,10 @@ def _not_an_input(targets, inputs) -> None:
 
 
 def _score_notes_and_map(notes_json, pitch_mode, velocities, tick_shift, from_measure, to_measure, bpm,
-                         first_downbeat_sec, time_signature, measure_offset, render_meta, align_json):
-    """Common inputs of lead_check / vocal_agreement: (notes path, notes, notes info, tick map, input paths)."""
-    from .scorenotes import build_map, check_velocities, load_notes
+                         first_downbeat_sec, time_signature, measure_offset, render_meta, align_json, keep_marked):
+    """Common inputs of lead_check / vocal_agreement: (notes path, notes, notes info, tick map, input paths). What a mark left
+    out is under "marked" of the info: see _marks."""
+    from .scorenotes import build_map, check_velocities, load_notes, marked_block, only_marked_text
 
     nj = io.input_file(notes_json, "notes_json")
     if pitch_mode not in ("sounding", "written"):
@@ -888,7 +983,9 @@ def _score_notes_and_map(notes_json, pitch_mode, velocities, tick_shift, from_me
     vel = check_velocities(velocities)
     ts = _int(tick_shift, "tick_shift", -3840, 3840)
     tmap = build_map(bpm, first_downbeat_sec, time_signature, measure_offset, render_meta, align_json)
-    notes, ninfo = load_notes(nj, "notes_json", pitch_mode, vel, ts)
+    notes, ninfo = load_notes(nj, "notes_json", pitch_mode, vel, ts, keep_marked=_bool(keep_marked, "keep_marked"),
+                              bar_of=lambda t: tmap.pos(t)[1])
+    marks = ninfo.pop("marks", [])
     for arg, v in (("from_measure", from_measure), ("to_measure", to_measure)):
         if v is not None:
             _int(v, arg, -100000, 100000)
@@ -896,11 +993,15 @@ def _score_notes_and_map(notes_json, pitch_mode, velocities, tick_shift, from_me
         lo = -10**9 if from_measure is None else from_measure
         hi = 10**9 if to_measure is None else to_measure
         notes = [n for n in notes if lo <= tmap.pos(n["tick"])[1] <= hi]
+        marks = [m for m in marks if lo <= tmap.pos(m["tick"])[1] <= hi]
         ninfo["notes_used"] = len(notes)
         ninfo["measure_range"] = [from_measure, to_measure]
         if not notes:
-            raise EarError("BAD_ARGUMENT", "고른 마디 범위에 음이 없습니다.", {"from_measure": from_measure,
-                                                                    "to_measure": to_measure})
+            left = sum(m["role"] != "end_padding" for m in marks)
+            raise EarError("BAD_ARGUMENT", "고른 마디 범위에 음이 없습니다." + (only_marked_text(left) if left else ""),
+                           {"from_measure": from_measure, "to_measure": to_measure})
+    if block := marked_block(marks, lambda t: tmap.pos(t)[0]):
+        ninfo["marked"] = block
     # folders of original inputs are protected (render meta); analysis JSONs (notes list, align result) may sit in the
     # output folder like align_json for chroma_compare, they are never overwritten (other file names)
     paths = [io.input_file(render_meta, "render_meta")] if render_meta is not None else []
@@ -915,26 +1016,90 @@ def _map_doubts(tmap, notes: list[dict]) -> dict | None:
 
 
 def _silent_text(ninfo: dict) -> str:
-    n = ninfo["skipped"]["silent"]
-    return f"\n소리 없는 음 {n}개(v0 여백 등)는 판정하지 않고 뺌" if n else ""
+    """The lines about notes left out: those a mark names, and those without a sound that no mark names."""
+    marked = ninfo.get("marked")
+    n = ninfo["skipped"]["silent"] - (marked["left_out"].get("end_padding", {}).get("notes", 0) if marked else 0)
+    return (f"\n{marked['text']}" if marked else "") + (f"\n소리 없는 음 {n}개(v0 여백 등)는 판정하지 않고 뺌" if n else "")
 
 
+def _marks(ninfo: dict) -> dict:
+    """The entry for the result and the reply; it leaves the notes info, so that the file says it once."""
+    return {"marked": ninfo.pop("marked")} if "marked" in ninfo else {}
+
+
+def _note_support(original_audio, notes_json, source, pitch_mode, velocities, tick_shift, from_measure, to_measure, bpm,
+                  first_downbeat_sec, time_signature, measure_offset, render_meta, align_json, out_dir, name, overwrite,
+                  keep_marked) -> dict:
+    """lead_check with mode "accompaniment": per written note, whether the recording has its pitch at its attack."""
+    from .leadcheck import SOURCES
+    from .scorenotes import load_notes
+    from .stereo import damage_text
+    from .support import LIMITS, SCHEMA_SUPPORT, markdown, pick, reply_text, run_support, warnings
+
+    oa = io.input_file(original_audio, "original_audio")
+    if source not in SOURCES:
+        raise EarError("BAD_ARGUMENT", "'source'는 'mix'(전체 믹스) 또는 'stem'(그 악기의 스템)입니다.", {"source": source})
+    nj, notes, ninfo, tmap, paths = _score_notes_and_map(notes_json, pitch_mode, velocities, tick_shift, from_measure,
+                                                        to_measure, bpm, first_downbeat_sec, time_signature,
+                                                        measure_offset, render_meta, align_json, keep_marked)
+    overwrite = _bool(overwrite, "overwrite")
+    nm = io.check_name(name, nj)
+    target, md_target = (io.plan_output(out_dir, nm, k, overwrite, [oa] + paths) for k in ("_support.json", "_support.md"))
+    _not_an_input([target, md_target], [nj, align_json])
+    io.note_read(oa, io.LEFT_OUT)                           # its level is taken from the whole file, also when no note is measured
+    res = run_support(oa, notes, tmap, source, load_notes(nj, "notes_json", pitch_mode, None, tick_shift, keep_marked=True)[0])
+    doubts = _map_doubts(tmap, notes)
+    res = {**res, "warnings": [*warnings(res), *(doubts["warnings"] if doubts else [])], "alignment": doubts, "limits": LIMITS}
+    text = reply_text(res) + _silent_text(ninfo) + "".join(f"\n경고: {w}" for w in res["warnings"])
+    res |= (marked := _marks(ninfo))
+    inputs = {"original_audio": str(oa), "notes_json": str(nj), "mode": "accompaniment", "source": source, "time_map": tmap.info,
+              "time_map_kind": tmap.kind, "pitch_mode": pitch_mode, "velocities": velocities, "tick_shift": tick_shift,
+              "from_measure": from_measure, "to_measure": to_measure, "notes": ninfo, **({"keep_marked": True} if keep_marked else {})}
+    doc = _doc(SCHEMA_SUPPORT, "lead_check", inputs, res, text)
+    io.write_json(target, doc, overwrite)
+    hurt = [damage_text(doc["damaged"])] if "damaged" in doc else []
+    io.write_output(md_target, markdown({**doc, "warnings": [*doc["warnings"], *hurt]}), overwrite)
+    return {"out_path": str(target), "summary_text": text, "summary": {
+        "schema": SCHEMA_SUPPORT, "counts": res["counts"], **marked, "coverage": res["coverage"], "examples": pick(res["notes"], 2),
+        "warnings": res["warnings"], "alignment": doubts, "md_path": str(md_target), "elapsed_sec": res["timing_sec"]["total"]}}
+
+
+@_reads_audio
 def tool_lead_check(original_audio, notes_json, source="mix", bpm=None, first_downbeat_sec=None,
                     time_signature="4/4", measure_offset=None, render_meta=None, align_json=None,
                     pitch_mode="sounding", velocities=None, tick_shift=0, from_measure=None, to_measure=None,
                     side_k="auto", range_low=None, range_high=None, octave_shift=None, pyin=None, repet=False,
                     sections=None, out_dir=None, name=None, overwrite=False, transcription=None,
-                    transcription_key="auto", transcription_min_note_sec=0.12) -> dict:
-    from .leadcheck import SCHEMA_LEAD, SOURCES, markdown, run_lead_check, timing_line
+                    transcription_key="auto", transcription_min_note_sec=0.12, mode="voice", detail=None,
+                    keep_marked=False) -> dict:
+    """detail: the sections, the lists of notes and the fits in the summary as well. None = yes; the registered tool passes
+    False unless asked."""
+    from .leadcheck import SCHEMA_LEAD, SOURCES, markdown, run_lead_check, short_summary, timing_line
     from .stems import check_sections
     from .stereo import score_spans
+    from .support import MODES
 
+    if mode not in MODES:
+        raise EarError("BAD_ARGUMENT", "'mode'는 'voice'(노래·리드 한 줄) 또는 'accompaniment'(화음·반주의 음마다)입니다.", {"mode": mode})
+    if mode == "accompaniment":
+        given = {"side_k": side_k != "auto", "range_low": range_low is not None, "range_high": range_high is not None,
+                 "octave_shift": octave_shift is not None, "pyin": pyin is not None, "repet": repet is not False,
+                 "sections": sections is not None, "transcription": transcription is not None,
+                 "transcription_key": transcription_key != "auto", "transcription_min_note_sec": transcription_min_note_sec != 0.12,
+                 "detail": detail not in (None, False)}
+        if any(given.values()):
+            unused = [k for k, v in given.items() if v]
+            raise EarError("BAD_ARGUMENT", f"mode 'accompaniment'에는 쓰지 않는 인자입니다: {', '.join(unused)}. 이 인자를 빼고 부릅니다.",
+                           {"mode": mode, "not_used_in_this_mode": unused})
+        return _note_support(original_audio, notes_json, source, pitch_mode, velocities, tick_shift, from_measure, to_measure, bpm,
+                             first_downbeat_sec, time_signature, measure_offset, render_meta, align_json, out_dir, name, overwrite,
+                             keep_marked)
     oa = io.input_file(original_audio, "original_audio")
     if source not in SOURCES:
         raise EarError("BAD_ARGUMENT", "'source'는 'mix'(전체 믹스) 또는 'stem'(노래·리드 스템)입니다.", {"source": source})
     nj, notes, ninfo, tmap, paths = _score_notes_and_map(notes_json, pitch_mode, velocities, tick_shift, from_measure,
                                                         to_measure, bpm, first_downbeat_sec, time_signature,
-                                                        measure_offset, render_meta, align_json)
+                                                        measure_offset, render_meta, align_json, keep_marked)
     if side_k != "auto":
         side_k = _num(side_k, "side_k", 0.0, 2.0)
     lo = None if range_low is None else _int(range_low, "range_low", 24, 100)
@@ -947,7 +1112,7 @@ def tool_lead_check(original_audio, notes_json, source="mix", bpm=None, first_do
     use_pyin = (source == "stem") if pyin is None else _bool(pyin, "pyin")
     rep = _bool(repet, "repet")
     secs = check_sections(sections)
-    overwrite = _bool(overwrite, "overwrite")
+    overwrite, detail = _bool(overwrite, "overwrite"), detail is None or _bool(detail, "detail")
     nm = io.check_name(name, nj)
     target = io.plan_output(out_dir, nm, "_leadcheck.json", overwrite, [oa] + paths)
     md_target = io.plan_output(out_dir, nm, "_leadcheck.md", overwrite, [oa] + paths)
@@ -991,37 +1156,39 @@ def tool_lead_check(original_audio, notes_json, source="mix", bpm=None, first_do
             + "".join(f"\n경고: {w}" for w in res["warnings"]))
     text += _stereo(res, dict(name="original", plus=[oa], spans=score_spans(tmap, res["notes"]), lo=an["range_low"],
                               hi=min(108, an["range_high"] + 12), side_k=an["side_k"], front=an["mode_used"] == "mix"))
+    res |= (marked := _marks(ninfo))
     inputs = {"original_audio": str(oa), "notes_json": str(nj), "source": source, "time_map": tmap.info,
               "time_map_kind": tmap.kind, "pitch_mode": pitch_mode, "velocities": velocities,
               "tick_shift": tick_shift, "from_measure": from_measure, "to_measure": to_measure, "side_k": side_k,
               "range_low": lo, "range_high": hi, "octave_shift": osh, "pyin": use_pyin, "repet": rep,
               "sections": secs, "notes": ninfo, "transcription": transcription,
-              "transcription_key": transcription_key if transcription is not None else None}
+              "transcription_key": transcription_key if transcription is not None else None, **({"keep_marked": True} if keep_marked else {})}
     doc = _doc(SCHEMA_LEAD, "lead_check", inputs, res, text)
     io.write_json(target, doc, overwrite)
     io.write_output(md_target, markdown(doc), overwrite)
-    summary = {"counts": c, "timing": res["summary"]["timing"], "transcription": res["summary"]["transcription"], "warnings": res["warnings"], "sections": res["summary"]["sections"], "wrong": res["wrong"],
+    summary = {"counts": c, **marked, "timing": res["summary"]["timing"], "transcription": res["summary"]["transcription"], "warnings": res["warnings"], "sections": res["summary"]["sections"], "wrong": res["wrong"],
                "uncertain": res["uncertain"][:40], "analysis": {k: an[k] for k in (
                    "mode_used", "side_k", "side_k_fit_scores", "octave_shift", "tuning_cents", "voiced_pct", "pyin",
                    "time_offset")},
                "alignment": doubts, "md_path": str(md_target), "elapsed_sec": res["timing_sec"]["total"]}
-    return {"out_path": str(target), "summary_text": text, "summary": summary}
+    return {"out_path": str(target), "summary_text": text, "summary": summary if detail else short_summary(summary, res["doubtful"])}
 
 
 def tool_vocal_agreement(transcription_path, notes_json, bpm=None, first_downbeat_sec=None, time_signature="4/4",
                          measure_offset=None, render_meta=None, align_json=None, pitch_mode="sounding",
                          velocities=None, tick_shift=0, from_measure=None, to_measure=None, sections=None,
                          key="auto", min_note_sec=0.12, slide_cents=40.0, head_sec=1.0, onset_tolerance_ticks=24,
-                         exclude_measures=None, out_dir=None, name=None, overwrite=False) -> dict:
-    from .leadcheck import auto_sections
-    from .scorenotes import estimate_key, key_profile_pcs
+                         exclude_measures=None, out_dir=None, name=None, overwrite=False,
+                         keep_marked=False) -> dict:
+    from .leadcheck import auto_sections, outside_notes_text
+    from .scorenotes import estimate_key, key_profile_pcs, load_notes
     from .stems import check_sections
-    from .vocal import SCHEMA_VOCAL, load_transcription, markdown, run_vocal_agreement
+    from .vocal import SCHEMA_VOCAL, check_inside, load_transcription, markdown, remarks, run_vocal_agreement
 
     tp = io.input_file(transcription_path, "transcription_path")
     nj, notes, ninfo, tmap, paths = _score_notes_and_map(notes_json, pitch_mode, velocities, tick_shift, from_measure,
                                                         to_measure, bpm, first_downbeat_sec, time_signature,
-                                                        measure_offset, render_meta, align_json)
+                                                        measure_offset, render_meta, align_json, keep_marked)
     mns = _num(min_note_sec, "min_note_sec", 0.0, 2.0)
     sc = _num(slide_cents, "slide_cents", 0.0, 50.0)
     hs = _num(head_sec, "head_sec", 0.05, 10.0)
@@ -1052,9 +1219,11 @@ def tool_vocal_agreement(transcription_path, notes_json, bpm=None, first_downbea
     md_target = io.plan_output(out_dir, nm, "_vocal.md", overwrite, [tp] + paths)
     _not_an_input([target, md_target], [nj, align_json])
     trans = load_transcription(tp)
+    check_inside(notes, tmap, trans, lambda: load_notes(nj, "notes_json", pitch_mode, None, tick_shift, keep_marked=keep_marked,
+                                                        bar_of=lambda t: tmap.pos(t)[1])[0])
     if not secs:
-        secs = auto_sections([{"measure": tmap.pos(n["tick"])[1]} for n in notes])
-    res = run_vocal_agreement(trans, notes, tmap, secs, kpcs, kname, mns, sc, hs, tol, excl)
+        secs = auto_sections([{"measure": tmap.pos(n["tick"])[1]} for n in notes if tmap.span(n["tick"], n["len"])[1] > 0])
+    res = run_vocal_agreement(trans, notes, tmap, secs, kpcs, kname, mns, sc, hs, tol, excl, (from_measure, to_measure))
     res["alignment"] = doubts = _map_doubts(tmap, notes)
     t = res["total"]
     text = (f"악보→녹음 {t['agree']}/{t['voice_heard']}음 같은 음이름({t['score_to_recording_pct']}%, 목소리 안 들린 음 "
@@ -1064,14 +1233,16 @@ def tool_vocal_agreement(transcription_path, notes_json, bpm=None, first_downbea
             f" (조 {kname}), 악보 옥타브 − 노래 옥타브 {t['octave_relation_score_minus_sung']}, 시작 차 중앙 "
             f"{t['onset_offset_ms_median']}ms"
             + (f"\n편곡이 쓰지 않는 원곡 부분의 노래 {t['sung_not_in_arrangement']}음은 세지 않음"
-               if t["sung_not_in_arrangement"] else "") + _silent_text(ninfo) + _doubt_lines(doubts))
+               if t["sung_not_in_arrangement"] else "") + "".join(f"\n{x}" for x in remarks(t)) + _silent_text(ninfo)
+            + (f"\n{outside_notes_text(t['outside_recording'])}" if t.get("outside_recording") else "") + _doubt_lines(doubts))
     inputs = {"transcription_path": str(tp), "notes_json": str(nj), "time_map": tmap.info, "time_map_kind": tmap.kind,
               "pitch_mode": pitch_mode, "velocities": velocities, "tick_shift": tick_shift, "key": key,
-              "sections": secs, "exclude_measures": excl, "notes": ninfo}
+              "sections": secs, "exclude_measures": excl, "notes": ninfo, **({"keep_marked": True} if keep_marked else {})}
+    res |= (marked := _marks(ninfo))
     doc = _doc(SCHEMA_VOCAL, "vocal_agreement", inputs, res, text)
     io.write_json(target, doc, overwrite)
     io.write_output(md_target, markdown(doc), overwrite)
-    summary = {"total": t, "sections": res["sections"], "score_disagreements": res["score_disagreements"][:40],
+    summary = {"total": t, **marked, "sections": res["sections"], "score_disagreements": res["score_disagreements"][:40],
                "recording_not_in_score": res["recording_not_in_score"][:40], "key": res["key"], "alignment": doubts,
                "md_path": str(md_target)}
     return {"out_path": str(target), "summary_text": text, "summary": summary}
@@ -1087,11 +1258,13 @@ def _path_list(v, arg: str, min_n: int = 1, max_n: int = 12) -> list:
     return [io.input_file(x, f"{arg}[{i}]") for i, x in enumerate(v)]
 
 
+@_reads_audio
 def tool_stem_chords(paths, bpm, first_downbeat_sec, time_signature="4/4", measure_offset=1, subtract_paths=None,
                      bass_stem_path=None, key="auto", qualities=None, voicing_range=None, voicing_size=3,
                      per_beat=True, out_json=None, overwrite=False) -> dict:
     from .chords import QUALITIES, SCHEMA_CHORDS, analyse_chords, key_name, parse_key
-    from .stereo import CHROMA_RANGE, grid_spans
+    from .stems import outside_text
+    from .stereo import CHROMA_RANGE, grid_spans, recorded_grid
 
     ps = _path_list(paths, "paths")
     subs = _path_list(subtract_paths, "subtract_paths", 0, 12)
@@ -1122,7 +1295,8 @@ def tool_stem_chords(paths, bpm, first_downbeat_sec, time_signature="4/4", measu
             f"r={res['key']['estimated_r']})"
             + (f", 베이스 근음 일치 {c['bass_agree_pct']}%" if c["bass_agree_pct"] is not None else "") + "\n" + seq
             + (" …" if len(res["measures"]) > 16 else ""))
-    bars = dict(spans=grid_spans(res["grid"], c["measures"]))
+    text += outside_text(res["grid"])
+    bars = dict(spans=grid_spans(recorded_grid(res["grid"], res["measures"][0]["measure"]), c["measures"]))
     text += _stereo(res, dict(name="harmony", plus=ps, minus=subs, lo=CHROMA_RANGE[0], hi=CHROMA_RANGE[1], **bars),
                     *([dict(name="bass", plus=[bp], lo=24, hi=72, **bars)] if bp else []))
     inputs = {"paths": [str(x) for x in ps], "subtract_paths": [str(x) for x in subs],
@@ -1138,10 +1312,12 @@ def tool_stem_chords(paths, bpm, first_downbeat_sec, time_signature="4/4", measu
     return {"out_path": None, "summary_text": text, "result": res}
 
 
+@_reads_audio
 def tool_structure_repeats(paths, bpm, first_downbeat_sec, time_signature="4/4", measure_offset=1, n_measures=None,
                            min_run_measures=4, thresholds="auto", source_measures=None, out_json=None,
                            overwrite=False) -> dict:
-    from .stereo import CHROMA_RANGE, grid_spans
+    from .stems import outside_text
+    from .stereo import CHROMA_RANGE, grid_spans, recorded_grid
     from .structure import _DRUM, SCHEMA_STRUCTURE, analyse_structure, check_thresholds
 
     ps = _path_list(paths, "paths")
@@ -1167,8 +1343,11 @@ def tool_structure_repeats(paths, bpm, first_downbeat_sec, time_signature="4/4",
             f"마디 {cv['copy_target_measures']}개({cv['copy_target_pct']}%: exact {cv['by_kind']['exact']}, harmony "
             f"{cv['by_kind']['harmony']}, transposed {cv['by_kind']['transposed']})\n" + "\n".join(lines[:24])
             + ("\n…" if len(lines) > 24 else ""))
-    text += _stereo(res, dict(name="harmony", plus=[p for p in ps if not _DRUM.search(p.name)] or ps,
-                              spans=grid_spans(res["grid"], res["grid"]["measures"]), lo=CHROMA_RANGE[0], hi=CHROMA_RANGE[1]))
+    text += outside_text(res["grid"])
+    harm = [p for p in ps if not _DRUM.search(p.name)] or ps
+    bars = grid_spans(recorded_grid(res["grid"], res["per_measure"][0]["measure"]), res["grid"]["measures"])
+    text += _stereo(res, dict(name="harmony", plus=harm, spans=bars, whole=bars, lo=CHROMA_RANGE[0], hi=CHROMA_RANGE[1]),
+                    dict(name="texture", plus=[p for p in ps if p not in harm], whole=bars))
     inputs = {"paths": [str(x) for x in ps], "bpm": bpm, "first_downbeat_sec": first, "time_signature": f"{num}/{den}",
               "measure_offset": mo, "n_measures": nm, "min_run_measures": mr,
               "thresholds": thresholds if th is not None else "auto", "source_measures": sm}
@@ -1182,8 +1361,10 @@ def tool_structure_repeats(paths, bpm, first_downbeat_sec, time_signature="4/4",
 
 # ---------------------------------------------------------------- 듣기 파일·다운비트
 
+@_reads_audio
 def tool_phone_version(wav, out=None, sample_rate=22050, peak=0.98, normalize=True, overwrite=False) -> dict:
-    from .listen import check_target, run_phone_version
+    from . import stereo
+    from .listen import check_target, phone_loss, run_phone_version
 
     src = io.input_file(wav, "wav")
     sr = _int(sample_rate, "sample_rate", 8000, 192000)
@@ -1193,22 +1374,27 @@ def tool_phone_version(wav, out=None, sample_rate=22050, peak=0.98, normalize=Tr
     if out in (None, ""):
         out = str(src.parent / "폰용" / f"{io.check_name(None, src)}_폰용.wav")
     target = check_target(out, "out", [src], overwrite)
+    lost = phone_loss(src)
     res = run_phone_version(src, target, sr, pk, nz, overwrite)
+    if lost:
+        res["stereo"] = lost
     inp = res["input"]
     text = (f"{target.name}: {res['duration_sec']:.2f}초, {sr}Hz 모노 PCM_16, peak {res['peak']:.3f}"
             f"({res['peak_dbfs']:+.2f}dBFS, 이득 {res['gain_db']:+.2f}dB), {res['size_bytes'] / 1e6:.2f}MB\n"
-            f"입력 {inp['sample_rate']}Hz {inp['channels']}채널 {inp['subtype']}, peak {inp['peak']:.3f}")
+            f"입력 {inp['sample_rate']}Hz {inp['channels']}채널 {inp['subtype']}, peak {inp['peak']:.3f}") + stereo.line(lost)
     return {"out_path": res["out_path"], "summary_text": text, "summary": res}
 
 
+@_reads_audio
 def tool_excerpt_ab(render_wav, original_audio, measures, grid=None, render_offset_sec=None, render_meta=None,
                     align_json=None, lead_in_sec=1.0, tail_sec=0.5, out_dir=None, name_prefix=None, label=None,
                     phone=True, write_b=True, overwrite=False, b_wav=None, b_meta=None, join=None, join_first=None,
-                    join_gap_sec=0.6, join_pair_gap_sec=1.2, a_label=None, b_label=None) -> dict:
+                    join_gap_sec=0.6, join_pair_gap_sec=1.2, a_label=None, b_label=None, float_wav=False) -> dict:
+    from . import stereo
     from .align import align_doubts
     from .chroma import load_align
-    from .listen import (check_labels, check_target, clock, excerpt_names, joined_name, out_dir_arg, parse_grid,
-                         parse_measures, plan_versions, plan_windows, run_excerpt_ab, side_names)
+    from .listen import (FLOAT_SUBTYPES, check_labels, check_target, clock, excerpt_names, heard_spans, joined_name, mono_loss, out_dir_arg,
+                         parse_grid, parse_measures, plan_versions, plan_windows, run_excerpt_ab, side_names)
 
     versions = b_wav not in (None, "")
     if versions == (original_audio not in (None, "")):
@@ -1225,6 +1411,8 @@ def tool_excerpt_ab(render_wav, original_audio, measures, grid=None, render_offs
     lead = _num(lead_in_sec, "lead_in_sec", 0.0, 30.0)
     tail = _num(tail_sec, "tail_sec", 0.0, 30.0)
     phone, write_b, overwrite = _bool(phone, "phone"), _bool(write_b, "write_b"), _bool(overwrite, "overwrite")
+    if _bool(float_wav, "float_wav") and phone:
+        raise EarError("BAD_ARGUMENT", "float_wav는 phone: false와 함께만 씁니다(폰용 파일은 늘 16비트입니다).", {"float_wav": True, "phone": True})
     has_align = align_json not in (None, "")
     has_meta = render_meta not in (None, "")
     if join not in (None, "", "only", "also"):
@@ -1301,14 +1489,20 @@ def tool_excerpt_ab(render_wav, original_audio, measures, grid=None, render_offs
         first = join_first or ("A" if versions else "B")
         todo = {"first": first, "gap": gap, "pair_gap": pair_gap, "target": check_target(
             str(d / joined_name(prefix, lab, first, phone, versions, labels)), "out_dir", inputs, overwrite)}
-    files, heard, joined = run_excerpt_ab(rw, oa, windows, targets, phone, overwrite, claim, todo, versions, labels)
+    side = side_names(versions, labels)
+    # what is written is mono: every phone file, and a joined one whose sides have two layouts (join_pairs)
+    folds = phone or (join and len({io.probe(p)["channels"] for p in (rw, oa)} - {1}) > 1)
+    lost = mono_loss([(f"{k} {side[k]}", p, heard_spans(windows, k)) for k, p in (("A", rw), ("B", oa))
+                      if k == "A" or write_b]) if folds else None
+    files, heard, joined = run_excerpt_ab(rw, oa, windows, targets, phone, overwrite, claim, todo, versions, labels, float_wav)
     warns += heard
     ratio = al.get("tempo_ratio") if al else None
-    fmt = "폰용 22.05kHz 모노 PCM_16 peak 0.98" if phone else "원래 형식"
+    was_float = [] if phone else [k for k, p in (("A", rw), ("B", oa)) if (k == "A" or write_b) and io.probe(p)["subtype"] in FLOAT_SUBTYPES]
+    fmt = ("폰용 22.05kHz 모노 PCM_16 peak 0.98" if phone else "원래 샘플레이트·채널, 32비트 부동소수점" if float_wav else
+           f"원래 형식, 부동소수점이던 {'·'.join(was_float)}는 16비트 PCM" if was_float else "원래 형식")
     lines = [f"{len(windows)}구간 A/B 발췌({fmt}), 앞 여유 {lead:g}초, 뒤 {tail:g}초, 렌더 시각 = {timeline}"
              + (f", 템포 비율 {ratio}" if ratio is not None else "")
              + (f", 정렬 신뢰도 {doubts['confidence']}" if doubts and doubts["confidence"] else "")]
-    side = side_names(versions, labels)
     for w in windows:
         drift = f" ({side['B']}·{side['A']} 구간 길이 차 {w['drift_sec']:+.3f}초)" if abs(w["drift_sec"]) > 0.0005 else ""
         lines.append(f"{w['from']}~{w['to']}마디: B {side['B']} {w['b_start_sec']:.3f}초부터, A {side['A']} {w['a_start_sec']:.3f}초부터, "
@@ -1331,7 +1525,7 @@ def tool_excerpt_ab(render_wav, original_audio, measures, grid=None, render_offs
             f"{Path(f['path']).name}(앞 {f['pad_start_sec']}초, 뒤 {f['pad_end_sec']}초)" for f in pads[:6]))
     for msg in warns:
         lines.append("경고: " + msg)
-    text = "\n".join(lines)
+    text = "\n".join(lines) + stereo.line(lost)
     wins = [{k: (r(v, 4) if isinstance(v, float) else v) for k, v in w.items() if k != "bars"} for w in windows]
     summary = {"out_dir": str(d), "render_timeline": timeline, "tempo_ratio": ratio, "lead_in_sec": lead,
                "tail_sec": tail, "phone": phone, "grid": g, "render_offset_sec": roff, "windows": wins,
@@ -1340,12 +1534,16 @@ def tool_excerpt_ab(render_wav, original_audio, measures, grid=None, render_offs
         summary["labels"] = {k: side[k] for k in "AB"}
     if joined:
         summary["joined"] = joined
+    if lost:
+        summary["stereo"] = lost
     return {"out_path": str(d), "summary_text": text, "summary": summary}
 
 
+@_reads_audio
 def tool_downbeat_check(audio, bpm, beats_per_measure=4, candidates=None, search=None, window_ms=60.0, band="low",
                         out_json=None, overwrite=False) -> dict:
     from .downbeat import BANDS, SCHEMA_DOWNBEAT, analyse_downbeat, check_search
+    from .stereo import between_spans
 
     p = io.input_file(audio, "audio")
     bpm = _num(bpm, "bpm", 20.0, 400.0)
@@ -1378,7 +1576,8 @@ def tool_downbeat_check(audio, bpm, beats_per_measure=4, candidates=None, search
     lines.append(f"best {b['measure1_sec']}초(share {b['share']}), 신뢰도 {res['confidence']}; 박 위상 {bph['phase_sec']}초 "
                  f"share {bph['beat_share']}, 반 박 뒤 {bph['offbeat_share']}")
     lines += res["notes"]
-    text = "\n".join(lines)
+    sec = io.probe(p)["duration_sec"]
+    text = "\n".join(lines) + _stereo(res, dict(name="input", plus=[p], whole=between_spans([], 0.0, sec), seconds=True))
     inputs = {"audio": str(p), "bpm": bpm, "beats_per_measure": bp, "candidates": cands, "search": srch,
               "window_ms": win, "band": band}
     if target is not None:
@@ -1615,10 +1814,22 @@ def lean_schema(node):
 
 
 def build_server():
+    import anyio
     from mcp.server.mcpserver import MCPServer
     from mcp_types import CallToolResult
 
+    turn = anyio.Lock()
+
     class EarServer(MCPServer):
+        async def call_tool(self, name, arguments, context=None):
+            """One call at a time, in the order received, so that calls sent together may depend on each other (``align``
+            and a call that reads its result). Each call runs on a worker thread of its own, and threads reach a lock in
+            any order; so the turn is taken here, on the event loop, before the thread is started. This lock hands over
+            first come, first served, and calls come to it in the order they were read. A call that fails or is cancelled
+            gives its turn up; one whose thread has started keeps it until the thread has ended."""
+            async with turn:
+                return await super().call_tool(name, arguments, context)
+
         async def run_stdio_async(self) -> None:
             """The framework's stdio loop, with every request read before the end of stdin answered first."""
             from mcp.server.stdio import stdio_server
@@ -1666,7 +1877,8 @@ def build_server():
                                  "노래 전사 파일(GAME CSV)과의 양방향 일치는 vocal_agreement로 본다. "
                                  "편곡 트랙이 자기 믹스 안에서 원곡 스템보다 크거나 작은 구간은 loudness_compare로 찾는다"
                                  "(차이는 들어 보고 판단할 곳). "
-                                 "공통 약속: 격자 인자는 bpm, first_downbeat_sec(measure_offset마디가 시작하는 초), 4분음표 = 96틱, 마디 "
+                                 "공통 약속: 격자 인자는 bpm, first_downbeat_sec(measure_offset마디가 시작하는 초; 녹음보다 앞이면 "
+                                 "음수이고 녹음 밖은 세지 않는다), 4분음표 = 96틱, 마디 "
                                  "범위는 끝 마디 포함. 결과 파일은 out_dir(생략 = 서버의 기본 폴더)/<name>_….json에 쓴다. 거절 코드: 입력이 없으면 "
                                  "FILE_NOT_FOUND, 못 읽으면 AUDIO_READ_FAILED, 렌더 메타가 틀리면 META_INVALID, 인자가 틀리면 "
                                  "BAD_ARGUMENT, 있는 파일은 overwrite: true 없이 EXISTS, 입력 폴더 안이나 보호 폴더는 PROTECTED_PATH, "
@@ -1675,7 +1887,7 @@ def build_server():
                                  "경로는 로컬 드라이브 절대 경로만 받는다(네트워크 경로는 NETWORK_PATH, 보호 폴더 안에는 어떤 철자로도 쓰지 않음 — PROTECTED_PATH). "
                                  "유사도는 '원곡과 닮았나'이고 '좋게 들리나'가 아니다.")
 
-    @mcp.tool(description="오디오 파일(WAV/FLAC/MP3) 길이(초)·샘플레이트·채널·peak/RMS(dBFS). 파일은 save:true일 때만 쓴다: "
+    @mcp.tool(description="오디오 파일(WAV/FLAC/MP3/OGG) 길이(초)·샘플레이트·채널·peak/RMS(dBFS). 파일은 save:true일 때만 쓴다: "
                           "<name>_info.json. "
                           + PATH_RULES)
     @_typed
@@ -1683,19 +1895,18 @@ def build_server():
                    overwrite: bool = False) -> CallToolResult:
         return _run("audio_info", lambda: tool_audio_info(path, save, out_dir, name, overwrite))
 
-    @mcp.tool(description="렌더 WAV(+메타 JSON의 마디 표)를 원곡 녹음에 크로마 DTW로 정렬. 마디·박 경계의 원곡 시각(초), 전역 직선의 절편 offset_sec과 템포 "
-                          "비율(원곡÷렌더), 신뢰도. 첫 마디의 원곡 시각은 first_measure_orig_sec(실제로 쓰는 지도). search_sec=[a,b]면 원곡 그 "
-                          "구간만. tempo_ratio_range=[최소,최대](기본 [0.9,1.1]): 그 안에서만 찾고 끝에 걸리면 경고. null이면 범위 없는 자유 DTW(고정 "
-                          "인자를 하나라도 주면 null도 기본 범위). mapping(마디·박을 옮기는 지도): 'linear' = 직선, 'path' = DTW 경로, "
-                          "'auto'(기본) = 마디·박 경계(양 끝 1초는 뺌)에서 잰 둘의 차이로 고름: 차이의 중앙값이 auto_median_beats박을 넘으면 경로. 아니면 "
-                          "1마디 폭 이동 중앙값으로 다듬은 차이를 보아, 최대가 auto_max_beats박 안이면 직선, 넘으면 넘는 곳이 2마디 이상 이어지거나 90번째 백분위가 "
-                          "0.4박을 넘을 때만 경로. 경로의 신뢰도가 낮으면 직선이고, 시작과 비율을 모두 고정하면 auto는 언제나 직선. 까닭은 mapping_reason. "
-                          "segments=[{render_from_sec, render_to_sec}, …](구간을 잘라낸 편곡용): 구간마다 원곡 전체에서 따로 찾은 직선(null "
-                          "범위·고정 인자와는 함께 못 씀). 알림: segment_candidates(다른 곳과 더 잘 맞는 마디), repeat_ambiguous(다른 위치도 비슷함, "
-                          "search_sec으로 좁힘), beat_repairs(몰린 박을 고르게 나눔). 고정 인자(일정한 템포용): offset_sec(렌더 0초 = 원곡 몇 초) "
-                          "또는 first_downbeat_sec(렌더 measure_offset마디(생략: 메타 첫 마디) 시작 = 원곡 몇 초), tempo_ratio(원곡÷렌더) "
-                          "또는 orig_bpm. 준 것은 그대로, 나머지만 찾는다. detail: true면 응답에 마디 표(앞 40마디). 출력 <name>_align.json. 맞출 "
-                          "수 없으면 ALIGN_FAILED. "
+    @mcp.tool(description="렌더 WAV(+메타 JSON)를 원곡에 크로마 DTW로 정렬. 마디·박 경계의 원곡 시각(초), 전역 직선(offset_sec, 템포 비율), 신뢰도. 렌더 첫 "
+                          "마디 시각은 first_measure_orig_sec. search_sec=[a,b]: 원곡 구간만. tempo_ratio_range=[최소,최대]: 끝에 걸리면 "
+                          "경고. null이면 자유 DTW(고정 인자를 하나라도 주면 null도 기본 범위). mapping: 'linear'(직선), 'path'(경로), 'auto' = "
+                          "경계(양 끝 1초 뺌)의 차이로 고름: 중앙값이 auto_median_beats박을 넘으면 경로. 아니면 1마디 폭 이동 중앙값으로 다듬은 최대가 "
+                          "auto_max_beats박을 넘고, 넘는 곳이 2마디 이상 이어지거나 90번째 백분위가 0.4박을 넘을 때 경로. 신뢰도가 낮으면 직선, 시작과 비율을 모두 "
+                          "고정하면 auto는 언제나 직선. 까닭: mapping_reason. segments=[{render_from_sec, render_to_sec}](잘라낸 "
+                          "편곡용): 구간마다 원곡 전체에서 찾은 직선(null 범위·고정 인자 불가). 알림: segment_candidates(다른 곳과 더 맞는 마디), "
+                          "repeat_ambiguous(다른 위치도 비슷함, search_sec으로 좁힘), beat_repairs(고르게 나눈 박). 고정 인자(일정한 템포, 나머지는 "
+                          "찾음): offset_sec(렌더 0초의 원곡 시각) 또는 first_downbeat_sec(measure_offset마디(생략: 첫 마디)의 원곡 시각), "
+                          "tempo_ratio(원곡÷렌더) 또는 orig_bpm. 시그니처 마디는 놓지 않는다: 메타 표시, 없으면 소리로 판정(linear 제외). 비교는 그 "
+                          "뒤부터(from_measure). keep_lead_in: true는 이 판정만 끈다. detail: true면 앞 40마디 표. 출력 "
+                          "<name>_align.json. 실패 ALIGN_FAILED. "
                           + PATH_RULES)
     @_typed
     def align(render_wav: str, render_meta: str, original_audio: str, search_sec: list[float] | None = None,
@@ -1704,11 +1915,12 @@ def build_server():
               auto_median_beats: float = 0.5, auto_max_beats: float = 1.0,
               segments: list[dict] | None = None, offset_sec: float | None = None,
               first_downbeat_sec: float | None = None, measure_offset: int | None = None,
-              tempo_ratio: float | None = None, orig_bpm: float | None = None, detail: bool = False) -> CallToolResult:
+              tempo_ratio: float | None = None, orig_bpm: float | None = None, detail: bool = False,
+              keep_lead_in: bool = False) -> CallToolResult:
         return _run("align", lambda: tool_align(render_wav, render_meta, original_audio, search_sec, mapping,
                                                 out_dir, name, overwrite, tempo_ratio_range, auto_median_beats,
                                                 auto_max_beats, segments, offset_sec, first_downbeat_sec,
-                                                measure_offset, tempo_ratio, orig_bpm, detail))
+                                                measure_offset, tempo_ratio, orig_bpm, detail, keep_lead_in))
 
     @mcp.tool(description="정렬 결과(align_json)로 마디·박 단위 12음 크로마 코사인 유사도를 렌더와 원곡에서 비교. 마디별 점수, 하위 마디, 빠진 "
                           "음(원곡≥missing_hi, 렌더<missing_lo)·더한 음. 출력 <name>_chroma.json. 좌우 상쇄를 찾으면 stereo로 알림(알림이 "
@@ -1846,15 +2058,16 @@ def build_server():
             low_tom_layer, phase_search_ms, out_json, overwrite, detectors))
 
     @mcp.tool(description="베이스 스템(WAV)의 음을 pyin으로 찾아(들리는 MIDI 음, range_low~range_high) MabiIcco 격자(bpm, "
-                          "first_downbeat_sec = measure_offset 마디 시작(초), grid 16|32, 4분음표 = 96틱)에 놓고 같은 음 이어짐을 합친다. "
-                          "음마다 pos·len(틱)·pitch·confidence·octave_ambiguous(옥타브 착오 가능, 까닭은 octave_reasons). "
-                          "measure_roots = 마디별 근음 추정, placements = score_put_notes 음표(pitch_mode \"sounding\"). "
-                          "min_note_ticks보다 짧은 음은 뺀다. out_json(.json)을 주면 전체를 그 파일에 쓰고 요약만 답한다. detectors(기본 끔, 준 것만 "
-                          "실행): 'bass' = pyin이 음을 못 잡는 마디(유성 비율 0.5 미만)의 빈 16분 칸에서 다시 쳐진 낮은 음(B1 이하)을 한 칸 음으로 더함, "
-                          "'bass-octave' = 그런 마디의 MIDI 35-47 음을 파형이 한 옥타브 아래를 더 뚜렷이 가리키면 내림(octave_lowered). 내리지 않고 "
-                          "의심만 적는 음: listed_12_at(한 옥타브 아래일 수 있음)·listed_19_at(19반음 아래 음의 배음일 수 있음). 바뀌거나 의심스러운 음은 "
-                          "들어서 확인. 꺼져 있어도 detectors.*.sign이 참이면 켜 볼 만한 곡. 좌우 상쇄를 찾으면 stereo로 알림(알림이 없다고 상쇄가 없는 것은 "
-                          "아님). "
+                          "first_downbeat_sec = measure_offset 마디 시작(초), grid 16|32, 4분음표 = 96틱)에 놓는다. "
+                          "min_confidence < 0.5(기본 0)면 pyin이 놓친 음도 더함(second_look, confidence 낮음). 이어진 같은 음은 "
+                          "second_look 여부가 같을 때만 합침. "
+                          "음마다 pos·len(틱)·pitch·confidence·octave_ambiguous(옥타브 의심·고침, 까닭 octave_reasons). "
+                          "measure_roots = 마디 근음 추정, placements = score_put_notes 음표(pitch_mode \"sounding\"). "
+                          "min_note_ticks 미만은 뺀다. out_json(.json)을 주면 전체는 거기, 답은 요약. detectors(준 것만 실행): "
+                          "'bass' = pyin이 놓치는 마디의 빈 16분 칸에 다시 친 B1 이하 음을 더함, "
+                          "'bass-octave' = 파형이 가리키면 옥타브 고침: 그런 마디의 35-47은 내림(octave_lowered), 47 이하는 어디서나 올림"
+                          "(octave_raised). 의심만 적음(*_suspect): listed_12_at·listed_19_at(12·19반음 아래일 수도). "
+                          "들어서 확인. detectors.*.sign이 참이면 켜 볼 곡. 좌우 상쇄는 stereo로 알림(놓칠 수 있음). "
                           + PATH_RULES)
     @_typed
     def stem_bass_notes(bass_stem_path: str, bpm: float, first_downbeat_sec: float, time_signature: str = "4/4",
@@ -1936,10 +2149,10 @@ def build_server():
                           "(1) 템포가 일정한 원곡: grid={bpm, measure1_sec, beats_per_measure 4, measure_offset 1}, "
                           "measure1_sec = 악보의 measure_offset마디가 시작하는 원곡 초(악보에만 앞 마디가 있으면 2). render_meta를 함께 주면 마디 "
                           "길이와 렌더 시각을 악보에서 읽고(bpm은 4분음표 템포, beats_per_measure 생략 가능), 없으면 모든 마디가 같은 길이고 렌더 1마디는 "
-                          "render_offset_sec(0)에 시작한다고 본다. B가 다른 자리에 더 잘 맞거나 확인하지 못하면 warnings에 적는다. (2) 템포가 흔들리는 "
+                          "render_offset_sec(0)에 시작한다고 본다. (2) 템포가 흔들리는 "
                           "원곡: align_json 하나만. segments 경계를 넘는 구간은 나눌 자리를 알려 주며 거절한다. (3) 두 판 비교: original_audio 대신 "
                           "render_meta·b_wav·b_meta(A = 고치기 전). out_dir(기본 <렌더 폴더>/변형/폰용)에 구간마다 …_A_….wav와 "
-                          "…_B_….wav(phone false면 원래 형식, write_b false면 A만). a_label·b_label = 파일 이름과 응답에 쓸 A·B "
+                          "…_B_….wav(phone false면 원래 형식, 부동소수점은 float_wav true가 아니면 16비트; write_b false면 A만). a_label·b_label = 파일 이름과 응답에 쓸 A·B "
                           "이름(ASCII). join 'only'|'also'(구간별 파일도): 구간마다 두 쪽을 세기를 맞춰 한 파일로 잇는다(name_prefix·label은 영문, "
                           "write_b false와 함께 못 씀). join_first 'A'|'B'(기본 원곡, 두 판이면 A), 무음 join_gap_sec(쪽 "
                           "사이)·join_pair_gap_sec(구간 사이). 돌려줌: 파일 목록과 시작 초, 이은 파일 안의 시각 joined.pairs. "
@@ -1952,11 +2165,11 @@ def build_server():
                    phone: bool = True, write_b: bool = True, overwrite: bool = False, b_wav: str | None = None,
                    b_meta: str | None = None, join: str | None = None, join_first: str | None = None,
                    join_gap_sec: float = 0.6, join_pair_gap_sec: float = 1.2, a_label: str | None = None,
-                   b_label: str | None = None) -> CallToolResult:
+                   b_label: str | None = None, float_wav: bool = False) -> CallToolResult:
         return _run("excerpt_ab", lambda: tool_excerpt_ab(
             render_wav, original_audio, measures, grid, render_offset_sec, render_meta, align_json, lead_in_sec,
             tail_sec, out_dir, name_prefix, label, phone, write_b, overwrite, b_wav, b_meta, join, join_first, join_gap_sec,
-            join_pair_gap_sec, a_label, b_label))
+            join_pair_gap_sec, a_label, b_label, float_wav))
 
     @mcp.tool(description="다운비트 위상 확인: 드럼 스템(또는 믹스)에서 온셋 피크를 찾아, 1마디 시작 후보(candidates = 초 목록, 또는 search={around_sec, "
                           "step 'eighth'|'sixteenth'|'beat'} = 한 마디 안의 모든 위상)마다 예측 다운비트 ±window_ms(60) 안의 강한 피크 수 "
@@ -1972,19 +2185,21 @@ def build_server():
         return _run("downbeat_check", lambda: tool_downbeat_check(audio, bpm, beats_per_measure, candidates, search,
                                                                   window_ms, band, out_json, overwrite))
 
-    @mcp.tool(description="악보 리드 음마다 원곡 대조(음 단위): 그 음이 울리는 동안 원곡에 있는 음이름을 찾아 agree / wrong(들린 음 heard_note) / "
-                          "uncertain(소리 약함·슬라이드·두 탐색이 엇갈림)으로 판정하고 확신 0~1을 단다. 옥타브는 무시(원곡 리드 = 우리 음 + octave_shift "
-                          "반음, 생략하면 자동). source 'mix'(기본) = original_audio가 전체 믹스, 스테레오면 가운데 강조 side_k('auto' 또는 "
-                          "0~2); 'stem' = 노래·리드 스템, pYIN 둘째 의견 기본 켬. 믹스의 '틀림'은 confidence 0.6 이하(의심 목록). agree는 "
-                          "음높이만: 스템이면 때가 어긋난 음에 timing.flags가 붙고, 응답과 md가 먼저 들어 볼 곳을 적는다(미끄러져 들어온 음은 맨 앞 두 곳까지만). "
-                          "판정은 음의 가운데에서. 시간 지도의 작은 오차(±120ms, 구마다 ±40ms 더)는 고쳐 time_offset_ms로 알린다. 음 목록 notes_json "
-                          "= 저장한 브리지 score_notes 응답(여러 트랙이면 그 목록; pitch_mode 'sounding' 기본, velocities "
-                          "[12]·tick_shift(틱)·from/to_measure로 고름). 시간 지도: bpm + first_downbeat_sec(+ "
-                          "time_signature, measure_offset = 그 시각(초)의 도구 마디) 또는 render_meta + align_json. "
-                          "sections=[{name, from_measure, to_measure}](없으면 8마디씩)별 개수. transcription = 노래 전사 "
+    @mcp.tool(description="악보 리드 음마다 원곡 대조: 울리는 동안 원곡에 있는 음이름을 찾아 agree / wrong(들린 음 heard_note) / "
+                          "uncertain(소리 약함·슬라이드·두 탐색 엇갈림)으로 판정(확신 0~1). mode 'accompaniment' = 화음·반주: "
+                          "음마다 그 높이의 소리가 시작에 있는지 좌우 따로 재어 supported/inconclusive/not_measured(근거일 뿐; <name>_support.json·md). "
+                          "아래는 기본 'voice'. 옥타브 무시(원곡 리드 = 우리 음 + octave_shift "
+                          "반음, 생략 = 자동). source 'mix' = 전체 믹스, 스테레오면 가운데 강조 side_k('auto'|"
+                          "0~2); 'stem' = 노래·리드 스템, pYIN 둘째 의견 켬. agree는 "
+                          "음높이만: 스템이면 때가 어긋난 음에 timing.flags가 붙고 들어 볼 곳을 적는다. "
+                          "작은 시간 오차(±120ms, 구마다 ±40ms 더)는 고침(time_offset_ms). 음 목록 notes_json "
+                          "= 저장한 브리지 score_notes 응답(여러 트랙이면 목록; pitch_mode 'sounding' 기본, velocities "
+                          "[12]·tick_shift·from/to_measure로 고름; 시그니처·조율음 뺌, keep_marked: true면 견줌). 시간 지도: bpm + first_downbeat_sec(+ "
+                          "time_signature, measure_offset = 그 시각의 도구 마디) 또는 render_meta + align_json. "
+                          "sections=[{name, from_measure, to_measure}](없으면 8마디씩)별 개수(응답에는 detail: true). transcription = 노래 전사 "
                           "파일(vocal_agreement와 같은 규칙; transcription_key 'auto'|'none'|조 이름): 전사가 악보 음을 읽는 '틀림'은 보류로, "
-                          "전사와 도구가 같은 다른 음을 듣는 '보류'는 틀림으로 바꾼다. 출력 <name>_leadcheck.json(음마다 근거 evidence)과 "
-                          "<name>_leadcheck.md(표). 좌우 상쇄를 찾으면 stereo로 알림(알림이 없다고 상쇄가 없는 것은 아님). "
+                          "전사와 도구가 같은 다른 음을 듣는 '보류'는 틀림으로. <name>_leadcheck.json·md. "
+                          "좌우 상쇄를 찾으면 stereo로 알림(없어도 상쇄가 없다는 뜻은 아님). "
                           + PATH_RULES)
     @_typed
     def lead_check(original_audio: str, notes_json: str, source: str = "mix", bpm: float | None = None,
@@ -1996,21 +2211,21 @@ def build_server():
                    pyin: bool | None = None, repet: bool = False, sections: list[dict] | None = None,
                    out_dir: str | None = None, name: str | None = None, overwrite: bool = False,
                    transcription: str | None = None, transcription_key: str = "auto",
-                   transcription_min_note_sec: float = 0.12) -> CallToolResult:
+                   transcription_min_note_sec: float = 0.12, mode: str = "voice", detail: bool = False,
+                   keep_marked: bool = False) -> CallToolResult:
         return _run("lead_check", lambda: tool_lead_check(
             original_audio, notes_json, source, bpm, first_downbeat_sec, time_signature, measure_offset, render_meta,
             align_json, pitch_mode, velocities, tick_shift, from_measure, to_measure, side_k, range_low, range_high,
             octave_shift, pyin, repet, sections, out_dir, name, overwrite, transcription, transcription_key,
-            transcription_min_note_sec))
+            transcription_min_note_sec, mode, detail, keep_marked))
 
     @mcp.tool(description="노래 전사(GAME 등이 쓴 파일: CSV onset,offset,pitch 또는 같은 세 칸의 탭 구분 TXT; 초·실수 MIDI)와 악보 리드 음의 양방향 "
                           "일치. 악보→녹음: 리드 음마다 첫 head_sec(1초) 안에 겹치는 전사 음 중 같은 음이름이 있나(목소리가 없으면 세지 않음). 녹음→악보: 전사 음마다 "
                           "그 시작을 같은 음이름의 리드 음이 덮나(음 시작 onset_tolerance_ticks(24) 전부터 끝까지). 빼는 전사 음: "
                           "min_note_sec(0.12초)보다 짧은 음, 조(key 'auto' = 악보 리드로 추정, 'D major'처럼 지정, 'none' = 규칙 끔) 밖이면서 "
                           "slide_cents(40) 넘게 어긋난 음(슬라이드). exclude_measures [[첫, 끝]]는 녹음→악보에서 뺌. 구간별(sections, 없으면 "
-                          "8마디씩) 수치, 다른 곳 목록. 음 목록·시간 지도는 lead_check와 같다(notes_json, velocities, tick_shift, bpm + "
-                          "first_downbeat_sec 또는 render_meta + align_json). 출력 <name>_vocal.json, <name>_vocal.md. "
-                          "전사 도구는 한 줄(단선율)이라 화음 구간은 다른 목소리를 들을 수 있다. "
+                          "8마디씩) 수치, 다른 곳 목록. 음 목록·시간 지도·keep_marked는 lead_check와 같다. <name>_vocal.json·md. "
+                          "전사 도구는 한 줄이라 화음 구간은 다른 목소리를 들을 수 있다. "
                           + PATH_RULES)
     @_typed
     def vocal_agreement(transcription_path: str, notes_json: str, bpm: float | None = None,
@@ -2022,11 +2237,11 @@ def build_server():
                         min_note_sec: float = 0.12, slide_cents: float = 40.0, head_sec: float = 1.0,
                         onset_tolerance_ticks: int = 24, exclude_measures: list[list[int]] | None = None,
                         out_dir: str | None = None, name: str | None = None,
-                        overwrite: bool = False) -> CallToolResult:
+                        overwrite: bool = False, keep_marked: bool = False) -> CallToolResult:
         return _run("vocal_agreement", lambda: tool_vocal_agreement(
             transcription_path, notes_json, bpm, first_downbeat_sec, time_signature, measure_offset, render_meta,
             align_json, pitch_mode, velocities, tick_shift, from_measure, to_measure, sections, key, min_note_sec,
-            slide_cents, head_sec, onset_tolerance_ticks, exclude_measures, out_dir, name, overwrite))
+            slide_cents, head_sec, onset_tolerance_ticks, exclude_measures, out_dir, name, overwrite, keep_marked))
 
     return mcp
 

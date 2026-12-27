@@ -69,7 +69,7 @@ contain such a file too; `none` ends the check for good.
 
 ## Versions
 
-punchstrip 0.8.0 = bridge 0.8.0 + mabi-ear 0.8.0 + punchstrip-draft 0.8.0: one version number for the bundle and
+punchstrip 0.8.1 = bridge 0.8.1 + mabi-ear 0.8.1 + punchstrip-draft 0.8.1: one version number for the bundle and
 every component (a fix raises the last digit, a new feature the middle one). mabi-ear reported 0.5.0 up to the
 0.8.0 release candidates and the draft tool 0.1.0; a mabi-ear that reports 0.5.0 may be the one from punchstrip
 0.7.x, which lacks the path fix of 0.8.0 ([`paths-and-security.md`](paths-and-security.md)), so tell such an install apart by the punchstrip release.

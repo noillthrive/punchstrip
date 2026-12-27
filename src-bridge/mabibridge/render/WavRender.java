@@ -13,6 +13,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -20,6 +21,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
 
 import javax.sound.midi.InvalidMidiDataException;
 import javax.sound.midi.ShortMessage;
@@ -42,7 +44,9 @@ import jp.fourthline.mmlTools.MMLTempoEvent;
 import jp.fourthline.mmlTools.MMLTrack;
 import mabibridge.engine.BridgeEngine;
 import mabibridge.engine.EngineException;
+import mabibridge.engine.Finalize;
 import mabibridge.engine.InstrumentTable;
+import mabibridge.engine.NoteRole;
 import mabibridge.engine.Part;
 import mabibridge.engine.Project;
 import mabibridge.midi.MeasureMap;
@@ -64,6 +68,8 @@ public final class WavRender {
 	public static final String NOTE_RULE = "start_in_range";
 	public static final double DEFAULT_TAIL_SEC = 5.0;
 	public static final double MAX_TAIL_SEC = 60.0;
+	/** See {@link #leadInMeasures}. */
+	static final String LEAD_IN_MEASURES = "lead_in_measures";
 	public static final String SPLIT_NONE = "none";
 	public static final String SPLIT_TRACK = "track";
 	public static final String SPLIT_PART = "part";
@@ -494,6 +500,7 @@ public final class WavRender {
 			f.add("rms_dbfs", meta.getAsJsonObject("audio").get("rms_dbfs"));
 			f.add("tail_sec_actual", meta.getAsJsonObject("audio").get("tail_sec_actual"));
 			f.addProperty("notes", r.group().notes().size());
+			f.add(LEAD_IN_MEASURES, meta.get(LEAD_IN_MEASURES).deepCopy());
 			f.addProperty("render_ms", r.millis());
 			outFiles.add(f);
 		}
@@ -579,6 +586,7 @@ public final class WavRender {
 		m.add("tempo_map", tempoMap(score));
 		m.add("time_signatures", timeSignatures(plan.map()));
 		m.add("measures", measures(score, plan));
+		m.add(LEAD_IN_MEASURES, leadInMeasures(project, plan, r.group()));
 		m.add("tracks", tracks(engine, score, r.group()));
 		m.addProperty("split", plan.split());
 		m.add("files", files.deepCopy());
@@ -661,6 +669,51 @@ public final class WavRender {
 			a.add(o);
 		}
 		return a;
+	}
+
+	/**
+	 * The bars that this file opens with and that hold the opening signature and nothing else; a reader that lays the render
+	 * over a recording leaves them out. They reach from the first bar of the render as far as the last note of the signature
+	 * and the rest score_finalize leaves after it ({@link Finalize#LEAD_IN_GAP}), and end before the first bar in which any
+	 * other note of this file sounds, tuning notes and silent notes aside. Empty when there is none, never absent.
+	 *
+	 * <p>When in doubt a note belongs to the music, for a bar listed by mistake is lost to every comparison: the signature is
+	 * only the figure at the very start of the score ({@link #openingFigure}), and a note is in the bar it is written in and
+	 * in every bar it sounds in, also where the attack delay correction of the track moves it over a bar line.</p>
+	 */
+	static JsonArray leadInMeasures(Project project, Plan plan, Group g) {
+		MeasureMap map = plan.map();
+		Map<Integer, Map<Integer, NoteRole>> roles = new HashMap<>(); // by channel, one per track and part
+		Map<Integer, Set<Integer>> signature = new HashMap<>(); // by channel, start ticks
+		long end = 0; // of the signature and the rest after it
+		int music = plan.toMeasure() + 1; // the first bar with a note of the music
+		for (ScoreEvents.Note n : g.notes()) {
+			if (n.velocity() == 0) {
+				continue;
+			}
+			Map<Integer, NoteRole> part = roles.computeIfAbsent(n.channel(), k -> project.noteRoles(n.track(), Part.ofIndex(n.part()).key()));
+			int start = (int) n.startTick();
+			if (signature.computeIfAbsent(n.channel(), k -> openingFigure(part)).contains(start)) {
+				end = Math.max(end, n.offTick() + Finalize.LEAD_IN_GAP);
+			} else if (part.get(start) != NoteRole.TUNING_MARK) {
+				long from = Math.min(n.startTick(), n.onTick() - ScoreEvents.NOTE_START_OFFSET_TICK);
+				music = Math.min(music, map.measureOf(Math.max(0, from)));
+			}
+		}
+		JsonArray a = new JsonArray();
+		for (int m = plan.fromMeasure(); m < music && map.measureStart(m) < end; m++) {
+			a.add(m);
+		}
+		return a;
+	}
+
+	/**
+	 * Start ticks of the four notes of the signature that begins at tick 0; empty when the part has none there. A figure of
+	 * the same shape at a later bar has the same role, but no signature stands there: it is a part of the song.
+	 */
+	private static Set<Integer> openingFigure(Map<Integer, NoteRole> part) {
+		return part.get(0) != NoteRole.OPENING_CUE ? Set.of()
+				: part.entrySet().stream().filter(e -> e.getValue() == NoteRole.OPENING_CUE).map(Map.Entry::getKey).sorted().limit(4).collect(Collectors.toSet());
 	}
 
 	private static double sec(MMLScore score, Plan plan, long tick) {

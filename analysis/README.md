@@ -67,13 +67,14 @@ claude mcp add --transport stdio mabi-ear '--' C:\Windows\System32\cmd.exe /c <�
 - 도구마다 선택 인자 `out_dir`(절대 경로, 생략 = `--out-dir`), `name`(생략 = 렌더 WAV 파일 이름 앞머리),
   `overwrite`(기본 false).
 - 출력 이름: `<name>_align.json`, `_chroma.json`, `_onset.json`, `_richness.json`, `_balance.json`, `_ab.json`,
-  `_loudness.json`, `_report.md`, `_leadcheck.json`+`_leadcheck.md`(lead_check), `_vocal.json`+`_vocal.md`(vocal_agreement)
+  `_loudness.json`, `_report.md`, `_leadcheck.json`+`_leadcheck.md`(lead_check, `mode: "accompaniment"`면 `_support.json`+`_support.md`), `_vocal.json`+`_vocal.md`(vocal_agreement)
   (`audio_info`는 `save:true`일 때만 `_info.json`).
 - 성공 응답: `{"ok": true, "out_path": "...", "summary_text": "<한국어 2~5줄>", "summary": {...}}`
 - 스템 도구(`stem_drum_hits`·`stem_bass_notes`·`stem_melody_notes`·`stem_chords`·`structure_repeats`)는 `out_dir`·`name` 대신 `out_json`(.json으로 끝나는 절대 경로, 선택)과
   `overwrite`. `out_json`이 없으면 파일을 쓰지 않고 전체 결과를 응답 `result`에 담는다(`out_path: null`). 있으면 그 파일에
   `mabiear.stem_drums/1`·`mabiear.stem_bass/1`·`mabiear.stem_melody/1`·`mabiear.stem_chords/1`·`mabiear.structure/1` 문서를 쓰고 응답에는 `summary`만. 보호 폴더·입력 스템 폴더 안은 `PROTECTED_PATH`.
 - `report`는 구간 단위 경고(`lead_margin_low`: `from_measure`·`to_measure`만 있음)를 마디 표 대신 밸런스 절에 범위로 적는다(이전엔 `KeyError: 'measure'`로 죽었음). 새 도구 셋은 분석이 아니라 **기계 작업**(폰용 변환·A/B 발췌·마디선 위상 검사)이라 에이전트 없이 요청 파일로 돌리는 용도.
+- 도구는 받은 순서대로 한 번에 하나씩 실행한다. 긴 분석 중 다른 호출은 기다린다. 비교에 쓸 `from_measure`를 이미 알 때는 `align`과 그 결과 파일을 읽는 호출을 한꺼번에 보내도 된다.
 - 실패 응답: MCP `isError: true` + `{"ok": false, "error": "<코드>", "message": "<한국어>", "details": {...}}`
 - **인자 오류 코드**: 브리지와 같은 `BAD_ARGUMENT`. 0.2.0까지는 `INVALID_ARGS`였으므로 응답에
   `"error_alias": "INVALID_ARGS"`를 함께 넣는다(옛 이름을 보는 호출도 그대로 동작). 새 코드는 `error`만 본다.
@@ -98,34 +99,34 @@ claude mcp add --transport stdio mabi-ear '--' C:\Windows\System32\cmd.exe /c <�
 보호 폴더(출력 금지): 프로젝트 파일 `mabibridge-project.properties`의 `protect` 항목(브리지와 같은 파일·같은 찾기 규칙,
 `INSTALL.md` 부록; 0.8.0부터 서버를 띄운 폴더에서는 찾지 않는다)과 `--protect`. 0.7이 읽었을 자리(띄운 폴더나 그 위)에만 파일이 있으면 시작 로그에 `NOTICE: project file NOT used`를 남기고, 사용자가 `MABIBRIDGE_PROJECT=<그 파일>` 또는 `none`으로 정할 때까지 쓰는 도구를 `PROJECT_FILE_NOT_USED`로 거절한다(브리지와 같음). `MABIBRIDGE_PROJECT`·`MABIEAR_PYTHON`이 상대 경로면 시작하지 않는다. 실제 경로로 비교한 뒤, 쓰려는 곳에서 위로 올라가 처음 있는 폴더와 그 위 폴더들을 보호 폴더와 같은 파일인지(`os.path.samefile`: 볼륨 번호와 파일 번호)로 비교한다. 그래서 대소문자, `..`, 8.3 짧은 이름, 정션, 심볼릭 링크, `subst` 드라이브, 허용했을 때의 `\\localhost\C$\…` 철자로도 그 안에 쓰지 못한다. 보장하지 않는 것은 사용자가 손으로 만든 파일 하드 링크와, 검사와 쓰기 사이에 다른 프로그램이 폴더를 바꾸는 경우다. punchstrip 0.7.x에 들어 있던 0.5.0까지는 실제 경로 문자열만 비교해서 `\\localhost\C$\…`로 적은 출력 경로가 보호를 피했다. `NUL`·`CON` 같은 장치 이름은 `BAD_ARGUMENT`. 분석 JSON(align_json 등)은 같은 출력 폴더에 있어도 되지만 덮어쓰지 않는다.
 
-## 3. 도구 19개 (버전 0.8.0)
+## 3. 도구 19개 (버전 0.8.1)
 
 | 도구 | 입력(필수 / 선택) | 출력 파일 · 요약 |
 |---|---|---|
 | `audio_info` | `path` / `save` | 길이, 샘플레이트, 채널, peak·RMS dBFS(채널별 포함). 원래 샘플레이트 그대로 블록 단위로 읽음 |
-| `align` | `render_wav`, `render_meta`, `original_audio` / `search_sec:[a,b]`, `mapping:"auto"\|"path"\|"linear"`(기본 `auto`), `auto_median_beats`(0.5), `auto_max_beats`(1.0), `tempo_ratio_range:[최소,최대]\|null`(기본 `[0.9, 1.1]`, 0.5 ≤ 최소 < 최대 ≤ 2.0. `null`은 범위 제한 없음, 고정 인자와 함께면 기본 범위), `segments:[{render_from_sec, render_to_sec}, …]`(구간별 정렬), 고정(0.5.0): `offset_sec` 또는 `first_downbeat_sec`(+`measure_offset`), `tempo_ratio` 또는 `orig_bpm`(아래 "아는 것 고정"), `detail`(false) | `_align.json`: `fixed{given, anchor_render_sec, anchor_orig_sec, tempo_ratio, searched}`(고정했을 때), `offset_sec`(전역 직선에서 렌더 0초 = 원곡 몇 초; 경로나 구간별 지도를 썼을 때 첫 마디 시각은 `first_measure_orig_sec`로 본다), `tempo_ratio`(원곡 시간 ÷ 렌더 시간, 1보다 크면 렌더가 빠름), `ratio_at_bound`(비율이 `tempo_ratio_range` 끝에 걸렸으면 true, 요약에도), `first_measure_orig_sec`, `mapping_requested`·`mapping_used`, `path_deviation_sec{median, max, max_raw, max_at_render_sec, max_deviation_at_sec(최대 편차 위치, 원곡 초), max_raw_at_render_sec}`, `beat_sec`, `mapping_decision`(판정 근거·`text`·`mapping_reason`·`over_max`·`path_refused`), `mapping_reason`(요약에도), `beat_repairs{count, share, beats[], rule}`(몰린 박 고치기, 4절), `segments[]`·`orig_gaps`·`segment_candidates[]`·`local_offsets[]`(아래 "구간별 정렬"), `confidence{level, mean_path_cost, baseline_cost, warnings}`, `global_search`(범위 제한일 때), `measures[]{orig_start_sec, orig_end_sec, beats_orig, local_tempo_ratio, deviation_from_line_sec}`, `path`(렌더초, 원곡초. 직선을 쓰면 직선 위 점). 답에는 마디 표를 싣지 않고 `summary.omitted.measures`로 알린다. `detail: true`면 앞의 40마디를 싣는다 |
+| `align` | `render_wav`, `render_meta`, `original_audio` / `search_sec:[a,b]`, `mapping:"auto"\|"path"\|"linear"`(기본 `auto`), `auto_median_beats`(0.5), `auto_max_beats`(1.0), `tempo_ratio_range:[최소,최대]\|null`(기본 `[0.9, 1.1]`, 0.5 ≤ 최소 < 최대 ≤ 2.0. `null`은 범위 제한 없음, 고정 인자와 함께면 기본 범위), `segments:[{render_from_sec, render_to_sec}, …]`(구간별 정렬), 고정(0.5.0): `offset_sec` 또는 `first_downbeat_sec`(+`measure_offset`), `tempo_ratio` 또는 `orig_bpm`(아래 "아는 것 고정"), `keep_lead_in`(false, 아래 "시그니처 마디"), `detail`(false) | `_align.json`: `fixed{given, anchor_render_sec, anchor_orig_sec, tempo_ratio, searched}`(고정했을 때), `offset_sec`(전역 직선에서 렌더 0초 = 원곡 몇 초; 경로나 구간별 지도를 썼을 때 첫 마디 시각은 `first_measure_orig_sec`로 본다), `tempo_ratio`(원곡 시간 ÷ 렌더 시간, 1보다 크면 렌더가 빠름), `ratio_at_bound`(비율이 `tempo_ratio_range` 끝에 걸렸으면 true, 요약에도), `first_measure_orig_sec`, `mapping_requested`·`mapping_used`, `path_deviation_sec{median, max, max_raw, max_at_render_sec, max_deviation_at_sec(최대 편차 위치, 원곡 초), max_raw_at_render_sec}`, `beat_sec`, `mapping_decision`(판정 근거·`text`·`mapping_reason`·`over_max`·`path_refused`), `mapping_reason`(요약에도), `beat_repairs{count, share, beats[], rule}`(몰린 박 고치기, 4절), `segments[]`·`orig_gaps`·`segment_candidates[]`·`local_offsets[]`(아래 "구간별 정렬"), `confidence{level, mean_path_cost, baseline_cost, warnings}`, `global_search`(범위 제한일 때), `measures[]{orig_start_sec, orig_end_sec, beats_orig, local_tempo_ratio, deviation_from_line_sec}`, `path`(렌더초, 원곡초. 직선을 쓰면 직선 위 점). 해당할 때만 `lead_in`·`not_placed`·`extrapolated`(아래 "시그니처 마디"), `outside_recording`(아래 "녹음 밖의 시간"), `stereo`. 답에는 마디 표를 싣지 않고 `summary.omitted.measures`로 알린다. `detail: true`면 앞의 40마디를 싣는다 |
 | `chroma_compare` | 위 3개 + `align_json` / `from_measure`, `to_measure`, `missing_hi`(0.5), `missing_lo`(0.25), `top_n`(5) | `_chroma.json`: 마디별 `score`(박 코사인 평균), `measure_cos`, 박별 `cos`, `missing`·`added` 음이름, 12음 세기 profile, `bottom`(하위 마디), `mean_score`, `stereo`(좌우가 상쇄될 때만) |
-| `onset_compare` | 위와 같음 / `tolerance_ms`(50), `top_n` | `_onset.json`: 마디별 `f`·`precision`·`recall`·`envelope_corr`, `mismatched_beats[]{measure, beat, orig_only_render_sec, render_only_sec}`, `bottom`, `mean_f`, `scored_measures`(평균에 든 마디 수), `nothing_to_compare{count, measures[]}`(답의 `summary`에는 `measures`(전체 마디 수)·`scored_measures`도 들어간다). 원곡에 온셋이 없는 마디는 비교할 것이 없어 `f`·`precision`·`recall`이 null이고 평균과 하위 목록에서 빠진다. 평균에 든 마디가 0이면 `mean_f`도 null이다 |
-| `richness_compare` | `render_wav`, `render_meta`, `original_audio`, `align_json` / `from_measure`, `to_measure`, `low_hz`(250), `high_hz`(2000), `top_n`(3) | `_richness.json`: 마디별 `render_onsets`·`orig_onsets`·`onset_ratio`(렌더/원곡), `render_band_db`·`orig_band_db`·`band_db_diff`(렌더−원곡)·`band_db_rel`(전체 세기 차를 뺀 대역 모양 차) `{low, mid, high}`, `full_db_diff`(세 대역 합의 전대역 세기 차, 렌더−원곡 dB), `render_sec`(렌더 마디 [시작, 끝] 초), `orig_sec`(정렬표의 원곡 마디 [시작, 끝] 초), `summary{measures(마디 수), mean_onset_ratio, total_onset_ratio(= render_onsets / orig_onsets), render_onsets·orig_onsets(구간 합), level_offset_db(무음 마디를 뺀 마디별 full_db_diff의 중앙값), band_db_diff_mean, band_db_rel_mean, silent_measures[{measure, silent}], level_measures(세기를 잰 마디 수), emptiest}`, `emptiest`(가장 빈 마디 top_n) |
+| `onset_compare` | 위와 같음 / `tolerance_ms`(50), `top_n` | `_onset.json`: 마디별 `f`·`precision`·`recall`·`envelope_corr`, `mismatched_beats[]{measure, beat, orig_only_render_sec, render_only_sec}`, `bottom`, `mean_f`, `scored_measures`(평균에 든 마디 수), `nothing_to_compare{count, measures[]}`(답의 `summary`에는 `measures`(전체 마디 수)·`scored_measures`도 들어간다). 원곡에 온셋이 없는 마디는 비교할 것이 없어 `f`·`precision`·`recall`이 null이고 평균과 하위 목록에서 빠진다. 평균에 든 마디가 0이면 `mean_f`도 null이다. `stereo`(좌우가 상쇄될 때만) |
+| `richness_compare` | `render_wav`, `render_meta`, `original_audio`, `align_json` / `from_measure`, `to_measure`, `low_hz`(250), `high_hz`(2000), `top_n`(3) | `_richness.json`: 마디별 `render_onsets`·`orig_onsets`·`onset_ratio`(렌더/원곡), `render_band_db`·`orig_band_db`·`band_db_diff`(렌더−원곡)·`band_db_rel`(전체 세기 차를 뺀 대역 모양 차) `{low, mid, high}`, `full_db_diff`(세 대역 합의 전대역 세기 차, 렌더−원곡 dB), `render_sec`(렌더 마디 [시작, 끝] 초), `orig_sec`(정렬표의 원곡 마디 [시작, 끝] 초), `summary{measures(마디 수), mean_onset_ratio, total_onset_ratio(= render_onsets / orig_onsets), render_onsets·orig_onsets(구간 합), level_offset_db(무음 마디를 뺀 마디별 full_db_diff의 중앙값), band_db_diff_mean, band_db_rel_mean, silent_measures[{measure, silent}], level_measures(세기를 잰 마디 수), emptiest}`, `emptiest`(가장 빈 마디 top_n), `stereo`(좌우가 상쇄될 때만) |
 | `balance` | `render_meta`(split `track`/`part`) / `mix_wav`, `weighting`(`"k"`\|`"rms"`, 기본 `k`), `from/to_measure`, `buried_mode`(`"relative"`\|`"fixed"`, 기본 `relative`), `buried_margin_db`(12, relative용), `buried_db`(12, fixed용), `silence_db`(-60), `low_hz`(200), `low_min_db`(-40), `low_rel_db`(6), `low_min_parts`(3), `buried_include_unpitched`(false), `lead_part`(트랙 번호 또는 라벨 `"T1"`·`"T1/melody"`·`"T1 만돌린"`·트랙 이름), `margin_band`([2.0, 3.5]), `sections`(`[{name, from_measure, to_measure}]` 또는 `[{name, start_sec, end_sec}]`, `lead_part`와 함께만) | `_balance.json`: `weighting_used`, `parts[]`(`programs`, `instrument_types`, `pitched`, `unpitched`), 마디별 `active_parts`(쉬지 않는 파트 수 N)·`threshold_db`(그 마디 묻힘 기준)·`mix_rms_dbfs`·`mix_k_db`·파트별 `rms_dbfs`, `rel_mix_db`(RMS), `k_db`, `rel_mix_k_db`(K-가중), `centroid_hz`, `silent`, `warnings[]`(`buried`에 `rel_mix_db_used`(판정에 쓴 값: weighting k면 K-가중, rms면 RMS)·`weighting`·`rel_mix_db`(RMS, 파트 기록과 같은 뜻)·`rel_mix_k_db`·`rms_dbfs`·`k_db`·`threshold_db`·`active_parts`, `low_crowding`), `counts`(`active_part_measures`, `buried_ratio`, `low_crowding_parts_counted`, `lead_margin_low` 포함), `lead_margin{lead_part, margin_band, competitors, rule, sections[{name, from_measure, to_measure, measures, lead_margin_db, median_db, min_db, min_measure, measures_below_band, in_band, status(low\|ok\|high\|no_data), main_competitor}], measures[{measure, lead_k_db, top_other, top_other_k_db, margin_db, in_band}], warnings}`(`lead_part`가 없으면 null) |
 | `loudness_compare` | `pairs`(`[{name, ours, original}]`; `ours`는 파일 경로나 렌더 메타의 트랙 번호, `original`은 스템 경로, 한쪽에 여러 파일이면 더함), `render_meta`, `align_json` / `ours_mix`, `original_mix`, `sections`(`[{name, from_measure, to_measure}]` 또는 `[{name, ranges: [[첫, 끝], …]}]`), `from/to_measure`, `window_measures`(구간이 없을 때 8, 0 = 끔), `threshold_lu`(6.0), `silent_below_lu`(-30), `top_n`(8) | `_loudness.json`: 짝과 구간마다 `ours_lu`·`original_lu`(편곡·원곡 쪽의 `level_lu`, 파트가 자기 믹스 안에서 차지하는 크기), `diff_lu`(편곡 − 원곡), `status`(`ok`\|`ours_louder`\|`ours_quieter`\|`ours_silent`\|`original_silent`\|`both_silent`\|`no_data`), `flag{kind, advice: "listen and decide"}`, 쪽마다 `part_lufs`·`mix_lufs`·`blocks`·`gated_blocks`; `whole_song`, `sections` 또는 `windows`, `flagged`(차이 큰 순, 이어서 한쪽 무음; 이웃 창을 합친 것 포함), `both_silent[]`(두 쪽 다 소리가 없는 곳), `no_data[]`(재지 못한 곳), `places`·`compared_places`(전체 자리 수와 실제로 비교한 자리 수), `mix`(믹스로 쓴 것과 샘플레이트·채널), `method`, `warnings`. 답의 `summary`에는 `both_silent_count`·`no_data_count`와 `flagged` 항목별 `ranges`도 들어간다 |
-| `stem_drum_hits` | `drum_stem_path`, `bpm`, `first_downbeat_sec` / `time_signature`("4/4"), `grid`(16\|32, 기본 16), `measure_offset`(1 = 첫 다운비트가 도구 몇 마디인가), `sections:[{name, from_measure, to_measure}]`, `min_confidence`(0), `low_tom_layer`(false), `phase_search_ms`(60, 0이면 끔), `out_json`, `overwrite`, `detectors`(기본 끔, 준 것만 실행: `hats`·`crash`·`all`) | `grid`(bpm·위상 `phase_sec`·마디 틱), `tempo_check{given_bpm, comb_bpm, comb_off_pct, beat_track_bpm, beat_track_off_pct, warning}`(1% 넘게 다르면 경고), `levels{stem_top_k_db, kick_ref_db, kick_ref_source}`, `counts`(종류별), `sections[{name, from_measure, to_measure, counts, hits}]`, `crashes[{pos, tick, measure, beat, confidence, rel_kick_db, section, pickup}]`, `hits[{pos, tick, measure, beat, tick_in_beat, section, class, confidence(0~1), confidence_label, sec, grid("16th"\|"32nd"), grid_error_ticks, level_db, level_source, rel_kick_db, rel_db_class, band, jump_db, decay_ms, centroid_hz, f0_hz, flatness, key, key_name, velocity, velocity_capped, would(꺼져 있어도 붙는 검출기 판정; 늦은 울림이면 `crash_at`), detector·crash_db(검출기가 바꾼 타격), crash_from(늦은 울림으로 더한 크래시: 원래 후보 타격의 pos)}]`, `detectors{on, stereo, hats, crash, skipped}`, `placements[{tick, len 24, pitch = 드럼 키, vel, pos, class, confidence}]`(드럼 27 트랙 melody 파트에 그대로 `score_put_notes`), `low_tom_layer_added`, `shaker_beats`, `dropped`(교차 대역 정리·격자 중복·min_confidence·`before_start`), `notes`(한계) |
-| `stem_bass_notes` | `bass_stem_path`, `bpm`, `first_downbeat_sec` / `time_signature`, `grid`(16\|32), `measure_offset`, `min_note_ticks`(12), `range_low`(23)·`range_high`(71)(들리는 MIDI 음), `min_confidence`(0), `out_json`, `overwrite`, `detectors`(기본 끔, 준 것만 실행: `bass`·`bass-octave`·`all`) | `notes[{pos, tick, measure, beat, tick_in_beat, len(틱), pitch(들리는 음), name, confidence, confidence_label, octave_ambiguous, octave_reasons, strength_db, stable, voiced, reattacks, sec, grid_error_ticks, detector(검출기가 바꾸거나 더한 음)}]`, `measure_roots[{measure, root, root_pc, share, lowest, lowest_pitch, notes, pitch_classes}]`, `placements[{tick, len, pitch, vel, pos, confidence}]`(`score_put_notes`에 `pitch_mode: "sounding"`), `detectors{on, measures_poorly_voiced, bass{ran, added, would_add, sign}, bass-octave{ran, lowered, would_lower, listed_19, would_list_19, listed_19_at[{pos, pitch, name, if_lower}], listed_12, would_list_12, listed_12_at[{pos, pitch, name, if_lower}], sign}}`, `pyin`, `counts`(첫 다운비트보다 앞이라 뺀 음 `dropped_before_start` 포함), `limits`, `stereo`(좌우가 상쇄될 때만) |
+| `stem_drum_hits` | `drum_stem_path`, `bpm`, `first_downbeat_sec` / `time_signature`("4/4"), `grid`(16\|32, 기본 16), `measure_offset`(1 = 첫 다운비트가 도구 몇 마디인가), `sections:[{name, from_measure, to_measure}]`, `min_confidence`(0), `low_tom_layer`(false), `phase_search_ms`(60, 0이면 끔), `out_json`, `overwrite`, `detectors`(기본 끔, 준 것만 실행: `hats`·`crash`·`all`) | `grid`(bpm·위상 `phase_sec`·마디 틱), `tempo_check{given_bpm, comb_bpm, comb_off_pct, beat_track_bpm, beat_track_off_pct, warning}`(1% 넘게 다르면 경고), `levels{stem_top_k_db, kick_ref_db, kick_ref_source}`, `counts`(종류별), `sections[{name, from_measure, to_measure, counts, hits}]`, `crashes[{pos, tick, measure, beat, confidence, rel_kick_db, section, pickup}]`, `hits[{pos, tick, measure, beat, tick_in_beat, section, class, confidence(0~1), confidence_label, sec, grid("16th"\|"32nd"), grid_error_ticks, level_db, level_source, rel_kick_db, rel_db_class, band, jump_db, decay_ms, centroid_hz, f0_hz, flatness, key, key_name, velocity, velocity_capped, would(꺼져 있어도 붙는 검출기 판정; 늦은 울림이면 `crash_at`), detector·crash_db(검출기가 바꾼 타격), crash_from(늦은 울림으로 더한 크래시: 원래 후보 타격의 pos)}]`, `detectors{on, stereo, hats, crash, skipped}`, `placements[{tick, len 24, pitch = 드럼 키, vel, pos, class, confidence}]`(드럼 27 트랙 melody 파트에 그대로 `score_put_notes`), `low_tom_layer_added`, `shaker_beats`, `dropped`(교차 대역 정리·격자 중복·min_confidence·`before_start`), `notes`(한계), `stereo`(좌우가 상쇄될 때만) |
+| `stem_bass_notes` | `bass_stem_path`, `bpm`, `first_downbeat_sec` / `time_signature`, `grid`(16\|32), `measure_offset`, `min_note_ticks`(12), `range_low`(23)·`range_high`(71)(들리는 MIDI 음), `min_confidence`(0), `out_json`, `overwrite`, `detectors`(기본 끔, 준 것만 실행: `bass`·`bass-octave`·`all`) | `notes[{pos, tick, measure, beat, tick_in_beat, len(틱), pitch(들리는 음), name, confidence, confidence_label, octave_ambiguous, octave_reasons, strength_db, stable, voiced, reattacks, sec, grid_error_ticks, second_look(pyin이 놓쳐 다시 들어 더한 음), detector(검출기가 바꾸거나 더한 음)}]`, `measure_roots[{measure, root, root_pc, share, lowest, lowest_pitch, notes, pitch_classes}]`, `placements[{tick, len, pitch, vel, pos, confidence}]`(`score_put_notes`에 `pitch_mode: "sounding"`), `detectors{on, measures_poorly_voiced, bass{ran, added, would_add, sign}, bass-octave{ran, lowered, would_lower, raised, would_raise, listed_19, would_list_19, listed_19_at[{pos, pitch, name, if_lower}], listed_12, would_list_12, listed_12_at[{pos, pitch, name, if_lower}], sign}}`, `pyin`, `counts`(첫 다운비트보다 앞이라 뺀 음 `dropped_before_start` 포함), `limits`, `stereo`(좌우가 상쇄될 때만) |
 | `stem_melody_notes` | `stem_path`, `bpm`, `first_downbeat_sec` / `time_signature`, `grid`(16\|32), `range_low`(45)·`range_high`(86)(들리는 MIDI, 12 이상 차이), `min_note_ticks`(기본 한 칸), `method`(`"auto"` 기본\|`"salience"`\|`"pyin"`\|`"ridge"`), `triplets`·`from_sec`·`to_sec`(ridge만), `measure_offset`, `sections`, `min_confidence`(0), `merge_gap_ticks`(기본 한 칸), `out_json`, `overwrite` | `notes[{pos, tick, measure, beat, tick_in_beat, length_ticks, pitch, name, confidence, source, octave_ambiguous, octave_reasons, pyin_agree, stable, sec, sec_end, grid_error_ticks, merged}]`(한 줄, 겹침 없음), `placements`(score_put_notes, 세기 10/8), `coverage{voiced_pct, voiced_of_loud_pct, loud_pct, note_time_pct}`, `range{low, high, p5, p50, p95}`, `sections[{name, from/to_measure, notes, octave_ambiguous, low_confidence, range}]`(없으면 8마디씩, `sections_auto`), `per_measure`, `track{method, tuning_cents, pyin_voiced_pct, …}`, `counts{notes, octave_ambiguous, register_moves, merged, dropped_short, dropped_before_start, …}`, `limits`, `stereo`(좌우가 상쇄될 때만) |
 | `stem_chords` | `paths`(WAV 1–12개를 더함), `bpm`, `first_downbeat_sec` / `subtract_paths`(믹스에서 뺄 스템, 같은 길이·시간축), `bass_stem_path`, `key`(`"auto"` 또는 `"F minor"`·`"C"`·`"F#m"`), `qualities`(기본 maj·min·dim·aug·sus2·sus4·7·maj7·m7), `voicing_range`([48, 72]), `voicing_size`(3\|4), `per_beat`(true), `time_signature`, `measure_offset`, `out_json`, `overwrite` | `measures[{measure, chord("Am", "C/E"), root, root_pc, quality, confidence, beat_share, bass_agree, inversion, bass, beats[], alternatives[2], voicing[MIDI], voicing_names}]`, `beats[{pos, chord, root, quality, confidence, bass_agree, bass}]`, `key{used, given, estimated, estimated_r, second}`, `placements`(마디 길이 화음), `counts{measures, no_chord_measures, low_confidence_measures, qualities, bass_agree_pct}`, `method`, `limits`, `stereo`(좌우가 상쇄될 때만) |
 | `structure_repeats` | `paths`(믹스 하나 또는 스템들; 이름에 drum이 든 스템은 크로마에서 뺌), `bpm`, `first_downbeat_sec` / `time_signature`, `measure_offset`, `n_measures`, `min_run_measures`(4, 2–32), `thresholds`(`"auto"` 또는 `{chroma, mfcc}`), `source_measures`([첫, 끝]), `out_json`, `overwrite` | `copy_map[{target[a, b], source[c, d], kind(exact\|harmony\|transposed), transpose, measures, similarity}]`, `measure_hints[{measure, source, transpose, similarity, earlier}]`, `runs[]`(최대 400, `runs_total`), `thresholds{mode, chroma, mfcc, min_run_measures, distribution}`, `coverage{measures, active, copy_target_measures, copy_target_pct, by_kind}`, `per_measure[{measure, active, source, kind, transpose}]`, `limits`, `stereo`(좌우가 상쇄될 때만) |
-| `phone_version` | `wav`, `out`(기본 `<입력 폴더>/폰용/<이름>_폰용.wav`), `sample_rate`(22050), `peak`(0.98), `normalize`(true: 피크를 정확히 peak로, false: 넘칠 때만 줄임), `overwrite` | 휴대폰용 모노 PCM_16 파일 경로, 길이, 피크, 크기 |
-| `excerpt_ab` | `render_wav`, `measures`([시작, 끝] 또는 쌍 목록 ≤ 64), B는 `original_audio` **또는** `b_wav`+`b_meta`(둘 중 하나). 원곡이면 `grid`{bpm, measure1_sec, beats_per_measure, measure_offset} + `render_offset_sec`/`render_meta` **또는** `align_json`(둘 중 하나), `lead_in_sec`(1.0), `tail_sec`(0.5), `out_dir`(기본 `<렌더 폴더>/변형/폰용`), `name_prefix`, `label`, `phone`(true), `write_b`(true), `join`(`"only"`·`"also"`), `join_first`(`"A"`·`"B"`), `join_gap_sec`(0.6), `join_pair_gap_sec`(1.2), `a_label`·`b_label`(두 쪽의 이름), `overwrite` | 같은 타임라인·같은 길이의 A(우리 렌더)/B(원곡) 발췌 파일 목록(`<prefix>_<from>-<to>[_<label>]_A_우리_폰용.wav`, `…_B_원곡_폰용.wav`)과 시작 초 — 수작업 발췌와 샘플 단위 일치. `windows[]`에 `heard`·`max_drift_sec`·`silent`(아래 "같은 박인지 확인"), `join`이면 `summary.joined`(아래 "한 파일로 이어 듣기") |
-| `downbeat_check` | `audio`(드럼 스템 또는 믹스), `bpm`, `beats_per_measure`(4), `candidates`(마디 1 시작 초 목록) **또는** `search`{around_sec, step eighth\|sixteenth\|beat}, `window_ms`(60), `band`(low = 킥 \| full), `out_json`, `overwrite` | 후보마다 예측 첫 박 ±창 안의 킥 수·비율·중앙 오차, 박 1·3 비율, 무작위 위상 기준선, `best`, `confidence`(high/medium/low), `phase_histogram`(`best` 위상에서 16분음표 칸마다 센 강한 피크 수). 모든 박에 킥이 있으면 박 위상만 확정되고 첫 박은 미결 |
-| `lead_check` | `original_audio`, `notes_json` + 시간 지도(`bpm`+`first_downbeat_sec`(+`time_signature`, `measure_offset`) **또는** `render_meta`+`align_json`) / `source`(`"mix"` 기본\|`"stem"`), `pitch_mode`(`"sounding"`), `velocities`, `tick_shift`(0), `from_measure`·`to_measure`, `side_k`(`"auto"` 또는 0–2), `range_low`·`range_high`(생략 = 음들에서), `octave_shift`(12의 배수, 생략 = 자동), `pyin`(생략 = stem일 때 켬), `repet`(false), `sections`, `transcription`(노래 전사 파일, 선택)·`transcription_key`(`"auto"`)·`transcription_min_note_sec`(0.12), `out_dir`, `name`, `overwrite` | `_leadcheck.json`: 음마다 `{index, pos, tick, measure, sec, sec_end, time_offset_ms, name, verdict(agree\|wrong\|uncertain), heard_pc, heard_name, heard_midi, heard_note, heard_confidence, heard_alternatives[], octave_relation, confidence, reasons[], transcription_pitch, transcription_agrees, evidence{voiced, level_rel_db, ridge_share_expected, s1_rel_expected, s2_rel_expected, s1_top, s2_top, ridge_top, steady_*, attack_ridge_top, pyin_*}}`, `summary{counts, transcription{notes_with_transcription, wrong_to_uncertain, uncertain_to_wrong, kept, ignored_short, ignored_out_of_key_slides, key}, sections[{name, from/to_measure, notes, agree, wrong, uncertain, wrong_at, uncertain_at}]}`, `wrong[]`, `uncertain[]`, `warnings[]`, `analysis{mode_used, side_k, side_k_fit_scores, octave_shift, tuning_cents, time_offset{global_offset_ms, phrases[], fit_at_global, fit_at_zero, at_search_edge}, ridge_band_midi, voiced_pct, …}`, `timing_sec`, `stereo`(좌우가 상쇄될 때만). 스템이면 음마다 `timing{…}`, `summary.timing{…}`, `summary.sections[].doubtful_at[]`, `doubtful[]`, `analysis.timing`(아래 "일치한 음의 박자"); `_leadcheck.md` = 구간 표 + 박자가 의심스러운 음 + 음마다 표 |
-| `vocal_agreement` | `transcription_path`(GAME CSV `onset,offset,pitch` 또는 탭 TXT), `notes_json` + 시간 지도(lead_check와 같음) / `pitch_mode`, `velocities`, `tick_shift`, `from/to_measure`, `sections`, `key`(`"auto"`\|`"none"`\|`"D major"`), `min_note_sec`(0.12), `slide_cents`(40), `head_sec`(1.0), `onset_tolerance_ticks`(24), `exclude_measures`([[첫, 끝]], 녹음→악보에서 뺌), `out_dir`, `name`, `overwrite` | `_vocal.json`: `total{score_notes, voice_heard, agree, score_to_recording_pct, sung_notes, covered, recording_to_score_pct, transcribed_notes, ignored_short, ignored_out_of_key_slides, onset_offset_ms_median, octave_relation_score_minus_sung, sung_not_in_arrangement}`, `sections[]`(같은 수를 구간마다), `score_disagreements[]`(악보 음·노래 음), `recording_not_in_score[]`(노래 음·그 자리의 악보 음), `score_no_voice[]`, `key`, `rules`; `_vocal.md` |
-| `compare_renders` | `a_wav`, `a_meta`, `b_wav`, `b_meta` / `from/to_measure`(A 번호), `top_n`, `b_measure_offset`(0) | `_ab.json`(기본 name `<A>_vs_<B>`): A의 n마디 ↔ B의 n+`b_measure_offset`마디끼리 박 코사인 평균 `score`, `rms_diff_db`(B−A), `only_a`·`only_b` 음이름. `measures[]`·`bottom[]`에 `measure`(A 번호)와 `b_measure`(B 번호), `b_measure_offset`, B에 짝이 없어 건너뛴 A 마디 `skipped_measures`·`skipped_count`. 오프셋이 있으면 요약문에 "27마디(B 29마디)"처럼 두 번호 |
-| `report` | (`align_json`, `chroma_json`, `onset_json`, `richness_json`, `balance_json`, `ab_json`, `b_chroma_json`, `b_onset_json`, `b_balance_json` 중 하나 이상) / `title`, `out_path`(절대), `b_measure_offset` | `_report.md`: 주의 문장, 정렬 요약(경고, 직선/경로 판정 포함), 마디별 표(유사도·빠진 음·더한 음·온셋 F·음 시작 렌더/원곡·밸런스 경고·A/B), 하위 마디 목록, `## 풍성함` 절(`richness_json`: 음 시작 수·대역 모양 차·가장 빈 마디), 밸런스 절(가중 방식). `chroma_json`의 좌우 상쇄 알림도 옮겨 적는다. 답의 `onset_measures`·`onset_scored_measures`(B는 앞에 `b_`)는 온셋 결과의 전체 마디 수와 그중 실제로 비교한 마디 수다. `b_*_json`(B 렌더를 원곡과 비교한 결과)을 주면 표에 A·B 열을 나란히 둔다 |
+| `phone_version` | `wav`, `out`(기본 `<입력 폴더>/폰용/<이름>_폰용.wav`), `sample_rate`(22050), `peak`(0.98), `normalize`(true: 피크를 정확히 peak로, false: 넘칠 때만 줄임), `overwrite` | 휴대폰용 모노 PCM_16 파일 경로, 길이, 피크, 크기. 모노로 섞어 지워지는 소리가 있으면 `stereo`(자리는 마디 대신 `seconds_at`) |
+| `excerpt_ab` | `render_wav`, `measures`([시작, 끝] 또는 쌍 목록 ≤ 64), B는 `original_audio` **또는** `b_wav`+`b_meta`(둘 중 하나). 원곡이면 `grid`{bpm, measure1_sec, beats_per_measure, measure_offset} + `render_offset_sec`/`render_meta` **또는** `align_json`(둘 중 하나), `lead_in_sec`(1.0), `tail_sec`(0.5), `out_dir`(기본 `<렌더 폴더>/변형/폰용`), `name_prefix`, `label`, `phone`(true), `write_b`(true), `join`(`"only"`·`"also"`), `join_first`(`"A"`·`"B"`), `join_gap_sec`(0.6), `join_pair_gap_sec`(1.2), `a_label`·`b_label`(두 쪽의 이름), `float_wav`(false, `phone: false`와만), `overwrite` | 같은 타임라인·같은 길이의 A(우리 렌더)/B(원곡) 발췌 파일 목록(`<prefix>_<from>-<to>[_<label>]_A_우리_폰용.wav`, `…_B_원곡_폰용.wav`)과 시작 초 — 수작업 발췌와 샘플 단위 일치. `windows[]`에 `heard`·`max_drift_sec`·`silent`(아래 "같은 박인지 확인"), `join`이면 `summary.joined`(아래 "한 파일로 이어 듣기"). 모노로 섞인 파일에서 지워지는 소리가 있으면 `summary.stereo`. `phone: false`면 원본의 샘플레이트·채널·PCM 깊이를 지키고, 부동소수점 원본은 16비트 PCM으로 쓴다(`float_wav: true`면 32비트 부동소수점). 16비트 범위를 넘는 발췌는 피크 0.98로 줄이고 그 파일의 `gain_db`와 경고로 알린다 |
+| `downbeat_check` | `audio`(드럼 스템 또는 믹스), `bpm`, `beats_per_measure`(4), `candidates`(마디 1 시작 초 목록) **또는** `search`{around_sec, step eighth\|sixteenth\|beat}, `window_ms`(60), `band`(low = 킥 \| full), `out_json`, `overwrite` | 후보마다 예측 첫 박 ±창 안의 킥 수·비율·중앙 오차, 박 1·3 비율, 무작위 위상 기준선, `best`, `confidence`(high/medium/low), `phase_histogram`(`best` 위상에서 16분음표 칸마다 센 강한 피크 수). 모든 박에 킥이 있으면 박 위상만 확정되고 첫 박은 미결. `stereo`(좌우가 상쇄될 때만, 자리는 마디 대신 `seconds_at`) |
+| `lead_check` | `original_audio`, `notes_json` + 시간 지도(`bpm`+`first_downbeat_sec`(+`time_signature`, `measure_offset`) **또는** `render_meta`+`align_json`) / `mode`(`"voice"` 기본\|`"accompaniment"` = 화음·반주, 아래 "반주 음의 근거"), `source`(`"mix"` 기본\|`"stem"`), `pitch_mode`(`"sounding"`), `velocities`, `tick_shift`(0), `from_measure`·`to_measure`, `side_k`(`"auto"` 또는 0–2), `range_low`·`range_high`(생략 = 음들에서), `octave_shift`(12의 배수, 생략 = 자동), `pyin`(생략 = stem일 때 켬), `repet`(false), `sections`, `transcription`(노래 전사 파일, 선택)·`transcription_key`(`"auto"`)·`transcription_min_note_sec`(0.12), `keep_marked`(false), `detail`(false, 기본 mode만), `out_dir`, `name`, `overwrite` | 답은 짧다: 개수, 먼저 들어 볼 곳 `listen{wrong(확신이 큰 틀림 10음까지), timing(5곳까지)}`, 파일 경로, 뺀 것 `omitted`. `detail: true`면 구간과 틀림·보류 목록까지 싣는다. 파일은 어느 쪽이든 같다. `_leadcheck.json`: 음마다 `{index, pos, tick, measure, sec, sec_end, time_offset_ms, name, verdict(agree\|wrong\|uncertain), heard_pc, heard_name, heard_midi, heard_note, heard_confidence, heard_alternatives[], octave_relation, confidence, reasons[], transcription_pitch, transcription_agrees, evidence{voiced, level_rel_db, ridge_share_expected, s1_rel_expected, s2_rel_expected, s1_top, s2_top, ridge_top, steady_*, attack_ridge_top, pyin_*}}`, `summary{counts, transcription{notes_with_transcription, wrong_to_uncertain, uncertain_to_wrong, kept, ignored_short, ignored_out_of_key_slides, key}, sections[{name, from/to_measure, notes, agree, wrong, uncertain, wrong_at, uncertain_at}]}`, `wrong[]`, `uncertain[]`, `warnings[]`, `analysis{mode_used, side_k, side_k_fit_scores, octave_shift, tuning_cents, time_offset{global_offset_ms, phrases[], fit_at_global, fit_at_zero, at_search_edge}, ridge_band_midi, voiced_pct, …}`, `timing_sec`, `stereo`(좌우가 상쇄될 때만). 스템이면 음마다 `timing{…}`, `summary.timing{…}`, `summary.sections[].doubtful_at[]`, `doubtful[]`, `analysis.timing`(아래 "일치한 음의 박자"); `_leadcheck.md` = 구간 표 + 박자가 의심스러운 음 + 음마다 표 |
+| `vocal_agreement` | `transcription_path`(GAME CSV `onset,offset,pitch` 또는 탭 TXT), `notes_json` + 시간 지도(lead_check와 같음) / `pitch_mode`, `velocities`, `tick_shift`, `from/to_measure`, `sections`, `key`(`"auto"`\|`"none"`\|`"D major"`), `min_note_sec`(0.12), `slide_cents`(40), `head_sec`(1.0), `onset_tolerance_ticks`(24), `exclude_measures`([[첫, 끝]], 녹음→악보에서 뺌), `keep_marked`(false), `out_dir`, `name`, `overwrite` | `_vocal.json`: `total{score_notes, voice_heard, agree, score_to_recording_pct, sung_notes, covered, recording_to_score_pct, transcribed_notes, ignored_short, ignored_out_of_key_slides, onset_offset_ms_median, octave_relation_score_minus_sung, sung_not_in_arrangement, sung_outside_range(마디 범위를 준 때, 그 밖에서 부른 음 수. `recording_to_score_pct`는 이 음도 악보에 없는 음으로 센다), outside_recording}`, `sections[]`(같은 수를 구간마다), `score_disagreements[]`(악보 음·노래 음), `recording_not_in_score[]`(노래 음·그 자리의 악보 음), `score_no_voice[]`, `key`, `rules`; `_vocal.md` |
+| `compare_renders` | `a_wav`, `a_meta`, `b_wav`, `b_meta` / `from/to_measure`(A 번호), `top_n`, `b_measure_offset`(0) | `_ab.json`(기본 name `<A>_vs_<B>`): A의 n마디 ↔ B의 n+`b_measure_offset`마디끼리 박 코사인 평균 `score`, `rms_diff_db`(B−A), `only_a`·`only_b` 음이름. `measures[]`·`bottom[]`에 `measure`(A 번호)와 `b_measure`(B 번호), `b_measure_offset`, B에 짝이 없어 건너뛴 A 마디 `skipped_measures`·`skipped_count`. 오프셋이 있으면 요약문에 "27마디(B 29마디)"처럼 두 번호. `stereo`(좌우가 상쇄될 때만) |
+| `report` | (`align_json`, `chroma_json`, `onset_json`, `richness_json`, `balance_json`, `ab_json`, `b_chroma_json`, `b_onset_json`, `b_balance_json` 중 하나 이상) / `title`, `out_path`(절대), `b_measure_offset` | `_report.md`: 주의 문장, 정렬 요약(경고, 직선/경로 판정 포함), 마디별 표(유사도·빠진 음·더한 음·온셋 F·음 시작 렌더/원곡·밸런스 경고·A/B), 하위 마디 목록, `## 풍성함` 절(`richness_json`: 음 시작 수·대역 모양 차·가장 빈 마디), 밸런스 절(가중 방식). 받은 결과마다 좌우 상쇄와 손상된 샘플 알림도 옮겨 적는다. 답의 `onset_measures`·`onset_scored_measures`(B는 앞에 `b_`)는 온셋 결과의 전체 마디 수와 그중 실제로 비교한 마디 수다. `b_*_json`(B 렌더를 원곡과 비교한 결과)을 주면 표에 A·B 열을 나란히 둔다 |
 
 **정렬 의심 알림(`alignment`)**: `align_json`을 쓰는 도구(`excerpt_ab`·`chroma_compare`·`onset_compare`·`richness_compare`·`loudness_compare`·`lead_check`·`vocal_agreement`)는
 답에 `alignment{confidence, mapping_used, mapping_reason, repeat_ambiguous, ratio_at_bound, repaired_beats{count, in_range, measures}, segments[], warnings[]}`를
 싣고 `warnings`를 글로도 적는다(`excerpt_ab`를 제외한 도구는 결과 파일에도). 신뢰도가 낮음일 때는 언제나 알리고, 반복 구간, 비율이 범위 끝에 걸림, 고친 박, 의심스러운
-구간, 건너뜀 후보, `search_sec` 밖의 마디는 고른 마디에 걸릴 때만 알린다. 신뢰도가 낮음이면 그 마디가 원곡의 같은 대목인지 먼저 들어 본다. `excerpt_ab`에 `grid`를
+구간, 건너뜀 후보, `search_sec` 밖의 마디, 정렬이 놓지 않은 마디(`not_placed`), 정렬을 연장해 추정한 마디(`extrapolated`)는 고른 마디에 걸릴 때만 알린다. 신뢰도가 낮음이면 그 마디가 원곡의 같은 대목인지 먼저 들어 본다. `excerpt_ab`에 `grid`를
 주거나 `write_b: false`면 `alignment`는 `null`이다. `beat_repairs`가 없는 예전 정렬 파일은 읽을 때 몰린 박과 구간 경계 바로 밖의 잘못된 시각을 메모리에서 고치고, 고친 마디를
 경고에 적는다. 파일은 바꾸지 않는다.
 
@@ -150,17 +151,44 @@ claude mcp add --transport stdio mabi-ear '--' C:\Windows\System32\cmd.exe /c <�
 없어 무음을 채웠으면 `pad_start_sec`·`pad_end_sec`에 그 길이를 적는다. 두 쪽 모두 첫 마디 앞 `lead_in_sec`부터 들린다. 쌍마다 B의 크기를 A에 맞추고
 더한 값을 `b_gain_db`에 적는다. 그래서 세기만 고친 곳은 귀로 구별되지 않는다. 무음인 쪽이 있으면 맞추지 않고(`null`) 경고한다. `write_b: false`와는 함께 쓸 수 없다.
 
-**좌우 상쇄 알림(`stereo`)**: `stem_melody_notes`·`stem_bass_notes`·`stem_chords`·`lead_check`·`chroma_compare`·`structure_repeats`는 왼쪽과 오른쪽의
-평균을 듣는다. 두 쪽이 서로 지워져 평균이 채널보다 6 dB 넘게 작은 소리가 0.1초쯤 이상 이어지면, 결과에 `stereo` 블록이 생기고 답에 "경고: 좌우 상쇄"로
-시작하는 줄이 붙는다. 음과 판정은 알림이 있으나 없으나 같다. 블록이 없으면 찾지 못했거나 모노 파일이라는 뜻이고, 상쇄가 없다는 증거는 아니다.
+**좌우 상쇄 알림(`stereo`)**: 분석 도구는 왼쪽과 오른쪽의 평균을 듣는다. 두 쪽이 서로 지워져 평균이 채널보다 6 dB 넘게 작으면, 결과에 `stereo` 블록이
+생기고 답에 "경고: 좌우 상쇄"로 시작하는 줄이 붙는다. 음높이를 듣는 `stem_melody_notes`·`stem_bass_notes`·`stem_chords`·`lead_check`(기본 mode)·`chroma_compare`·
+`structure_repeats`는 0.1초쯤 이상 이어지는 소리를 음이름과 함께 알린다. 시각·타격·크기를 읽는 `align`·`onset_compare`·`richness_compare`·`compare_renders`·
+`stem_drum_hits`·`downbeat_check`는 마디 전체의 소리를 재어 음이름 없이 마디나 시각만 알린다(`chroma_compare`와 `structure_repeats`는 음이름을 짚지 못한 마디에서도 마디 전체를 잰다).
+음과 판정은 알림이 있으나 없으나 같다. 블록이 없으면 찾지 못했거나 모노 파일이라는 뜻이고, 상쇄가 없다는 증거는 아니다.
 
 - `signals[]{signal, files, range_midi, affected_pct, strongest, measures_at, measures_total, measures[{measure, bands[{note, hz, sec, loss_db}], bands_total}]}`:
-  상쇄가 잡힌 신호마다 하나. `loss_db`는 두 채널 세기의 평균 대비 좌우 합산 평균의 세기(0 = 같은 위상, −3 = 한쪽에만 있거나 서로 무관, −60 = 바닥), `affected_pct`는 도구가
-  듣는 음역의 소리 가운데 상쇄되는 대역의 몫, `sec`은 그 마디에서 상쇄되는 소리의 길이다. `measures`는 40마디까지, 마디마다 4대역까지 싣고 `measures_at`은 전부 싣는다.
-- `not_measured[]`: 채널이 셋 이상이라 재지 못한 파일. 답의 줄은 "재지 않았다"라고 적는다. 모른다는 뜻이다.
+  상쇄가 잡힌 신호마다 하나. `loss_db`는 두 채널 세기의 평균 대비 좌우 합산 평균의 세기(0 = 같은 위상, −3 = 한쪽에만 있거나 서로 무관, −60 = 바닥), `affected_pct`는 도구에
+  맡긴 부분의 소리 가운데 상쇄되는 몫(그래서 고른 마디에 따라 달라진다), `sec`은 그 마디에서 상쇄되는 소리의 길이다. `measures`는 40마디까지, 마디마다 4대역까지 싣고 `measures_at`은 전부 싣는다.
+- `range_midi`가 없는 신호는 마디 전체를 잰 것이고 `measures[{measure, loss_db}]`만 있다. 음이름을 댄 신호의 `whole_at`은 그 가운데 마디 전체로도 상쇄되는 마디다.
+- `signal`의 이름: `original`·`render`, `compare_renders`의 `a`·`b`(`b`는 B의 마디 번호), `stem`·`bass`·`harmony`, `structure_repeats`의 `texture`(드럼 파일), `downbeat_check`와 `phone_version`의 `input`.
+  `downbeat_check`는 마디 대신 `seconds_at`([[시작, 끝]], 초)에 적고, 답은 "0:04–0:08"처럼 쓴다. `align`은 신뢰도가 "높음"이 아니면 마디를 놓지 않은 원곡 구간에서 상쇄되는 초도
+  두 번째 `original`의 `seconds_at`에 적는다. 맞는 자리가 거기 있을 수 있다.
+- `handled`: 언제나 `"warned"`. 평균을 그대로 들었고 지워진 소리는 되살리지 않았다는 뜻이다.
+- `not_measured[]`: 재지 못한 것. 채널이 셋 이상인 파일(`channels`, 함께 더한 다른 파일은 잰다)과 손상된 샘플이 든 마디(`measures_at`이나 `seconds_at`)다. 답의 줄은 "재지 않았다"라고 적는다. 모른다는 뜻이다.
+- 소리로 치는 기준은 파일 전체에서 정한다. 큰 곳보다 30 dB 넘게 작은 곳은 쉬는 곳으로 보므로, 마디를 골라 물어도 전체를 물어도 같은 답이 나온다.
+- 마디 전체가 상쇄되면 무음이라고 하지 않는다. `chroma_compare`·`compare_renders`·`richness_compare`와 `report`는 "좌우 상쇄로 무음처럼 읽힌 … 마디"로 따로 적는다.
+  `one_sided_silence`와 `silent_measures`에는 그 마디도 들어 있다. 좌우 평균 소리를 기준으로 적는 값이기 때문이다.
 - `limit`: 쓴 기준. `lead_check`에 `source: "mix"`로 `side_k`가 0보다 크면 대역마다 `loss_side_k_db`도 있다.
 - 읽는 법: 그 마디의 그 음 부근에서는 "없음"·"틀림"·"약함"을 악보의 잘못으로 보지 않는다. 왼쪽과 오른쪽을 모노 파일 둘로 나눠 같은 도구를 각각 돌리거나 들어 본다.
-  `phone: true`로 만든 발췌는 모노로 섞여 그 소리가 또 지워지므로, 들려줄 때는 `phone: false`로 만든다.
+  `phone: true`로 만든 발췌는 모노로 섞여 그 소리가 또 지워지므로, 들려줄 때는 `phone: false`로 만든다. `phone_version`과 `excerpt_ab`는 모노로 섞은 파일에서 지워지는 소리를
+  스스로 알린다. `excerpt_ab`의 신호 이름은 `A <이름>`·`B <이름>`이고, 채널 수가 다른 두 쪽을 이어 모노가 된 파일도 알린다.
+
+**손상된 샘플(`damaged`)**: 부동소수점 WAV에는 숫자가 아닌 값(NaN, 무한대)이 든 샘플이 있을 수 있다. 오디오를 여는 도구는 그 값만 0으로 바꾸어 듣고 파일은 고치지 않는다.
+좌우를 함께 재는 분석(`lead_check`의 기본 mode, `stem_melody_notes`의 `ridge`, `stem_drum_hits`의 좌우 검사)은 그 순간의 모든 채널을 0으로 둔다. `lead_check`의 `accompaniment`는
+그런 샘플이 창에 든 음을 판정하지 않는다(`bad_samples`). 답에는 "경고: 파일 전체에서 손상된 샘플을 찾았습니다(1초 단위 표시)"로 시작하는 줄이, 결과에는
+`damaged[{file, seconds_at, handled}]`가 생긴다. 마디를 골라 물어도 파일 전체에서 찾은 자리를 적는다. `handled`는 `"values"`(그 값만), `"frames"`(그 순간의 모든 채널), `"left_out"`(판정하지 않음)의
+목록이다. 이름이 같은 파일이 둘이면 `A/mix.wav`처럼 폴더를 붙여 가른다.
+
+**녹음 밖의 시간(`outside_recording`)**: `first_downbeat_sec`는 녹음보다 앞이어도 된다(음수, 앞뒤로 36,000초까지). 0초보다 앞이나 녹음이 끝난 뒤에 놓인 부분은
+개수, 비율, 평균 어디에도 넣지 않고, 답이 "1–2마디는 녹음 밖이라 세지 않았다"처럼 한 번 알린다. 그 자리는 스템 도구가 결과의 `grid` 안에, `align`은 결과 맨 위에 적는다.
+
+- `stem_drum_hits`·`stem_bass_notes`·`stem_melody_notes`: 녹음된 첫 마디부터 센다. `note_time_pct`는 녹음된 시간으로 나눈다.
+- `stem_chords`: 반 박 이상 녹음된 박만 센다. 앞이 잘린 마디는 화음을 지키고, 녹음 밖의 박은 `measures[].beats`에 `null`로 남는다.
+- `structure_repeats`: 온전한 마디만 견준다. 반 박 넘게 잘린 첫 마디는 빼고 `cut_measure`에 적는다. 견줄 마디가 둘 미만인 `n_measures`나 전부 녹음 앞에 있는 `source_measures`는 `BAD_ARGUMENT`다.
+- `lead_check`: 녹음에 조금이라도 걸친 음만 판정한다. `accompaniment`는 녹음 밖의 음을 까닭 `outside_recording`으로 목록에 남긴다. 녹음 안에 음이 하나도 없으면 `BAD_ARGUMENT`다.
+- `vocal_agreement`: 0초보다 앞에서 끝난 악보 음을 뺀다. 녹음의 끝은 전사 파일로 알 수 없으므로 그 뒤의 음은 '목소리 없음'이다. 악보가 노래와 한 번도 겹치지 않으면 `BAD_ARGUMENT`다.
+- `align`: 시작을 고정했을 때 직선이 녹음 밖에 놓는 마디와 박을 비용과 편차에서 뺀다.
 
 **일치한 음의 박자(`lead_check`의 `timing`)**: '일치'는 음의 가운데쯤에서 음이름이 같다는 뜻이고, 옥타브와 시작·끝은 보지 않는다. `source: "stem"`이면 시작과
 끝을 따로 재서, 일치하지만 박자가 의심스러운 음을 `doubtful[]`과 md의 "박자가 의심스러운 음"에 늦음, 먼저, 길게 남음, 다시 침, 첫머리 순으로 싣는다. 종류
@@ -183,7 +211,7 @@ claude mcp add --transport stdio mabi-ear '--' C:\Windows\System32\cmd.exe /c <�
 - 곡 전체의 일정한 치우침은 먼저 빼고 `summary.timing.constant_offset_ms`에 적는다. 음 시작의 3분의 2 이상이 한 값의 반 칸 안에 모이지 않으면 이 값은
   null이고, 늦음과 먼저는 표시하지 않으며, `offset_groups[{offset_ms, notes, from, to}]`에 찾은 치우침을 셋까지 적는다. 그때는 `align`과 묶음이 바뀌는 마디를 살펴
   시간 지도부터 고친다.
-- `not_measured_at`은 일치인데 목소리가 그 음에 50 ms도 머물지 않은 음이라 음높이부터 들어 본다. `outside_recording_at`은 녹음 밖에 있는 음이다. `clipped`(`"start"`·
+- `not_measured_at`은 일치인데 목소리가 그 음에 50 ms도 머물지 않은 음이라 음높이부터 들어 본다. `outside_recording_at`은 녹음의 처음이나 끝에 걸려 재지 못한 음이다. 앞의 `offset_groups`와 이 두 목록은 파일에 있고, 답에는 `detail: true`일 때 나온다. `clipped`(`"start"`·
   `"end"`·`"both"`)는 녹음이 음 안에서 시작하거나 끝난다는 뜻이고, 녹음된 쪽 끝은 그대로 잰다.
 - 표시는 들어 볼 곳이지 곧장 고칠 곳이 아니다. 표시가 없다고 맞는 것도 아니다. 16분음표의 반만큼 어긋난 음은 절반쯤만 찾는다. `source: "mix"`면
   `summary.timing`은 `{measured: false, reason}`이다.
@@ -239,7 +267,13 @@ A의 n마디를 B의 n+k마디와 짝짓는다. `from_measure`/`to_measure`는 A
 - **스템 단서(`stem_bass_notes`)**: 베이스 스템 모노 22050 Hz, pyin(2048/256, `range_low`–`range_high`), 30–500 Hz 대역
   플럭스 온셋. 음은 온셋(또는 소리 시작)부터 대역 세기가 봉우리보다 12 dB 떨어지거나, 음높이가 0.8반음 넘게 60 ms 바뀌거나,
   다음 온셋까지. 음높이는 유성 프레임 반올림 MIDI의 중앙값. 격자에 맞추고(16 → 24틱, 32 → 12틱) 같은 시작은 긴 쪽을,
-  12틱 안에 이어지는 같은 음은 하나로 합친다(`reattacks`). 옥타브 애매: 음 안 pyin 프레임 15% 이상이 ±12, 기본음이 2배음보다
+  12틱 안에 이어지는 같은 음은 하나로 합친다(`reattacks`). `min_confidence`가 0.5보다 작으면(기본 0) **한 번 더 듣는다**. 스템의 가장 큰 소리에서 12 dB 안인데도 pyin이
+  유성으로 보지 않은 구간에서, pyin이 짐작한 음높이가 105 ms 이상 머물고 신호가 그 높이로 되풀이되며(강도 0.70 이상), 2배음이나 3배음이 양옆 사이보다 8 dB 이상 솟아 있고
+  그 자리에서 다른 음높이나 온셋이 시작하면 음으로 적는다. 더 짧은 소리가 같은 음높이의 음으로 이어지면 그 음의 첫머리로 본다. 이렇게 더한 음에는 `second_look: true`가 붙고
+  `confidence_label`은 low, `confidence`는 0.5보다 작다. pyin이 찾은 음은 건드리지 않고 빈자리만 채우므로 같은 음의 약한 것과 뚜렷한 것이 나란히 남을 수 있다(둘 다 pyin 음이거나
+  둘 다 `second_look`일 때만 합친다). 앞 음 안에서 시작한 음은 다음 빈 칸에 적되 `sec`은 소리가 난 시각 그대로 두므로 `grid_error_ticks`가 −12보다 작을 수 있다.
+  `min_confidence`가 0.5 이상이면 더 듣지 않고, pyin 음 가운데 low인 것도 빠진다(`bass` 검출기가 더한 음은 그 뒤에 들어가므로 남는다). 파이썬 함수 `stems.bass_notes_sec`의 음에도
+  `second_look`이 붙고, 첫머리를 되찾은 음에는 pyin이 잡은 시작 시각이 `tracked_t0`로 남는다. 옥타브 애매: 음 안 pyin 프레임 15% 이상이 ±12, 기본음이 2배음보다
   10 dB 넘게 약함, 한 옥타브 아래 대역이 기본음과 6 dB 안. 마디 근음: 마디 안 길이 × 세기, 첫 박 음 ×2, 가장 낮은 음 ×1.5로
   음이름을 더해 가장 큰 것.
 - **검출기(`detectors`, 두 스템 도구에서는 기본 끔)**: 규칙과 문턱값 전부는 `mabiear/detect.py` 첫머리 설명에 있다.
@@ -271,9 +305,13 @@ A의 n마디를 B의 n+k마디와 짝짓는다. `from_measure`/`to_measure`는 A
     센다. 한 시각에 타격이 여럿이면 크래시, 스네어·킥, 나머지 순으로 고른다. 그런 타격이 없으면 위의 규칙대로다. 개발용 여섯 곡에서 네 곡에 14번 있었고(그중 11번은 다음 박의 크래시나 스네어보다 69–104 ms 앞선 하이햇·라이드),
     사람이 받아 적은 악보가 있는 11번 중 9번은 크래시가 늦은 쪽 타격에 있었다.
   - `bass`(베이스): pyin이 음을 잘 못 잡는 마디(유성 비율 0.5 미만)의 빈 16분 칸에 다시 쳐진 아주 낮은 음(B1 이하)을 더한다.
-  - `bass-octave`(베이스): 그런 마디에서 MIDI 35–47 음이 파형상 두 배 주기가 0.03 넘게 더 뚜렷하면 한 옥타브 내린다. 차이가 그보다
+  - `bass-octave`(베이스): 한 옥타브 어긋난 낮은 음을 올리거나 내린다. 옮긴 음에는 `octave_ambiguous`와 까닭 `octave_raised`·`octave_lowered`가 붙고, 개수는 `raised`·`lowered`(꺼져 있으면
+    `would_raise`·`would_lower`)다. **올림**은 모든 마디의 MIDI 47 이하 음에 적용한다. 적힌 음의 3배음이 2배음·4배음보다 모두 8 dB 넘게 약하고, 5배음도 4·6배음 가운데 약한 쪽보다 크지 않으며,
+    기본음이 2배음보다 크지 않을 때 올린다. 기본음이 3 dB 이내로 더 크면 6배음이 5·7배음보다 8 dB 이상 솟았을 때만 올린다. 위쪽 배음이 없는 사인파는 옥타브를 가릴 수 없어 그대로 둔다.
+    **내림**은 `bass`처럼 pyin이 음을 잘 못 잡는 마디에서만 한다. MIDI 35–47 음 가운데 기본음이 2배음보다 12 dB 넘게 크고 한 옥타브 아래 음의 3배음이 따로 솟아 있는 음은 내린다(기본음이
+    거의 사라진 낮은 음의 2배음을 읽은 경우). 파형 주기로도 본다. 이런 마디의 MIDI 35–47 음에서 두 배 주기가 0.03 넘게 더 뚜렷하면 한 옥타브 내린다. 차이가 그보다
     작지만 같은 쪽을 가리키는 음(두 봉우리를 정수 지연 사이로 포물선 보간해서, 두 배 주기 > 0.7이고 0.01 넘게 더 뚜렷함)은
-    0.5초 안에 붙은 같은 음이 내려갔을 때 따라 내린다(한 소절에서 거듭 치는 같은 음은 같은 옥타브). 진짜 높은 음은 두 주기가
+    0.5초 안에 붙은 같은 음이 내려갔을 때 따라 내린다(한 소절에서 거듭 치는 같은 음은 같은 옥타브). 한 옥타브 아래 음의 3배음은 없고 적힌 음의 3배음이 살아 있으면 어느 규칙으로도 내리지 않는다. 진짜 높은 음은 두 주기가
     같게 나와 따라 내리지 않는다. 음 첫머리의 검사 창(6–128 ms)은 어택이 차지할 수 있다. 어택은 적힌 음의 주기로 되풀이되어
     한 옥타브 낮게 울리는 음도 두 검사에 다 걸리지 않는데, 그런 음은 창 전체가 음 안에 들어갈 때 60 ms 뒤에 같은 기울기 검사를
     다시 하고, 같은 쪽을 가리키면 위와 같이 옆의 내려간 같은 음을 따라 내린다(혼자서는 내리지 않는다). 검사 창은 음이 끝나는 곳
@@ -347,6 +385,17 @@ A의 n마디를 B의 n+k마디와 짝짓는다. `from_measure`/`to_measure`는 A
   소리 약함뿐이 아닐 때만 '보류'가 틀림(`transcription_confirms`) — 약한 소리를 전사 하나로 틀림으로 올리지 않는다;
   바뀐 수는 `summary.transcription`. 주지 않으면 결과는 그대로다. 시간 보정이 ±120ms 끝에 닿으면 `time_offset.at_search_edge`와
   경고(align이나 first_downbeat_sec로 다시), `side_k`를 0.5보다 크게 직접 주면 경고.
+- **반주 음의 근거(`lead_check`, `mode: "accompaniment"`)**: 화음에서는 여러 음이 함께 울리므로, 가장 센 음 하나를 고르는 대신 적힌 음마다 그 높이의 소리가 음의 시작에 있는지 잰다. 결과는
+  근거일 뿐 판정이나 수정 지시가 아니다. 왼쪽과 오른쪽을 따로 재어 세기를 합치므로 좌우에서 지워지는 소리도 남는다. 평균에서 6 dB 이상 작아지는 음에는 `cancellation`이 붙고, 그 양은
+  `mean_loss_db`다(기본 mode의 `stereo` 블록은 없다). 창은 시간 지도가 놓은 음의 시작부터 16분음표 길이까지(더 짧은 음은 그 끝까지)다.
+  - `supported`(있음): 그 높이의 소리가 양옆 반음보다 6 dB 이상 솟고(`local_peak`), 녹음 전체의 가장 큰 값에서 50 dB 안이고, 그 순간의 가장 센 소리에서 20 dB 안이다. `inconclusive`(보류): 쟀지만
+    조건을 채우지 못했다(`reasons`: `no_sound`·`quiet`·`under_stronger`·`no_separate_peak`). `not_measured`(재지 못함): 잴 수 없었다(`outside_recording`·`cut_by_edge`·`above_sample_rate`·`window_too_short`·`bad_samples`).
+    보류와 재지 못함은 그 음이 연주되지 않았다는 근거가 아니다.
+  - 낮은 음은 늘린 창으로 한 번 더 잴 때가 있다: 16분음표로는 이웃 반음과 가를 수 없는 음(120 BPM에서 D3 아래, 180 BPM에서 A3 아래)과, 양쪽 이웃보다 크지만 뚜렷이 갈리지 않아 보류가 된
+    음(120 BPM에서 D3–G#3, 180 BPM에서 A3–D#4). 이때 `window`는 `lengthened`이고, 답은 음의 시작이 아니라 `window_sec` 구간 전체를 잰 결과다. 16분음표의 답은 `first_window`에 남는다.
+  - `possible_sources`는 이 음이 2·3·4번째 배음일 수 있는 더 낮은 소리, `sources_not_checked`는 너무 낮아 가르지 못한 소리다. 무엇을 쟀고 어디에 답이 없는지는 `coverage`에 있다.
+  - 이 mode에서 `source`는 파일이 무엇인지 적어 두기만 한다. `side_k`·`range_low`·`range_high`·`octave_shift`·`pyin`·`repet`·`sections`·`transcription`·`transcription_key`·
+    `transcription_min_note_sec`를 기본값과 다르게 주거나 `detail: true`를 주면 `BAD_ARGUMENT`(`details.not_used_in_this_mode`)다.
 - **함께 쓰는 법(노래 리드)**: 노래·리드 **스템 + 노래 전사**를 먼저 쓴다 — `vocal_agreement`로 구간별 일치를 보고, `lead_check`에
   `source: "stem"`과 `transcription`을 주어 음 단위로 확인한다. 박자도 스템에서만 잰다. 전체 믹스만 있으면 `lead_check` 결과는 **의심 목록**이다(confidence
   0.6 이하): 귀로 확인할 자리로 쓰고, 그 자리의 음은 `heard_note`보다 `heard_alternatives`까지 함께 읽는다(반주 화음 음이 들린 음으로
@@ -374,7 +423,10 @@ A의 n마디를 B의 n+k마디와 짝짓는다. `from_measure`/`to_measure`는 A
   '악보에 없음'으로 세어진다.
 - **음 목록과 시간 지도(lead_check·vocal_agreement)**: `notes_json` = 브리지 `score_notes` 응답을 저장한 파일(`part: "all"`의
   `parts`, 여러 트랙이면 응답의 목록, 또는 `{tick, len, pitch}` 목록). `sounding_pitch`가 있으면 그것(`pitch_mode: "written"`이면
-  적은 음), `silent: true`(세기 0 음 포함)는 빼고 `inputs.notes.skipped.silent`로 센다. 시간 지도는 격자(`bpm`·`first_downbeat_sec`·`measure_offset`·`time_signature`, 스템 도구와 같음)
+  적은 음), `silent: true`(세기 0 음 포함)는 빼고 `inputs.notes.skipped.silent`로 센다. 브리지가 `role`로 표시한 머리 마디의 시그니처(`opening_cue`)와 조율음(`tuning_mark`)도 비교에서 뺀다. 그래서 표시가 있는 파일에는
+  `from_measure: 2`를 주지 않아도 된다. 시그니처는 악보 첫 마디에서 시작하고 네 음이 표시 없는 첫 음보다 앞에 있을 때만 통째로 뺀다. 곡 안에 들어 있는 표시된 음은 곡의 음으로 보고 비교하며
+  답에 그 자리를 알린다. 뺀 수와 자리는 `marked{left_out, kept, text}`에 있다. 표시는 모양을 보고 붙인 것이라, 마무리하지 않은 악보에서 한 파트만 저장한 파일의 첫 마디가 그 모양이면 곡의 네 음도
+  빠진다. `keep_marked: true`면 소리 나는 음을 모두 견준다. 시간 지도는 격자(`bpm`·`first_downbeat_sec`·`measure_offset`·`time_signature`, 스템 도구와 같음)
   또는 `render_meta`(마디마다 틱) + `align_json`(마디·박의 원곡 시각, 박 사이는 직선이고 렌더의 템포가 마디나 박 안에서 바뀌면 그 자리에서 꺾는다). 음 목록·align JSON은 출력 폴더에 있어도 된다.
 - **정렬 신뢰도**: `mean_path_cost`(경로 위 크로마 코사인 거리 평균, 0=같음) < 0.15이고 무작위 짝(baseline)의
   절반 미만이면 "높음", < 0.3이고 0.75배 미만이면 "보통", 아니면 "낮음".
@@ -383,7 +435,9 @@ A의 n마디를 B의 n+k마디와 짝짓는다. `from_measure`/`to_measure`는 A
 
 ## 4. 분석 기본값
 
-- 오디오 읽기: `soundfile`(libsndfile 1.2.2). WAV·FLAC·**MP3 읽힘**(확인함), **m4a는 미지원**(`AUDIO_READ_FAILED`).
+- 오디오 읽기: `soundfile`(libsndfile 1.2.2). WAV·FLAC·**MP3·OGG 읽힘**(확인함), **m4a는 미지원**(`AUDIO_READ_FAILED`).
+  MP3와 OGG는 고른 마디만 읽어도 파일을 처음부터 이어서 푼 것과 같은 소리를 쓴다. 처음부터 이어서 푸는 동안 지나간 온전한 구간마다 확인값을 남기고, 다음에 건너뛰어 읽을 때는 확인값과 맞는 구간만 쓴다.
+  아직 풀지 않은 뒤쪽을 물으면 밀려난 값이 없어도 처음부터 다시 풀 수 있다. 확인값이 밀려났거나 맞지 않을 때도 그렇다. 그래서 이런 파일은 WAV보다 조금 더 걸릴 수 있다.
   분석용으로 **채널 평균 모노 → 22050Hz 리샘플**(soxr_hq). `audio_info`만 원래 샘플레이트·채널.
 - 크로마: `librosa.feature.chroma_cqt`, hop 512(약 23ms), 프레임마다 L2 정규화. 파일 최대 RMS보다 50dB 넘게
   작은(또는 -100dBFS 미만) 프레임은 12음이 같은 '평평한' 벡터로 둔다. 신호가 34초를 넘으면 30초 블록(앞뒤 2초
@@ -432,6 +486,14 @@ A의 n마디를 B의 n+k마디와 짝짓는다. `from_measure`/`to_measure`는 A
   시작해 `confidence_notes`의 까닭마다 한 단계씩 내린다: 짧아서 비율을 확인하지 못함, 비율이 범위 끝에 걸림(`ratio_at_bound`), 다른 비율이 0.02 넘게
   더 맞음, 다른 위치 점수가 97% 이상, 이웃 구간과 이어지지 않거나 원곡 순서가 나머지와 어긋남. 대목을 일부러 옮긴 편곡도 마지막 까닭이 붙으므로
   그때는 들어 보고 정한다. 이런 까닭이 있으면 경고가 그 구간을 알리고, 전체 신뢰도는 가장 낮은 구간의 신뢰도를 넘지 않는다.
+- **시그니처 마디(`lead_in`)**: 렌더 메타의 `lead_in_measures`가 시그니처라고 적은 앞머리 마디는 어느 `mapping`에서나 원곡에 놓지 않고, 답에서 그 마디와 비교를 시작할 마디 번호를 알려 준다. **`chroma_compare`·`onset_compare`·`richness_compare`·`loudness_compare`는
+  이 마디를 스스로 빼지 않는다.** `lead_check`와 `vocal_agreement`는 표시된 음을 뺀다(3절 "음 목록과 시간 지도"). 범위를 주지 않으면 시그니처까지 견주어 평균이 낮아지므로, 답이 말한 번호를 `from_measure`로 준다. `lead_in{measures, set_aside, source, text}`에서 `source`는
+  `meta`(메타의 표시) 또는 `render`(소리로 판단)다. 렌더 전체가 시그니처이거나 `segments`로 준 구간에 든 마디는 곡의 마디로 놓는다. 목록이 비어 있으면 시그니처가 없다는 뜻이고 소리로 다시
+  판단하지 않는다. `keep_lead_in: true`는 시그니처 판정만 끄고 그 마디를 곡의 마디로 놓는다.
+  - 메타에 목록이 없는 렌더는 소리로 판단한다(`mapping: "linear"`는 판단하지 않음): `score_finalize`가 쓰는 리듬과 뒤의 쉼이 들리고, 원곡의 해당 위치와 맞는 정도가 뒤따르는 마디들보다 떨어지거나 원곡에 견줄 소리가
+    없을 때 뺀다. 한계는 6절에 있다.
+  - 경로는 음악이 있는 마디만 따라간다. 앞뒤의 쉬는 마디는 `not_placed{before, after, music_render_sec, text}`에 적고, 마디 표의 원곡 시각은 이웃 마디에서 이어 추정한 값이다(`linear`는 직선 그대로라 놓지 않는
+    것은 시그니처뿐). 음악 뒤에 작게라도 울리는 마디는 정렬을 연장해 놓고 `extrapolated{measures, render_sec, text}`에 적는다. 원곡에 같은 대목이 있는지 들어 본다.
 - **건너뜀 찾기(`segment_candidates`)**: `segments`를 주지 않아도(비율 범위 제한, 마디 8개 이상) 4마디 창을 2마디씩 옮기며
   전역 비율 그대로 원곡에서 가장 잘 맞는 위치를 찾는다(`local_offsets[]` = 창마다 `{measures, render_from_sec, render_to_sec, shift_sec, score_on_line, score_best, jump}`).
   최적 위치가 전역 직선에서 원곡 2초 넘게 떨어지고 그 점수가 직선 위 점수보다 0.05 넘게 높으면 후보로 보고(직선 위치와
@@ -515,6 +577,12 @@ A의 n마디를 B의 n+k마디와 짝짓는다. `from_measure`/`to_measure`는 A
 - 곡 전체 대 곡 전체(약 3분 대 약 3분): 약 5초, 최대 작업 집합 약 360MB, 최대 커밋 약 340MB(자유 DTW 때 측정.
   범위 제한 방식은 첫 호출 약 5초, 크로마 캐시 뒤 약 1.9초, 메모리는 다시 재지 않음).
 - 범위 제한 정렬(약 20초 렌더 대 약 3분 원곡): 첫 호출 약 3.2초(대부분 원곡 크로마), 같은 서버의 다음 렌더 약 0.25초.
+- **기억하는 값**: 서버는 켜져 있는 동안 파일에서 계산한 값을 메모리에 둔다(디스크에는 쓰지 않음). 작은 값에 32 MiB, 큰 값에 224 MiB, 합해서 256 MiB까지다. 각 공간이 차면 그 안에서 오래 쓰지 않은 것부터 버리고, 필요할 때 다시 계산한다.
+  256 MiB는 기억하는 값만 센 양이다. 분석하는 동안 쓰는 메모리와, 다 쓴 뒤 프로세스가 아직 쥐고 있는 메모리는 여기에 더해진다.
+- **첫 호출과 다음 호출**: 어디가 무음이고 어디서 좌우가 상쇄되는지 판단하려면 녹음 전체를 읽어야 한다. 이 판단은 서버를 켠 뒤 그 파일에 대한 첫 호출에서 하고, 파일이 바뀌지 않고 값이 남아 있는 동안 다시 쓴다.
+  그래서 되풀이하는 분석은 파일 전체를 읽는 일을 일부 건너뛴다. 듣는 음역이 다른 도구를 부르거나 음역 인자를 바꾸면 그 음역으로 한 번 더 읽고, 파일 전체를 내보내는 `phone_version`은 부를 때마다 전부 읽는다.
+- 좌우가 다른 약 260초 스테레오 파일(44.1 kHz)로 잰 `chroma_compare`: 첫 호출은 WAV 3.9초, MP3 4.3초, OGG 4.4초이고, 같은 파일의 다른 마디는 0.09초, 0.18초, 0.13초다.
+  첫 호출은 이 판단이 없던 0.8.0보다 차례로 0.4초, 0.8초, 1.0초 길다. `phone_version`의 첫 호출은 0.6초, 1.3초, 1.5초 길다.
 
 ## 6. 알려진 한계
 
@@ -545,10 +613,15 @@ A의 n마디를 B의 n+k마디와 짝짓는다. `from_measure`/`to_measure`는 A
   경우는 경고가 나오지 않는다 — 필요하면 `buried_include_unpitched: true`로 본다.
 - 반주가 섞인 원곡 녹음과 악기 하나의 렌더를 비교하면 크로마 유사도는 원래 낮다(보컬·드럼·효과음). 절대값보다
   마디 사이 순위를 본다.
-- mp3는 인코더 지연(수십 ms)이 있을 수 있다. 오프셋에 그대로 반영된다.
+- mp3는 인코더 지연(수십 ms)이 있을 수 있다. 오프셋에 그대로 반영된다. MP3로 잰 값 몇 가지는 0.8.0과 조금 다르다. 0.8.0은 손실 압축 파일을 중간부터 읽을 때 그 부분의 첫머리를 잘못 읽었다.
+- **바뀐 파일**: 파일이 바뀌면 새로 읽는다. 경로, 크기, 수정 시각, 파일 번호, 마지막 변경 시각이 모두 그대로면 바뀐 줄 알아채지 못하고, 기억한 값이 밀려나거나 서버를 다시 켤 때까지 예전 내용으로 답한다.
+  NTFS에서는 메모리 매핑으로 고쳐 쓴 파일이나, 같은 크기로 아주 짧은 사이에 거듭 덮어쓴 파일이 그럴 수 있다. FAT32와 exFAT에는 변경 시각이 없어, 크기와 수정 시각을 그대로 두고 덮어쓴 파일도 그렇다. 새 이름으로 저장하면 새로 읽는다.
 - `OPENBLAS_NUM_THREADS=1`: numpy의 OpenBLAS가 코어 수만큼 버퍼를 잡아 16코어에서 커밋이 약 500MB 늘어나는 것을
   막는다. 이 분석은 BLAS를 거의 쓰지 않아 속도 차이는 없었다.
-- 도구는 한 번에 하나씩 실행한다(서버 안 잠금). 긴 분석 중 다른 호출은 기다린다.
+- **시그니처 마디의 한계(`align`)**: 메타의 표시는 음의 모양으로 정한다. 첫 마디의 음높이와 길이가 시그니처와 똑같으면 손으로 쓴 음악이나 나중에 더한 트랙도 시그니처로 적히고, `keep_lead_in: true`로
+  다시 정렬하면 돌아온다. `lead_in_measures`가 없는 렌더(0.8.0까지의 브리지, 다른 프로그램)는 소리로 판단하는데, 바이올린 하나처럼 천천히 커지는 소리만 있으면 시그니처를 알아듣지 못해 1마디가
+  곡에 남는다. 원곡의 그 자리와 우연히 맞는 시그니처도 남고, 하프나 실로폰이 같은 리듬으로 시작하는 곡의 첫 마디는 거꾸로 빠질 수 있다. 지금 브리지로 다시 렌더하면 메타가 알려 준다.
+- **`mapping: "path"`의 시작**: 시그니처를 뺀 뒤에도 드물게 곡의 시작이 0.8.0보다 늦게 놓인다(시험한 332개 가운데 2개). 아주 느린 독주 선율과, 되풀이되는 드럼이라 곡 안의 자리를 찾지 못한 경우였다.
 - `phone_version`(출력 `out`을 안 주면 입력 WAV 옆 `폰용\`)과 `excerpt_ab`(`out_dir`를 안 주면 렌더 WAV 옆 `변형\폰용\`, `phone: false`면 `변형\`)는
   `--out-dir`·`MABIBRIDGE_OUT`이 아니라 입력 옆에 쓴다. 보호 폴더 규칙은 그대로 적용된다.
 - **스템 단서의 한계**: 라이드와 오픈 하이햇은 둘 다 긴 고역 감쇠라 잘 갈리지 않는다(라이드는 언제나 낮은 신뢰도).
@@ -558,14 +631,20 @@ A의 n마디를 B의 n+k마디와 짝짓는다. `from_measure`/`to_measure`는 A
   v12 측정이라 세기 제안은 대략이다. 베이스: 같은 음높이로 붙어 이어지는 음은 사이 온셋이 약하면 앞 음에 붙는다(합성 시험에서
   쉼 없이 이어 친 G1 → F#1의 F#1 시작이 24틱 늦게 잡힘). 슬라이드·고스트 음·`min_note_ticks`보다 짧은 음은 빠진다. pyin은 곡
   전체(3분)에 약 30초 걸린다.
+- **`stem_bass_notes`가 한 번 더 들은 음의 한계**: 심하게 일그러진 킥이나 배음이 있는 드럼의 꼬리가 약한 베이스 음으로 적힐 수 있다. 이런 음은 `second_look: true`이고 신뢰도가 낮으니 들어 보고,
+  모두 빼려면 `min_confidence: 0.5`를 준다. `bass-octave`는 3배음이 없고 6배음이 센 음을, 맞게 적힌 음인데도 한 옥타브 올릴 수 있다.
 - **lead_check의 한계(0.5.0 평가)**: 8마디 심은 음 시험(원곡 믹스와 보컬 스템 둘, 시간 지도 ±60ms·템포 ±0.5%와 그 조합까지)에서는
   틀린 음을 5–6개 찾고 멀쩡한 음을 틀림으로 한 적이 없었지만, 한 예로 밴드 곡 한 곡 전체를 **전체 믹스**로 보면 맞다고 본 음의 10% 가까이를 틀림으로 냈고(confidence는 모두 0.6 이하) — 반주의
   화음 음이 노래보다 세게 잡히는 곳이다 — 같은 곡을 **보컬 스템**으로 보면 1% 안팎이었다(곡 하나의 측정값이며 곡마다 다르다). 믹스
   결과는 의심 목록으로만 쓰고 스템과(있으면) 노래 전사로 확인한다.
   판정은 음이름만 본다. 시작과 끝은 스템에서 `timing`으로 따로 재고, 화음·밸런스는 보지 않는다. 화음 코러스·더블링 구간에서는 더 센 목소리를 듣는다.
+- **반주 음의 근거(`mode: "accompaniment"`)의 한계**: `supported`는 악보가 맞다는 증거가 아니다. 밀렸거나 틀린 음도 다른 파트의 음이나 배음 위에 떨어지면 `supported`가 되고, 드문 일이 아니다.
+  시간 지도가 수십 ms 어긋나거나 소리가 늦게 시작하면 답이 달라지므로 보류가 많으면 `align`이나 `first_downbeat_sec`부터 본다. 반음 간격으로 비슷한 크기로 울리는 두 음은 서로를 가린다. A4 = 440 Hz로만 잰다.
+  가장 큰 값이 −60 dBFS보다 작은 녹음에서는 소리가 또렷해도 `supported`가 나오지 않고 "거의 무음이다"라고 경고한다. 파일의 소리를 키워 다시 묻는다.
 - **좌우 상쇄 알림이 못 보는 것**: 같은 반음 자리의 더 큰 가운데 소리에 가려진 상쇄(130 Hz쯤 아래에서는 바로 옆 반음의 소리에 가려진 것도). 한쪽 채널에만 있는 소리는
-  알리지 않는다. 좌우가 다른 저음 잡음도 알림을 낼 수 있어, C3 아래의 음이름은 실제 음이 아닐 수 있다. 평균을 듣지만 상쇄를 확인하지 않는 도구는 `align`·
-  `onset_compare`·`richness_compare`·`balance`·`compare_renders`·`stem_drum_hits`·`downbeat_check`·`phone_version`이다.
+  알리지 않는다. 좌우가 다른 저음 잡음도 알림을 낼 수 있어, C3 아래의 음이름은 실제 음이 아닐 수 있다. 마디 전체로 재는 알림은
+  다른 소리 밑에서 한 파트만 지워지는 것, 짧은 타격, 마디의 일부만 지워지는 것, 파일에서 가장 큰 1초 구간보다 30 dB 넘게 작거나 −80 dBFS보다 작은 마디를 보지 못한다. 모노 녹음에서 뽑은 스템은 쉬는 곳의
+  찌꺼기가 그 기준보다 크면 상쇄로 알릴 수 있다. 평균을 듣지만 상쇄를 확인하지 않는 도구는 우리 렌더만 읽는 `balance`다.
 - **ridge 받아 적기의 한계**: 악기 솔로 8마디(참고로 쓴 다른 채보 50음과 대조)에서 같은 음 42(salience 41), 옥타브 틀림 1(3), 더한 음 3(6), 빠진 음
   6(2). 샌 반주를 빼다 그 자리의 약한 리드 음도 빠질 수 있고, 셋잇단 격자(`triplets`)는 이 솔로에서 오히려 나빴다(기본 끔).
 - **전사 도구의 한계**: `stem_melody_notes`는 한 줄만 낸다. 화음 코러스·하모니·보컬 찹은 가장 센 줄로 접히거나 빠지고, 겹친
@@ -583,7 +662,7 @@ A의 n마디를 B의 n+k마디와 짝짓는다. `from_measure`/`to_measure`는 A
 
 ```bat
 rem analysis 폴더에서, requirements-dev.txt를 깐 파이썬으로
-rem 합성 신호 pytest(임시 폴더는 .cache\pytest-tmp). test_align_auto_richness.py = auto 정렬·richness·K-가중·stdio richness_compare. test_loudness.py = 믹스 안 크기(알려진 이득 차, 한쪽 여러 파일, 다른 샘플레이트·채널, 정렬표 적용, 한쪽 무음, 창 합치기와 그 일관성, 구간별 정렬, 빈 파일, 짧은 믹스, 기준값, 거절된 호출). test_align_segments.py = 짧은 search_sec·ratio_at_bound·auto 튐·구간별 정렬·건너뜀 찾기. test_align_times.py = 마디·박 시각 표(몰린 박·구간 경계·짧은 구간의 비율·첫 마디 시각). test_align_doubts.py = 정렬 의심 알림이 이를 쓰는 도구까지 전달되는가. test_align_consumers.py = 구간별 정렬을 읽는 도구들, 소리 없는 음. test_align_edges.py = 예전 파일의 구간 경계, 마디 안의 템포 변화와 자른 자리. test_excerpt_same_beat.py = excerpt_ab의 A와 B가 같은 박인가. test_excerpt_join.py = 이어 붙인 파일과 두 판 비교. test_onset_bar_lines.py = 조금 밀린 정렬과 마디 첫 박. test_richness_silence.py = 무음 마디. test_stems_drum_bass.py = 합성 드럼·베이스 스템(stem_drum_hits·stem_bass_notes, 드럼 키 표)·balance 실로폰 분류·리드 여유. test_melody_chords_structure.py = 합성 노래 스템(stem_melody_notes)·합성 화음 진행(stem_chords)·합성 곡 형식(structure_repeats)·모르는 인자 이름과 BAD_ARGUMENT 별칭. test_report_listen_downbeat.py = 구간 경고 보고서·phone_version·excerpt_ab·downbeat_check. test_portable.py = 다른 PC 기본값(출력 폴더·프로젝트 파일·보호 폴더·run_ear.py -I). test_tools.py·test_stdio.py = 도구 공통 규칙과 stdio 대화. test_ear050.py = align 고정 인자, lead_check(심은 틀린 음·맞는 줄·약한 구간·가운데/옆 믹스·render_meta+align 시간 지도), ridge 옥타브·샌 반주, vocal_agreement 양방향(합성 소리만)
+rem 합성 신호 pytest(임시 폴더는 .cache\pytest-tmp). test_align_auto_richness.py = auto 정렬·richness·K-가중·stdio richness_compare. test_loudness.py = 믹스 안 크기(알려진 이득 차, 한쪽 여러 파일, 다른 샘플레이트·채널, 정렬표 적용, 한쪽 무음, 창 합치기와 그 일관성, 구간별 정렬, 빈 파일, 짧은 믹스, 기준값, 거절된 호출). test_align_segments.py = 짧은 search_sec·ratio_at_bound·auto 튐·구간별 정렬·건너뜀 찾기. test_align_times.py = 마디·박 시각 표(몰린 박·구간 경계·짧은 구간의 비율·첫 마디 시각). test_align_doubts.py = 정렬 의심 알림이 이를 쓰는 도구까지 전달되는가. test_align_consumers.py = 구간별 정렬을 읽는 도구들, 소리 없는 음. test_align_edges.py = 예전 파일의 구간 경계, 마디 안의 템포 변화와 자른 자리. test_excerpt_same_beat.py = excerpt_ab의 A와 B가 같은 박인가. test_excerpt_join.py = 이어 붙인 파일과 두 판 비교. test_onset_bar_lines.py = 조금 밀린 정렬과 마디 첫 박. test_richness_silence.py = 무음 마디. test_stems_drum_bass.py = 합성 드럼·베이스 스템(stem_drum_hits·stem_bass_notes, 드럼 키 표)·balance 실로폰 분류·리드 여유. test_melody_chords_structure.py = 합성 노래 스템(stem_melody_notes)·합성 화음 진행(stem_chords)·합성 곡 형식(structure_repeats)·모르는 인자 이름과 BAD_ARGUMENT 별칭. test_report_listen_downbeat.py = 구간 경고 보고서·phone_version·excerpt_ab·downbeat_check. test_portable.py = 다른 PC 기본값(출력 폴더·프로젝트 파일·보호 폴더·run_ear.py -I). test_tools.py·test_stdio.py = 도구 공통 규칙과 stdio 대화. test_ear050.py = align 고정 인자, lead_check(심은 틀린 음·맞는 줄·약한 구간·가운데/옆 믹스·render_meta+align 시간 지도), ridge 옥타브·샌 반주, vocal_agreement 양방향(합성 소리만). test_support.py = lead_check의 accompaniment mode. test_stereo_measures.py = 음높이를 읽지 않는 도구의 상쇄 알림(무음과 가르고 값은 그대로). test_playback_loss.py = 모노로 만든 듣기 파일이 잃는 소리. test_bass_open.py = stems.bass_notes_sec가 상쇄로 답하지 못한 초. test_audio_parts.py = 압축 파일의 한 부분과 전체가 같은 샘플인가. test_damaged_samples.py = 숫자가 아닌 샘플이 든 파일. test_kept.py = 기억한 값으로 답해도 처음과 같은 답인가, 기억하는 양의 한계, 바뀐 파일.
 <설치>\analysis\.venv\Scripts\python.exe -X utf8 -m pytest -q
 ```
 

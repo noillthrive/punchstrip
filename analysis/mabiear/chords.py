@@ -38,7 +38,7 @@ from pathlib import Path
 
 from . import io
 from .io import EarError, r
-from .stems import Grid
+from .stems import Grid, bars_outside, outside_block
 
 log = logging.getLogger("mabiear.chords")
 
@@ -232,6 +232,14 @@ def _beat_chroma(C, t, beats):
     return out
 
 
+def recorded(beats):
+    """True for each beat with at least half of its length after the start of the recording (second 0)."""
+    import numpy as np
+
+    b = np.asarray(beats)
+    return b[:-1] + b[1:] >= -1e-9
+
+
 def _beat_power_db(y, beats):
     """Mean power (dB re full scale) of y between consecutive beat times."""
     import numpy as np
@@ -288,17 +296,22 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
     beat_sec = g.beat_ticks / 96 * g.quarter_sec
     n_beats = whole_units(dur - first, beat_sec)
     n_beats -= n_beats % num
+    # bars before the recording are not read and stand in no count: whole ones, and one with not even half a beat recorded
+    skip = bars_outside(bpm, first, num, den)
+    skip += 0 if first + (skip * num + num - 0.5) * beat_sec >= -1e-9 else 1
+    n_beats -= skip * num
+    beats = first + beat_sec * (skip * num + np.arange(max(0, n_beats) + 1))
+    heard = recorded(beats)
     if n_beats < num:
         raise EarError("BAD_ARGUMENT", "한 마디도 들어가지 않습니다(first_downbeat_sec 뒤가 너무 짧음).", {})
-    beats = first + beat_sec * np.arange(n_beats + 1)
-    yh = librosa.effects.harmonic(y, margin=2.0)
-    ch = librosa.feature.chroma_cqt(y=yh, sr=SR, hop_length=HOP, bins_per_octave=36, n_octaves=7)
+    ch, rms = io.kept([*paths, *subtract], ("harmony", len(paths)), lambda: (
+        librosa.feature.chroma_cqt(y=librosa.effects.harmonic(y, margin=2.0), sr=SR, hop_length=HOP, bins_per_octave=36, n_octaves=7),
+        librosa.feature.rms(y=y, hop_length=HOP)[0]))
     tch = librosa.frames_to_time(np.arange(ch.shape[1]), sr=SR, hop_length=HOP)
-    rms = librosa.feature.rms(y=y, hop_length=HOP)[0]
     edb_f = 20 * np.log10(rms + 1e-9)
     edb = np.array([edb_f[(tch >= beats[k]) & (tch < beats[k + 1])].mean() if np.any((tch >= beats[k]) & (tch < beats[k + 1]))
                     else -120.0 for k in range(n_beats)])
-    silent = (edb < np.percentile(edb, 95) - SILENT_REL_DB) | (edb < SILENT_ABS_DBFS)
+    silent = (edb < np.percentile(edb[heard], 95) - SILENT_REL_DB) | (edb < SILENT_ABS_DBFS) | ~heard
     B = _beat_chroma(ch, tch, beats)
     Bn = B / (B.max(1, keepdims=True) + 1e-9)
     # bass chroma
@@ -313,19 +326,23 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
     if pr["bass_mode"] == "salience":
         from .melody import BPS, salience, whiten
 
-        # CQT from lo_b over 5 octaves (harmonics of the bass range), whitened harmonic salience as in melody.py
-        Cm = np.abs(librosa.cqt(yb, sr=SR, hop_length=HOP, fmin=float(librosa.midi_to_hz(lo_b)), n_bins=60 * BPS,
-                                bins_per_octave=12 * BPS))
-        sal = salience(whiten(Cm, 0.5))
-        band = sal[:nb_b * BPS]
-        tb = librosa.frames_to_time(np.arange(band.shape[1]), sr=SR, hop_length=HOP)
-        # keep the strongest bass candidate per frame (a bass line is one note at a time)
-        top = np.zeros_like(band)
-        idx = np.argmax(band, 0)
-        top[idx, np.arange(band.shape[1])] = band.max(0)
-        bc = np.zeros((12, band.shape[1]))
-        for i in range(band.shape[0]):
-            bc[int(round(lo_b + i / BPS)) % 12] += top[i]
+        def strongest():
+            # CQT from lo_b over 5 octaves (harmonics of the bass range), whitened harmonic salience as in melody.py
+            Cm = np.abs(librosa.cqt(yb, sr=SR, hop_length=HOP, fmin=float(librosa.midi_to_hz(lo_b)), n_bins=60 * BPS,
+                                    bins_per_octave=12 * BPS))
+            sal = salience(whiten(Cm, 0.5))
+            band = sal[:nb_b * BPS]
+            # keep the strongest bass candidate per frame (a bass line is one note at a time)
+            top = np.zeros_like(band)
+            idx = np.argmax(band, 0)
+            top[idx, np.arange(band.shape[1])] = band.max(0)
+            bc = np.zeros((12, band.shape[1]))
+            for i in range(band.shape[0]):
+                bc[int(round(lo_b + i / BPS)) % 12] += top[i]
+            return bc
+
+        bc = io.kept([*paths, *subtract] if bass_path is None else [bass_path], ("bass chroma", lo_b, nb_b, len(paths) if bass_path is None else 0), strongest)
+        tb = librosa.frames_to_time(np.arange(bc.shape[1]), sr=SR, hop_length=HOP)
     else:
         Cb = np.abs(librosa.cqt(yb, sr=SR, hop_length=HOP, fmin=float(librosa.midi_to_hz(lo_b)), n_bins=nb_b))
         tb = librosa.frames_to_time(np.arange(Cb.shape[1]), sr=SR, hop_length=HOP)
@@ -362,7 +379,10 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
 
     beats_out = []
     for i in range(n_beats):
-        tk = g.tick0 + i * g.beat_ticks
+        if not heard[i]:
+            beats_out.append(None)
+            continue
+        tk = (measure_offset - 1) * g.tpm + (skip * num + i) * g.beat_ticks
         pos, m, b, _ = g.pos(tk)
         if silent[i]:
             beats_out.append({"pos": pos, "measure": m, "beat": b, "chord": "N", "root": None, "quality": None,
@@ -382,10 +402,11 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
         w = np.ones(num)
         w[0] = 1.5
         ok = ~silent[sl]
-        m_no = measure_offset + mi
+        m_no = measure_offset + skip + mi
+        seq = [b and b["chord"] for b in beats_out[sl]]                    # None: a beat before the recording
         if not ok.any():
             measures.append({"measure": m_no, "chord": "N", "root": None, "quality": None, "confidence": 0.0,
-                             "beats": ["N"] * num, "voicing": None})
+                             "beats": seq, "voicing": None})
             continue
         tot = (S[sl][ok] * w[ok][:, None]).sum(0)
         j = int(np.argmax(tot))
@@ -395,7 +416,6 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
         ag, inv = bass_info(bvec, rt, q)
         v = voicing(rt, q, vrange[0], vrange[1], vsize, prev_v)
         prev_v = v or prev_v
-        seq = [beats_out[mi * num + k]["chord"] for k in range(num)]
         alt = [int(x) for x in np.argsort(-tot)[:4] if int(x) != j][:2]
         measures.append({"measure": m_no, "chord": chord_label(rt, q) + (f"/{inv}" if inv else ""),
                          "root": io.PITCH_NAMES[rt], "root_pc": rt, "quality": q,
@@ -418,14 +438,16 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
             for p in m["voicing"]:
                 placements.append({"tick": t0, "len": tpm, "pitch": p, "vel": 8, "pos": f"{m['measure']}:1:0"})
     return {"grid": {"bpm": bpm, "first_downbeat_sec": first, "time_signature": f"{num}/{den}",
-                     "ticks_per_measure": tpm, "measure_offset": measure_offset, "beats": n_beats,
-                     "measures": n_meas},
+                     "ticks_per_measure": tpm, "measure_offset": measure_offset, "beats": int(heard.sum()),
+                     "measures": n_meas, **outside_block(
+                         [[measure_offset, measure_offset + skip - 1]] if skip else [],
+                         **({} if heard.all() else {"beats": {"measure": measure_offset + skip, "count": int(np.sum(~heard))}}))},
             "key": {"used": key_name(kk), "given": key is not None, "estimated": key_name(k_est),
                     "estimated_r": r(k_r, 3), "second": key_name(k2), "second_r": r(k2_r, 3)},
             "method": {"chroma": "chroma_cqt of the HPSS harmonic part, beat means", "bass": bass_src,
                        "qualities": quals, "change_cost": CHANGE_COST, "bass_weight": BASS_W,
                        "key_bonus": [KEY_IN, KEY_FUNC], "voicing_range": list(vrange), "voicing_size": vsize},
-            "measures": measures, "beats": beats_out if per_beat else None,
+            "measures": measures, "beats": [b for b in beats_out if b] if per_beat else None,
             "placements": placements,
             "placements_note": "score_put_notes notes (pitch_mode \"sounding\"): one whole-measure chord per measure "
                                "from the voicing suggestion - a sketch for chord parts, not a rhythm",
@@ -433,6 +455,6 @@ def analyse_chords(paths: list[Path], subtract: list[Path], bass_path: Path | No
                        "low_confidence_measures": sum(1 for m in measures if m["chord"] != "N" and m["confidence"] < 0.3),
                        "qualities": qc,
                        "bass_agree_pct": r(100 * sum(agree) / len(agree), 1) if agree else None,
-                       "bass_gated_beats": int(np.sum(gated & ~silent)), "silent_beats": int(np.sum(silent)),
+                       "bass_gated_beats": int(np.sum(gated & ~silent)), "silent_beats": int(np.sum(silent & heard)),
                        "bass_ref_db": r(bass_ref_db, 1)},
             "limits": CHORD_NOTES}

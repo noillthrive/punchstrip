@@ -690,12 +690,20 @@ def test_follow_lowered_keeps_a_real_octave_leap(tmp_path):
         assert low == [True, False, True, False, False, False], (p, rows)
 
 
-def _attack_note(p, dur, low=True, burst=2.0, tau=0.02, sr=22050):
-    """A note written at p whose attack repeats at the written period: a burst at p (twice the level of the body,
-    20 ms decay, a slight pitch fall) over the body, which sounds an octave lower with a weak fundamental (low) or
-    at p (a true high note)."""
+# Two forms of a note that sounds an octave under its written pitch with a weak fundamental: the partials of its body, and
+# the level of the attack that hides it. `clear` has a quiet third partial, which only the low note can have. `ambiguous`
+# has none: the same sound is the written note, with two partials of its own, over a faint tone an octave under it. The
+# tool does not call the lower octave refuted there (the written note's own third partial is missing as well), so the
+# period decides alone, in both forms alike.
+LOW_FORMS = {"clear": ((.1, 1.0, .15, .3), 3.0), "ambiguous": ((.1, 1.0, 0, .5), 2.0)}
+
+
+def _attack_note(p, dur, low=True, form="clear", tau=0.02, sr=22050):
+    """A note written at p whose attack repeats at the written period: a burst at p (20 ms decay, a slight pitch fall)
+    over the body, which sounds an octave lower (low; LOW_FORMS) or at p (a true high note)."""
     t = np.arange(int(dur * sr)) / sr
-    body = synth.bass_tone(p - 12, dur, sr, h=(.1, 1.0, 0, .5)) if low else synth.bass_tone(p, dur, sr)
+    h, burst = LOW_FORMS[form]
+    body = synth.bass_tone(p - 12, dur, sr, h=h) if low else synth.bass_tone(p, dur, sr)
     f = 440 * 2 ** ((p - 69) / 12)
     ph = 2 * np.pi * np.cumsum(f * (1 + .03 * np.exp(-t / .03))) / sr
     return body + burst * 0.4 * np.sin(ph) * np.exp(-t / tau) * np.minimum(1, t / .002)
@@ -710,14 +718,15 @@ def _attack_stem(tmp_path, name, parts, sr=22050):
     return synth.write_wav(tmp_path / name, y.astype(np.float32), sr)
 
 
-def test_octave_tests_lean_late_when_the_attack_hides_a_low_note(tmp_path):
+@pytest.mark.parametrize("form", LOW_FORMS)
+def test_octave_tests_lean_late_when_the_attack_hides_a_low_note(tmp_path, form):
     """A 300 ms note sounding an octave under its written pitch can fail both tests (ac1 0.818, ac2 0.679: the window
     at the onset is the attack's) while the same pitch 0.45 s later is lowered. 60 ms into the note the test leans
     (refined 0.973 / 0.985). At every pitch of the range: the attack hides a low note at the onset and the later window
     leans; on a true high note with the same attack it never leans; a note too short for the whole later window (or
     with no end given) is not tested late."""
     for low in (True, False):
-        parts = [(0.5 + i * 0.6, _attack_note(p, 0.3, low)) for i, p in enumerate(OCTAVE_RANGE)]
+        parts = [(0.5 + i * 0.6, _attack_note(p, 0.3, low, form)) for i, p in enumerate(OCTAVE_RANGE)]
         bs = detect.bass_signal(_attack_stem(tmp_path, f"attack{low}.wav", parts))
         rows = detect.octave_tests(bs, [(0.5 + i * 0.6, p, 0.8 + i * 0.6) for i, p in enumerate(OCTAVE_RANGE)])
         assert not [r for r in rows if r["lower"] or r["lean"]], rows               # the attack hides it at the onset
@@ -730,7 +739,8 @@ def test_octave_tests_lean_late_when_the_attack_hides_a_low_note(tmp_path):
             assert not [r for r in no_end if r["lean_late"]]
 
 
-def test_attack_hidden_low_note_follows_a_lowered_neighbour_only(tmp_path):
+@pytest.mark.parametrize("form", LOW_FORMS)
+def test_attack_hidden_low_note_follows_a_lowered_neighbour_only(tmp_path, form):
     """The attack-hidden low note follows a lowered note of the same written pitch next to it (gap 0.2 s); with no
     lowered neighbour, or beside a lowered note of another pitch, it stays; a true high note with the same attack
     beside a lowered neighbour stays."""
@@ -740,14 +750,14 @@ def test_attack_hidden_low_note_follows_a_lowered_neighbour_only(tmp_path):
                                      (True, p + 1, [True, False])):
             q = neighbour
             first = synth.bass_tone(q - 12, 0.3)
-            parts = [(0.5, first), (1.0, _attack_note(p, 0.3, low))]
+            parts = [(0.5, first), (1.0, _attack_note(p, 0.3, low, form))]
             bs = detect.bass_signal(_attack_stem(tmp_path, f"pair{p}{low}{q}.wav", parts))
             rows = detect.octave_tests(bs, [(0.5, q, 0.8), (1.0, p, 1.3)])
             span = [(0.5, 0.8, q), (1.0, 1.3, p)]
             got = detect.follow_lowered(span, [r["lower"] for r in rows], [r["lean"] or r["lean_late"] for r in rows],
                                         [True, True])
             assert got == want, (p, low, q, rows)
-        bs = detect.bass_signal(_attack_stem(tmp_path, f"alone{p}.wav", [(1.0, _attack_note(p, 0.3))]))
+        bs = detect.bass_signal(_attack_stem(tmp_path, f"alone{p}.wav", [(1.0, _attack_note(p, 0.3, form=form))]))
         rows = detect.octave_tests(bs, [(1.0, p, 1.3)])
         assert rows[0]["lean_late"] and detect.follow_lowered([(1.0, 1.3, p)], [rows[0]["lower"]],
                                                               [True], [True]) == [False]   # alone: stays
@@ -823,13 +833,14 @@ def test_octave_tests_third_not_on_a_fifth_below_or_double_stops(tmp_path):
     assert old_fooled >= 6 * 10                                         # the period test and the old guard said yes
 
 
-def test_stem_bass_tool_follows_late_and_lists_the_third(tmp_path, monkeypatch):
+@pytest.mark.parametrize("form", LOW_FORMS)
+def test_stem_bass_tool_follows_late_and_lists_the_third(tmp_path, monkeypatch, form):
     """The stem tool's own path (stems._bass_detectors): a note lowered by its own test, a same-pitch neighbour whose
     attack hides the octave (lean_late) following it, and a note read on the third partial of B0 listed for review and
     left as written (octave_reasons, listed_19 / would_list_19, listed_19_at)."""
-    parts = [(0.5, synth.bass_tone(26, 0.3)), (1.0, _attack_note(38, 0.3)),
+    parts = [(0.5, synth.bass_tone(26, 0.3)), (1.0, _attack_note(38, 0.3, form=form)),
              (1.5, synth.bass_tone(23, 0.3, h=(.05, .4, 1, .5, .3)))]
-    path = _attack_stem(tmp_path, "stem.wav", parts)
+    path = _attack_stem(tmp_path, f"stem_{form}.wav", parts)
     y = stems._load(path, stems.BASS_SR)
     g = stems.Grid(120.0, 0.5, 4, 4, 1)
     monkeypatch.setattr(stems, "_measure_voiced", lambda y, sr, tr, g: {1: 0.1})      # bar 1 poorly voiced
@@ -956,13 +967,14 @@ def test_octave_tests_window_never_runs_past_the_note(tmp_path):
 
 
 
-def test_octave_tests_read_the_shortest_pyin_note(tmp_path):
+@pytest.mark.parametrize("low", [(.1, 1.0, .25, .5), (.1, 1.0, 0, .5)], ids=["clear", "ambiguous"])       # as LOW_FORMS
+def test_octave_tests_read_the_shortest_pyin_note(tmp_path, low):
     """A window of 60 ms is enough, so pYIN's shortest note (6 frames, 69.7 ms) gets a test. An octave-low note that
     pYIN tracked for 69.7 ms reads that way (lower or lean) on that much of its sound, and a true high note of that
     length, right before an octave-low note, reads nothing (its window ends at its end)."""
     dur = 6 * 256 / 22050
     for p in range(35, 48):
-        x = synth.bass_tone(p - 12, .4, h=(.1, 1.0, 0, .5))
+        x = synth.bass_tone(p - 12, .4, h=low)
         r, = detect.octave_tests(_tone_at(tmp_path, f"low{p}.wav", x), [(0.5, p, 0.5 + dur)])
         assert (r["lower"] or r["lean"]) and r["win_end"] == pytest.approx(0.5 + dur, abs=1e-4), (p, r)
         x = np.concatenate([synth.bass_tone(p, dur), synth.bass_tone(p - 12, .4, h=(.1, 1.0, 0, .5))])

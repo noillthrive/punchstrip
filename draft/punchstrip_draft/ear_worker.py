@@ -7,7 +7,9 @@ job = {"pkg": <folder that holds mabiear/>, "cache": <folder for numba/librosa c
 Tasks
   bass_raw  {bass}                       pYIN notes in seconds BEFORE mabi-ear's same-pitch merge (the merge erases
                                          repeated eighth-note bass; the split rule lives in punchstrip_draft.bass):
-                                         mabi-ear's public stems.bass_notes_sec
+                                         mabi-ear's public stems.bass_notes_sec, with its `stereo` block when it gives
+                                         one: unresolved_sec, the seconds in which the stem cancels and the pitch was read
+                                         from the mean of the channels only, and read_sec, those it read in both
   drums     {drums, bpm, first, ts}      stem_drum_hits; hit seconds are raw onsets (the grid only sets its phase),
                                          those before `first` included: the draft's bar 1 holds the pickup;
                                          "would": per hit the verdicts of mabi-ear's drum detectors (hats, crash),
@@ -18,14 +20,19 @@ Tasks
                                          out of the others either, the task fails like any other
   melody    {vocals, bpm, first, ts, method}  stem_melody_notes (second pitch tracker for the harmony flags, or the
                                          lead of an instrumental song when run on a non-vocal stem)
-  stereo    {signals: {role: stem}, bars: [[n, start, end]]}  where the average of left and right, which every tracker
-                                         listens to, loses sound of a stem: mabi-ear's public stereo.cancelling (the
-                                         measure behind the `stereo` block of its tools) on the bars of the draft's own
-                                         grid. -> {"roles": {role: its findings, or null when nothing cancels}}
+  stereo    {signals: {role: stem}, bars: [[n, start, end]], ask_db, seconds: [role]}
+                                         where the average of left and right, which every tracker listens to, loses sound
+                                         of a stem: mabi-ear's public stereo.cancelling (the measure behind the `stereo`
+                                         block of its tools) on the bars of the draft's own grid, at mabi-ear's limit and
+                                         at ask_db. -> {"roles": {role: its findings, or null when nothing cancels},
+                                         "ask": {"loss_db", "roles": the same, "unresolved_sec": {role: [[from, to]]},
+                                         "whole": {role: the share and the strongest notes of the reading in seconds}}}
+"stereo_handled" in the result of bass_raw, chords and melody: what the tool did where left and right cancel (_handled).
 This file must stay importable without numpy (it is imported by the main package only for its path).
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -65,12 +72,25 @@ class MabiEarTooOld(RuntimeError):
     """The mabi-ear package given with --ear-pkg predates the public entry point this worker needs."""
 
 
+HANDLED = ("warned", "per_channel", "pooled")   # what a `stereo` block may say; the first of these in several replies counts
+
+
+def _handled(blocks) -> dict:
+    """{"stereo_handled": how} from the `stereo` blocks of a tool's replies (None: nothing cancels there); {} when there
+    is none, or one that does not say (an older mabi-ear, which reads the mean of the channels)."""
+    how = [b.get("handled") for b in blocks if b]
+    if not how or any(h not in HANDLED for h in how):
+        return {}
+    return {"stereo_handled": min(how, key=HANDLED.index)}
+
+
 def bass_raw(job):
     from mabiear import stems
     if not hasattr(stems, "bass_notes_sec"):
         raise MabiEarTooOld("this mabi-ear has no stems.bass_notes_sec (added after 0.5.0): use the analysis folder "
                             "of the same punchstrip tree as this component")
-    return stems.bass_notes_sec(job["bass"], int(job.get("range_low", 23)), int(job.get("range_high", 71)))
+    r = stems.bass_notes_sec(job["bass"], int(job.get("range_low", 23)), int(job.get("range_high", 71)))
+    return {**r, **_handled([r.get("stereo")])}
 
 
 def drums(job):
@@ -100,7 +120,7 @@ def bass_detect(job):
 
 def chords(job):
     from mabiear import server
-    out, errors, key, failure = [], [], None, None
+    out, errors, key, failure, blocks = [], [], None, None, []
     for s in job["segments"]:
         try:
             rr = server.tool_stem_chords(job["paths"], s["bpm_quarter"], s["first_downbeat"], s["ts"],
@@ -109,6 +129,7 @@ def chords(job):
             errors.append({"start": s["start"], "end": s["end"], "error": f"{type(e).__name__}: {str(e)[:200]}"})
             failure = failure or e
             continue
+        blocks.append(rr.get("stereo"))
         num, den = map(int, s["ts"].split("/"))
         bsec = 60 / s["bpm_quarter"] * 4 / den
         for b in rr["beats"] or []:
@@ -120,7 +141,7 @@ def chords(job):
         for x in errors:
             print(f"{x['start']:.2f}-{x['end']:.2f} s: {x['error']}", file=sys.stderr)
         raise failure
-    return {"chords": sorted(out), "key": key, "errors": errors}
+    return {"chords": sorted(out), "key": key, "errors": errors, **_handled(blocks)}
 
 
 def _padded_copy(wav: str, work: str) -> tuple[str, float]:
@@ -155,7 +176,7 @@ def melody(job):
     if cut is not None:
         notes = [[a, min(b, round(cut, 4)), p, c] for a, b, p, c in notes if a < cut]
     return {"notes": notes, "method": r.get("method") or job.get("method", "auto"),
-            **({"padded_retry": True} if padded else {})}
+            **({"padded_retry": True} if padded else {}), **_handled([r.get("stereo")])}
 
 
 # MIDI range each role's trackers listen to, as in the `stereo` block of stem_melody_notes and stem_bass_notes (an
@@ -164,14 +185,30 @@ STEREO_RANGE = {"lead": (45, 86 + 12), "bass": (23, 71 + 12), "chords": (24, 108
 
 
 def stereo(job):
+    """The bars at mabi-ear's own limit (`roles`), and the same measure once more at `ask_db`, the loss from which the
+    report asks (`ask`), there with the share of the sound unrounded. `seconds`: roles whose tool names seconds instead
+    of bars; theirs at that limit are in ask.unresolved_sec, and what that reading of the whole stem says of the share in
+    ask.whole: a sound cut in two by a bar line can be too short for either bar and still be named in seconds."""
     try:
-        from mabiear.stereo import cancelling
+        from mabiear.stereo import cancelling, open_block
     except ImportError:
-        raise MabiEarTooOld("this mabi-ear has no stereo.cancelling (added in 0.8.x): use the analysis folder of the "
-                            "same punchstrip tree as this component") from None
+        cancelling = open_block = None
+    if not all(f and {"loss_db", "exact"} <= inspect.signature(f).parameters.keys() for f in (cancelling, open_block)):
+        raise MabiEarTooOld("this mabi-ear has no stereo.cancelling and stereo.open_block with loss_db and exact (added in 0.8.1): "
+                            "use the analysis folder of the same punchstrip tree as this component")
     bars = [(int(n), float(a), float(b)) for n, a, b in job["bars"]]
-    return {"roles": {role: cancelling([Path(wav)], [], bars, *STEREO_RANGE[role])
-                      for role, wav in job["signals"].items()}}
+    signals = {role: Path(wav) for role, wav in job["signals"].items()}
+    db = float(job["ask_db"])
+
+    def roles(**limit):
+        return {role: cancelling([wav], [], bars, *STEREO_RANGE[role], **limit) for role, wav in signals.items()}
+    sec, whole = {}, {}
+    for role in job.get("seconds") or []:
+        blk = open_block(signals[role], *STEREO_RANGE[role], loss_db=db, exact=True) or {}
+        sec[role] = blk.get("unresolved_sec") or []
+        if sec[role]:
+            whole[role] = {k: blk["signals"][0][k] for k in ("affected_pct_exact", "strongest")}
+    return {"roles": roles(), "ask": {"loss_db": -db, "roles": roles(loss_db=db, exact=True), "unresolved_sec": sec, "whole": whole}}
 
 
 TASKS = {"bass_raw": bass_raw, "drums": drums, "chords": chords, "melody": melody, "bass_detect": bass_detect,

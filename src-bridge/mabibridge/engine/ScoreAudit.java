@@ -21,7 +21,7 @@ import mabibridge.midi.MeasureMap;
  * {@code score_audit}: read-only static audit. Every finding carries a code, a severity (error = wrong in the game as
  * documented, warning = likely problem, info = a saving or a hint), track / part / measures and the tool that fixes
  * it. Only rules documented for this project are checked (in-game velocity floors, microphone cutoff and range, silent
- * written ranges); thresholds of the hygiene checks are parameters.
+ * written ranges, measured hold times); thresholds of the hygiene checks are parameters.
  */
 public final class ScoreAudit {
 
@@ -36,9 +36,20 @@ public final class ScoreAudit {
 	static final Set<Integer> KICK_LAYERS = Set.of(43, 50);
 	static final int PIANO = 21;
 	static final int MIC_FEMALE = 121;
+	/** velocity_floor names every sounding note of these instruments below this velocity. */
+	private static final Map<Integer, Integer> FLOORS = Map.of(PIANO, 8, MIC_FEMALE, 9);
+
+	/** The velocity below which velocity_floor warns about any note of this instrument, or null. */
+	static Integer floor(int program) {
+		return FLOORS.get(program);
+	}
 	static final int DRUM = 27;
 	/** v commands per part from which velocity churn is reported. */
 	static final int CHURN_MIN = 10;
+	/** A note is reported when it is written this much longer than its instrument sounds ({@link HoldTime}). */
+	static final double HOLD_MARGIN_SEC = 0.25;
+	/** Longest notes shown per finding of that check. */
+	static final int HOLD_EXAMPLES = 3;
 
 	private static final Pattern V_CMD = Pattern.compile("v\\d{1,2}");
 
@@ -82,6 +93,8 @@ public final class ScoreAudit {
 		InstrumentTable table = p.engine().instrumentTable();
 		List<Finding> out = new ArrayList<>();
 		List<TrackLine> lines = new ArrayList<>();
+		List<Map<String, Object>> signatures = Finalize.ownSignatures(p);
+		List<OpeningCues.Cue> misfits = OpeningCues.misfits(p);
 		int from = only == null ? 1 : only;
 		int to = only == null ? score.getTrackCount() : only;
 		for (int n = from; n <= to; n++) {
@@ -102,6 +115,8 @@ public final class ScoreAudit {
 			stray(c);
 			velocityFloors(c);
 			micNotes(c);
+			heldTooLong(c, signatures);
+			misfits(c, p, misfits);
 			ranges(c, table, checked, noRange, sources);
 			churn(c, ev);
 			unison(c, p);
@@ -419,7 +434,7 @@ public final class ScoreAudit {
 			} else if (prog == PIANO) {
 				List<MMLNoteEvent> low = new ArrayList<>();
 				for (MMLNoteEvent e : l) {
-					if (e.getVelocity() > 0 && e.getVelocity() < 8) {
+					if (e.getVelocity() > 0 && e.getVelocity() < floor(PIANO)) {
 						low.add(e);
 					}
 				}
@@ -434,7 +449,7 @@ public final class ScoreAudit {
 					}
 					if (e.getVelocity() <= 4) {
 						gone.add(e);
-					} else if (e.getVelocity() < 9) {
+					} else if (e.getVelocity() < floor(MIC_FEMALE)) {
 						low.add(e);
 					}
 				}
@@ -506,6 +521,95 @@ public final class ScoreAudit {
 					ScoreChecks.FIX_SHORTEN, Map.of("cutoff_sec", Hygiene.MIC_CUTOFF_SEC));
 			c.add("mic_note_too_long", WARNING, p, longer, "마이크 음 " + longer.size() + "개가 2.75초에서 3초 사이로 우리 기준 2.75초를 넘는다. 게임은 3초에서 끊으므로 " + shorten,
 					ScoreChecks.FIX_SHORTEN, Map.of("limit_sec", Hygiene.MIC_MAX_SEC));
+		}
+	}
+
+	// ======================================================================
+	// (h) notes written longer than the instrument sounds
+	// ======================================================================
+
+	/** One note of the check. sec: as written; sounds: when the tone stops. */
+	private record Held(MMLNoteEvent note, double sec, double sounds) {}
+
+	/**
+	 * Only tones that keep their level and then stop: such a note leaves a hole in a line that is meant to be held. A plucked or
+	 * struck note is written long so that it rings, and that it fades is how the instrument works. Also left out: microphones
+	 * ({@link #micNotes} has the tighter rule of the game for them), notes of velocity 0 (the end padding among them), tuning notes
+	 * and the notes of the opening signature, and whatever {@link HoldTime} knows nothing about (percussion, silent pitches).
+	 */
+	private static void heldTooLong(Ctx c, List<Map<String, Object>> signatures) {
+		for (Part p : c.parts()) {
+			int prog = c.prog(p);
+			if (Hygiene.MIC_PROGRAMS.contains(prog)) {
+				continue;
+			}
+			long sigFrom = -1;
+			long sigTo = -1;
+			for (Map<String, Object> s : signatures) {
+				if (s.get("track").equals(c.n) && s.get("slot").equals(p.key())) {
+					sigFrom = c.map.measureStart((Integer) s.get("measure"));
+					sigTo = sigFrom + 8L * (Integer) s.get("unit_ticks");
+				}
+			}
+			List<Held> held = new ArrayList<>();
+			for (MMLNoteEvent e : c.notes(p)) {
+				int written = e.getNote() + 12;
+				if (e.getVelocity() == 0 || e.isTuningNote() || (e.getTickOffset() >= sigFrom && e.getTickOffset() < sigTo)
+						|| HoldTime.kind(prog, written) != HoldTime.Kind.SUSTAINS) {
+					continue;
+				}
+				double sounds = HoldTime.seconds(prog, written);
+				double sec = Hygiene.seconds(c.tempos, e.getTickOffset(), e.getEndTick());
+				if (sec >= sounds + HOLD_MARGIN_SEC - 1e-9) {
+					held.add(new Held(e, sec, sounds));
+				}
+			}
+			if (held.isEmpty()) {
+				continue;
+			}
+			TreeSet<Integer> measures = new TreeSet<>();
+			held.forEach(h -> measures.add(c.map.measureOf(h.note().getTickOffset())));
+			List<Map<String, Object>> examples = new ArrayList<>();
+			List<String> text = new ArrayList<>();
+			held.stream().sorted(Comparator.comparingDouble(Held::sec).reversed()).limit(Math.min(HOLD_EXAMPLES, c.o.examples()))
+					.forEach(h -> {
+						int tick = h.note().getTickOffset();
+						String name = NoteSpec.pitchName(h.note().getNote() + 12);
+						Map<String, Object> m = new LinkedHashMap<>();
+						m.put("tick", tick);
+						m.put("pos", c.map.position(tick).toString());
+						m.put("name", name);
+						m.put("sec", tenth(h.sec()));
+						m.put("sounds_sec", tenth(h.sounds()));
+						examples.add(m);
+						text.add(m.get("pos") + " " + name + " " + m.get("sec") + "초(소리는 약 " + m.get("sounds_sec") + "초)");
+					});
+			Map<String, Object> d = new LinkedHashMap<>();
+			d.put("program", prog);
+			d.put("examples", examples);
+			c.out.add(new Finding("note_outlasts_sound", WARNING, c.n, p.key(), held.size(),
+					c.map.position(held.get(0).note().getTickOffset()).toString(),
+					List.copyOf(new ArrayList<>(measures).subList(0, Math.min(c.o.examples(), measures.size()))),
+					"음 " + held.size() + "개가 악기 소리보다 길게 적혀 있다. 가장 긴 것: " + String.join(", ", text)
+							+ ". 렌더로 재면 그 뒤로는 소리가 끊긴다. 계속 이어져야 할 자리면 들어 보고, 음을 나누어 다시 소리 내거나 오래 울리는 악기로 받쳐 줄 수 있다",
+					"score_edit_notes", d));
+		}
+	}
+
+	private static double tenth(double sec) {
+		return Math.round(sec * 10) / 10.0;
+	}
+
+	// ======================================================================
+	// (i) a signature or a tuning note that is not the one of the instrument that plays it
+	// ======================================================================
+
+	private static void misfits(Ctx c, Project p, List<OpeningCues.Cue> misfits) {
+		for (OpeningCues.Cue x : misfits) {
+			if (x.track() == c.n) {
+				c.add(x.code(), WARNING, x.part(), x.notes(), x.text(p, 0), "score_edit_notes",
+						Map.of("program", c.prog(x.part()), "written", x.written(), "expected_part", x.to().key(), "expected", x.expected()));
+			}
 		}
 	}
 

@@ -7,25 +7,36 @@ relative to the `draft` folder unless stated otherwise; `<punchstrip>` is the fo
    `--lead-tracker ear`) and mabi-ear are checked, before any heavy work.
 2. **Separate** with Demucs `htdemucs_ft` into vocals, bass, drums and other (seeded, so a run is repeatable).
 3. In parallel: **beats** (Beat This! `final0`, beats and downbeats), **GAME** on the vocal stem (seeds 0 and 1),
-   **bass pitch** (mabi-ear `stems.bass_notes_sec`: pYIN notes in seconds before any merge), **stem features**
+   **bass pitch** (mabi-ear `stems.bass_notes_sec`, in seconds before any merge: pYIN's notes, and those of a second look
+   at loud, steady sound that pYIN does not call voiced, marked `second_look`), **stem features**
    (levels, vocal presence, drum harmonic share).
 4. **Grid** (`grid.py`): comb-fitted beat period; runs at 2x, 3x, 1/2 or 1/3 of the main period are refolded; triple
    vs duple subdivision from drum-stem onsets; 16th cells unless a 16th would be under 80 ms (then the beat is read
    as an eighth, x/8 meter); when Beat This downbeats move persistently to another beat inside a constant-tempo
    segment, the barlines are re-anchored with one short or long bar (only when Beat This itself counted a bar with a
    different number of beats there; an offset that returns within a few bars is reported, not followed). The boundary
-   bar of a tempo segment is written as a whole bar; the difference is reported as a grid event. The run stops
-   (exit 2) when almost no beat is found, the beat period is outside 0.15–2 s, the tempo is outside 32–255 quarter
-   BPM (what `roles.mid` and a Mabinogi score can hold), bar 1 is outside the file, bar lengths are implausible, or the
-   bar count does not fit the length.
+   bar of a tempo segment is written as a whole bar; the difference is reported as a grid event.
+   Where the tempo moves a little (up to 4 % over 56 bars in tests on generated beats) the barlines follow the detected
+   downbeats: a stretch of 8 bars or more whose downbeats each come within 60 ms or 4 % of the bar (never more than a
+   quarter of a beat) of the spacing of the four before is taken as one meter. The grid changes only when it contradicts
+   such a stretch: an odd bar inside it, or barlines that drift more than 70 ms away for three bars or more. A real short
+   or long bar ends the stretch and is still written. The first two and the last two bars of a stretch are not corrected.
+   The run stops (exit 2) when almost no beat is found, the beat period is outside 0.15–2 s, the tempo is outside 32–255
+   quarter BPM (the game's tempo range), bar 1 is outside the file, bar lengths are implausible, or the bar count does not
+   fit the length. For all of these but the first a manifest can help: `grid.meter`, `grid.tempo_bpm` and a `tempo_fold` without
+   `bars` are read before the automatic reading is judged, and the refusal lists the values that give a grid, if it found any
+   (it tries the meters 2/4, 3/4, 4/4 and 6/8).
 5. In parallel, on the grid: **drums** (mabi-ear `stem_drum_hits`, the hits before the first downbeat included: a drum
    pickup is written in bar 1; a mabi-ear that cannot give them is refused and the stage is skipped), **chords** (mabi-ear `stem_chords`, once per
    constant-tempo segment), a **second melody tracker** (mabi-ear `stem_melody_notes` on the vocal stem; also on the
    `other` stem when the song is instrumental or with `--lead-tracker ear`), then GAME's finer cut (`game_fine`, for
    `lead-alternatives`), the **two-pitch salience** test, and the **channel check** (stage `stereo`, mabi-ear
    `stereo.cancelling`): bars where left and right cancel in the stem of the lead (`vocals`, or `other` for an
-   instrumental), of the bass and of the chords (`other`). If it fails, only this notice is lost: one `알림:` line, no
-   `ROLE_SKIPPED`.
+   instrumental), of the bass and of the chords (`other`), measured twice: at 6 dB (the detail in the JSON) and at 12 dB
+   (what the report asks about). If it fails, only this notice is lost: one `알림:` line, no `ROLE_SKIPPED`. A mono
+   recording (both channels of the decode hold the same samples) is not measured, and what a tool says of its stems is not
+   taken up, because what they differ left and right comes from the separation: no bars, question, two-channel excerpt or
+   line, and no `stereo` stage in `timing`.
 6. **Assembly**: lead (optional snap, `lead-low`), bass (with the repeat rule), drums (snare and side-stick filter), chord hint,
    manifest edits, MIDI, report, excerpts.
 
@@ -76,8 +87,13 @@ classes are filtered. The reasons for each rule are in the module text of `drums
   judgement (what it gains and costs is in `lead.py`).
 
 **Bass repeat rule** (`--bass-merge split`, default): two touching same-pitch notes stay two notes when the passage
-around them is re-struck (most touching same-pitch pairs there show a level rise at the later note); otherwise they are
-one held note, exactly as mabi-ear merges them. The report asks about runs of one pitch longer than two bars, and the
+around them is re-struck (at least 40 % of the touching same-pitch pairs there show a level rise at the later note), or
+when the later one is an octave leap that the tracker read as one pitch; otherwise they are one held note, exactly as
+mabi-ear merges them. A leap is read from the odd partials (third and fifth over the weaker of their neighbours, before
+and after, on the written pitch and the octave under it), so a change of level or of brightness is none. A plain one (all
+there on one side, -2 dB or more; gone on the other, -18 dB or less) stands alone. A difference of 14 dB or more needs at
+least 40 % of the *other* measured pairs within 5 s to show it too (of the song's others when fewer than 5 are near). Both
+count only within 0.35 of a grid cell of a cell, and the notes keep the pitch the tracker gave them. The report asks about runs of one pitch longer than two bars, and the
 manifest's `bass.repeats` overrides the rule per bar range. Notes at or below B1 (MIDI 35) are flagged `LOW_NOTE`.
 
 **Soft failures.** When a mabi-ear stage fails (bass pitch, drums, chords, the second tracker, or the instrumental
@@ -95,8 +111,10 @@ When the chord analysis fails on some tempo segments only, the rest is kept and 
 punchstrip-draft runs `punchstrip_draft/ear_worker.py` in mabi-ear's own Python with mabi-ear's package folder on
 `sys.path` and uses only public entry points: `server.tool_stem_drum_hits`, `server.tool_stem_chords`,
 `server.tool_stem_melody_notes` (the functions behind the MCP tools), `stems.bass_notes_sec` and `stems.bass_detect`
-(the signal tests of the bass detectors), and `stereo.cancelling` (the channel check; without it the report says "not
-measured"). A mabi-ear without `stems.bass_detect` fails that stage with `MabiEarTooOld`, which
+(the signal tests of the bass detectors), and `stereo.cancelling` and `stereo.open_block` (the channel check; both are given
+the limit of the second measure, `loss_db`, and asked for the unrounded share, `exact`; without either the report says "not
+measured"). `stems.bass_notes_sec` may also give a `stereo` block (`unresolved_sec`, `read_sec`), whose seconds become bars of
+the final grid. A mabi-ear without `stems.bass_detect` fails that stage with `MabiEarTooOld`, which
 affects the `bass` and `bass-octave` detectors, both on by default. With a mabi-ear
 that has no `stems.bass_notes_sec` (older than this component) the bass stage fails with `MabiEarTooOld` and is
 skipped like any failed mabi-ear stage: one `알림:` line, the run goes on, exit code 0, the `bass` track is empty and

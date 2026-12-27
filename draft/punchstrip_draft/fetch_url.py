@@ -182,7 +182,7 @@ def check_url(url: str) -> str:
             here = local_host(host)
             if here and not _yes(os.environ.get(ALLOW_LOCAL_ENV)):
                 bad = (f"주소가 이 PC나 내부망을 가리킵니다({here}). 이 PC나 집 안 기기의 서버에서 받아야 한다면 사용자가 "
-                       f"환경 변수 {ALLOW_LOCAL_ENV}=1을 직접 설정해야 합니다")
+                       f"환경 변수를 직접 설정해야 합니다({ALLOW_LOCAL_ENV}=1)")
     if bad:
         raise InputError(f"--url을 쓸 수 없습니다: {bad}. 아무것도 받지 않았습니다.")
     return url

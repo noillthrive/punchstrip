@@ -51,6 +51,6 @@ def test_ranges_as_they_are_printed(tmp_path, capsys):
 def test_the_two_refusals_a_korean_editor_worded():
     with pytest.raises(G.GridManifestProblem) as e:
         G.forced_meter(0.5, "1/16")
-    assert str(e.value).startswith("grid.meter: 1/16은 곡 전체의 박자로 쓸 수 없습니다. 분모가 2, 4, 8인 박자로 적어 주세요(예: 6/8).")
+    assert str(e.value).startswith("grid.meter: 1/16 박자는 곡 전체의 박자로 쓸 수 없습니다. 분모가 2, 4, 8인 박자로 적어 주세요.")
     import inspect
     assert "확인해 주세요" in inspect.getsource(G.sanity) and "(0–{duration:.1f}초)" in inspect.getsource(G.sanity)

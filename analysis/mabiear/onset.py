@@ -120,7 +120,7 @@ def run_onset_compare(render_wav: Path, original: Path, align: dict, measures: l
     yr, sr = io.load_mono(render_wav)
     lo, hi = orig_window(amap, use, cut_bars(align))
     yo, _ = io.load_mono(original, offset=lo, duration=hi - lo)
-    on_r, env_r, t_r = _listen(yr, sr, True)
+    on_r, env_r, t_r = io.kept([render_wav], ("onsets", "exact"), lambda: _listen(yr, sr, True))
     on_o, env_o, t_o = _listen(yo, sr, lo <= 0)
     on_o_abs = on_o + lo
     # 원곡 온셋을 렌더 시각으로. 편곡이 쓰지 않는 원곡의 온셋은 빠지고, 두 번 쓰는 원곡의 온셋은 두 자리에 들어간다

@@ -73,7 +73,8 @@ import jp.fourthline.mmlTools.MMLEvent;
  * tick and len are still the rounded src_tick and src_len. In a file whose tick or len was edited the edit counts.</li>
  * <li>{@code sounding_pitch} present (null included): a {@code score_notes} note. Read: tick, len, vel, and the pitch
  * {@code pitch_mode} asks for: "written" = pitch, "sounding" = sounding_pitch. In "sounding" a silent note (sounding
- * pitch null, silent true) has nothing to copy: skipped and counted. A note of an instrument without pitch goes to
+ * pitch null, silent true) has nothing to copy: skipped and counted. {@code role} is not read: what a note is recognised
+ * as is found anew in the score it goes to. A note of an instrument without pitch goes to
  * the drum set (27) by its key and is refused for any other target.</li>
  * <li>otherwise an inline note {tick | pos, len, pitch, vel?}; any other key is refused, as inline.</li>
  * </ul>
@@ -119,7 +120,7 @@ final class NotesFile {
 
 	private static final Set<String> INLINE_KEYS = Set.of("tick", "pos", "len", "pitch", "vel");
 	private static final Set<String> SCORE_KEYS = Set.of("tick", "pos", "len", "pitch", "name", "vel", "sounding_pitch",
-			"sounding_name", "silent");
+			"sounding_name", "silent", "role");
 	private static final Set<String> REFERENCE_KEYS = Set.of("track", "channel", "pitch", "name", "velocity", "velocity15",
 			"tick", "len", "pos", "measure", "src_tick", "src_len", "exact_tick", "exact_len", "drum", "pedal_end", "pedal");
 	/** The keys whose values are read. */

@@ -27,7 +27,7 @@ Method (rules only, numpy/scipy/librosa):
    voicing = logistic of the band level (re the 95th percentile, midpoint -30 dB) x logistic of the salience
    peakiness (midpoint 1.8).
    Time correction (``fit_offsets``): the given map may be off by tens of ms; the correction is fitted from the audio
-   (-120..+120 ms globally, +-60 ms more per phrase) and every note is judged with its phrase's correction.
+   (-120..+120 ms globally, +-40 ms more per phrase) and every note is judged with its phrase's correction.
 5. Per score note (the stable middle of the note: 15 % / 30 ms after its start to 20 % / 30 ms before its end):
    q[c] = mean of e1[c] / max(e1) and e2[c] / max(e2), where e1 / e2 = mean over frames of the best S1 / S2 within
    +-0.4 semitone of the candidate of class c; ridge share = voiced ridge frames on c. Judged on the whole span and on
@@ -36,9 +36,9 @@ Method (rules only, numpy/scipy/librosa):
    - **agree**: q[expected] >= 0.85, or the ridge holds the expected class on >= 50 % of its frames and q >= 0.78.
    - **wrong**: q[expected] < 0.78 and the class heard is >= 0.1 higher in q. The class heard = the ridge's class when
      it holds it on >= 30 % and q >= 0.85 there, else the best q. Octave of the heard note from the ridge.
-   - **uncertain**: weak evidence (fewer than max(6, 25 %) voiced ridge frames, or 30 dB below the span), q between
-     the thresholds (``small_margin``), or the ridge alone on another class (``ridge_other``: on a dense mix it follows
-     chord tones).
+   - **uncertain**: weak evidence (fewer than max(6, 25 %) voiced ridge frames, or 30 dB below the span), or neither of
+     the above (``small_margin``; ``ridge_other`` when the ridge is on another class: on a dense mix it follows chord
+     tones, so it never makes a note wrong).
 6. Optional pYIN on a stem (``pyin``): per note the share of confident pYIN frames on each class; it confirms or
    breaks a tie (uncertain -> agree/wrong only when >= 70 % of >= 6 confident frames agree) and downgrades a verdict
    it contradicts to uncertain (``pyin_disagrees``).
@@ -57,6 +57,7 @@ from pathlib import Path
 
 from . import io
 from .io import EarError, r
+from .stereo import damage_text, ranges
 
 log = logging.getLogger("mabiear.leadcheck")
 
@@ -96,11 +97,12 @@ def midi_hz(m):
     return 440.0 * 2.0 ** ((m - 69.0) / 12.0)
 
 
-def load_stereo(path: Path, t0: float, t1: float, sr: int = SR):
-    """Channels (n, ch) float32 resampled to sr between t0 and t1 seconds (clipped to the file)."""
+def load_stereo(path: Path, t0: float, t1: float, sr: int = SR, silence: bool = False):
+    """Channels (n, ch) float32 resampled to sr between t0 and t1 seconds (clipped to the file). The moments with a damaged
+    sample are 0 in every channel with ``silence``, and whenever the rate changes. Without, they are as in the file: support.py measures
+    no window that holds one."""
     import numpy as np
 
-    sf = io._sf()
     info = io.probe(path)
     native = info["sample_rate"]
     a = max(0, int(math.floor(t0 * native)))
@@ -108,10 +110,7 @@ def load_stereo(path: Path, t0: float, t1: float, sr: int = SR):
     if b <= a:
         raise EarError("BAD_ARGUMENT", "음들의 시각이 오디오 밖입니다(시간 지도를 확인).",
                        {"from_sec": r(t0), "to_sec": r(t1), "duration_sec": r(info["duration_sec"])})
-    try:
-        data, nsr = sf.read(str(path), dtype="float32", always_2d=True, start=a, stop=b)
-    except Exception as e:
-        raise EarError("AUDIO_READ_FAILED", f"오디오를 읽지 못했습니다: {path}", {"path": str(path), "reason": str(e)})
+    data, nsr = io.read_audio(path, a, b, io.FRAMES if silence or native != sr else io.LEFT_OUT)
     if nsr != sr:
         import librosa
 
@@ -217,7 +216,7 @@ def analyse_span(path: Path, t0: float, t1: float, mode: str, side_k: float, lo:
     pad = REPET_CONTEXT_SEC if repet else CHUNK_PAD
     while a < t1 - 1e-6:
         b = min(t1, a + CHUNK_SEC)
-        x, start = load_stereo(path, max(0.0, a - pad), min(info["duration_sec"], b + pad))
+        x, start = load_stereo(path, max(0.0, a - pad), min(info["duration_sec"], b + pad), silence=True)
         S1, S2, lev, nf = salience_block(x, mode, side_k, pitches, hop, repet)
         tt = start + np.arange(nf) * step
         keep = (tt >= a) & (tt < b)
@@ -387,7 +386,7 @@ def pyin_track(path: Path, t0: float, t1: float, lo: int, hi: int, hop: int = 25
     import librosa
     import numpy as np
 
-    x, start = load_stereo(path, max(0.0, t0), t1)
+    x, start = load_stereo(path, max(0.0, t0), t1, silence=True)
     y = x.mean(axis=1)
     f0, vflag, vp = librosa.pyin(y, fmin=float(midi_hz(lo - 0.5)), fmax=float(midi_hz(hi + 0.5)), sr=SR,
                                  frame_length=2048, hop_length=hop)
@@ -405,9 +404,11 @@ def judge(e1, e2, share, voiced, n_frames: int, level_rel, exp: int,
     """Verdict for one window. Returns (verdict, heard_pc, confidence, reasons).
 
     q[c] = mean of the two passes' salience relative to their best class (1 = c leads both). The expected class
-    with q >= agree_q (0.85) agrees; q < wrong_q (0.78) while another class leads is wrong; in between the ridge
-    decides when it is clear (>= 50 % of the voiced frames on the expected class -> agree, >= 60 % on another
-    class -> wrong), else uncertain. weak (too few voiced ridge frames or a quiet span) never gives 'wrong'.
+    with q >= agree_q (0.85) agrees; q < wrong_q (0.78) while another class leads by wrong_margin (0.1) is wrong; from
+    wrong_q up a ridge with >= 50 % of its voiced frames on the expected class makes it agree. Everything else is
+    uncertain: a ridge on another class (>= 60 %) never makes a note wrong, it is only named (``ridge_other``, when that
+    class also has q >= 0.95 and leads by wrong_margin). weak (too few voiced ridge frames or a quiet span) never gives
+    'wrong'.
     The pitch heard is the ridge's class when the ridge holds it on >= 30 % of the frames and it is nearly as salient
     as the best (q >= 0.85), else the class with the best q (ties: more ridge)."""
     import numpy as np
@@ -766,6 +767,8 @@ def apply_transcription(rows: list[dict], trans: list[dict], head_sec: float = 1
 DOUBTFUL_SHOWN = {"late": 10, "early": 10, "overhang": 10, "extra_attack": 5, "start_pitch": 5}
 # the places named first, in the reply and on top of the md, and how many of them a singer's slides take when there are any
 PLACES, SLIDE_PLACES = 5, 2
+WRONG_PLACES = 10            # the wrong notes in the short reply, the most certain ones
+TIMING_LISTS = ("not_measured_at", "outside_recording_at", "offset_groups", "limit_ms")     # only in the long reply
 SLIDE_TEXT = ("가수가 다른 높이에서 시작해 제 음으로 미끄러져 들어온 자리다. 두 음으로 나눠 적으면 음마다 소리를 새로 내는 악기, "
               "특히 마이크에서는 원곡에 없는 음절이 하나 더 들린다.")
 
@@ -890,6 +893,26 @@ def timing_line(tm: dict, doubt: list[dict]) -> str:
                if doubt else ""))
 
 
+def short_summary(full: dict, doubt: list[dict]) -> dict:
+    """The reply without ``detail``: how many, where to listen first, what to beware of and where the files are. ``full`` is the
+    reply with it; what is left out is named under ``omitted`` and stands in the files either way."""
+    tm, an, off = full["timing"], full["analysis"], full["analysis"].get("time_offset")
+    sure = sorted(full["wrong"], key=lambda x: (-x["confidence"], x["index"]))[:WRONG_PLACES]
+    out = {**{k: full[k] for k in ("counts", "transcription", "warnings", "alignment", "md_path", "elapsed_sec")},
+           **({"marked": full["marked"]} if "marked" in full else {}),
+           "timing": {k: v for k, v in tm.items() if k not in TIMING_LISTS},
+           "listen": {"wrong": [{k: x[k] for k in ("pos", "name", "heard_note", "confidence")} for x in sure],
+                      "timing": [{"pos": x["pos"], "name": x["name"], "doubt": flag_text(x)} for _, x in short_list(doubt)]},
+           "analysis": {**{k: an[k] for k in ("mode_used", "side_k", "octave_shift", "tuning_cents", "pyin")},
+                        "time_offset": off and {k: off.get(k) for k in ("global_offset_ms", "at_search_edge")}}}
+    c = full["counts"]
+    out["omitted"] = {
+        "sections": f"구간 {len(full['sections'])}개의 판정 수와 자리", "wrong": f"틀림 {c['wrong']}음", "uncertain": f"보류 {c['uncertain']}음",
+        **({"timing": "박자를 재지 못한 자리와 시간 차이의 묶음"} if tm["measured"] else {}),
+        "analysis": "구마다의 시간 보정, side_k 점수, 목소리 비율", "how": "전체는 out_path와 md_path에 있고, 응답에서 보려면 detail: true"}
+    return out
+
+
 def summarise(rows: list[dict], sections: list[dict]) -> dict:
     def cnt(xs):
         c = {v: 0 for v in VERDICTS}
@@ -926,7 +949,9 @@ def markdown(doc: dict) -> str:
              + f" · 틀림 {c['wrong']} · 보류 {c['uncertain']}** "
              f"(음이름만 비교, 옥타브 무시). {doc['timing_sec']['total']:.1f}초 걸림.", "",
              "> 숫자로 잰 것이고 귀로 들은 것이 아니다. '틀림'은 원곡의 같은 시각에 다른 음이 뚜렷하다는 뜻이다.", ""]
-    warns = [*(doc.get("warnings") or []), *([doc["stereo"]["warning"]] if doc.get("stereo") else [])]
+    lines += [doc["marked"]["text"] + ".", ""] if doc.get("marked") else []
+    warns = [*(doc.get("warnings") or []), *([doc["stereo"]["warning"]] if doc.get("stereo") else []),
+             *([damage_text(doc["damaged"])] if doc.get("damaged") else [])]
     lines += [f"- 경고: {w}" for w in warns] + ([""] if warns else [])
     lines += ["## 구간별", "", "| 구간 | 마디 | 음 | 일치 | 틀림 | 보류 | 틀린 자리 |", "|---|---|---:|---:|---:|---:|---|"]
     for s in doc["summary"]["sections"]:
@@ -960,6 +985,20 @@ def markdown(doc: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def outside_notes_text(o: dict) -> str:
+    """The sentence of the reply that names the notes outside the recording. o: {"notes": n, "measures": ranges}."""
+    bars = ", ".join(f"{a}" if a == b else f"{a}–{b}" for a, b in o["measures"])
+    return f"녹음 밖에 놓인 음 {o['notes']}개({bars}마디)는 세지 않았다"
+
+
+def outside_error(starts, ends, dur: float, what: str = "악보") -> EarError:
+    """The refusal when no note of the selection lies in the recording: all before it, all after it, or some on either side."""
+    a, b = float(min(starts)), float(max(ends))
+    return EarError("BAD_ARGUMENT", f"음들의 원곡 시각이 오디오 밖입니다({what} {a:.2f}~{b:.2f}초, 녹음 길이 {dur:.2f}초). 녹음 안에 놓인 음이 없습니다. "
+                    "시간 지도를 확인하세요(first_downbeat_sec는 초 단위).",
+                    {"first_note_sec": r(a), "last_note_end_sec": r(b), "duration_sec": r(dur)})
+
+
 def run_lead_check(original: Path, notes: list[dict], tmap, source: str, side_k: float, lo: int | None,
                    hi: int | None, sections: list[dict], use_pyin: bool, params: dict | None = None,
                    octave_shift: int | None = None, repet: bool | None = None, fit_time: bool = True,
@@ -970,10 +1009,14 @@ def run_lead_check(original: Path, notes: list[dict], tmap, source: str, side_k:
     pr = {**DEFAULT_PARAMS, **(params or {})}
     starts, ends = np.array([tmap.span(n["tick"], n["len"]) for n in notes]).T
     info = io.probe(original)
-    if ends.max() <= 0 or starts.min() >= info["duration_sec"]:
-        raise EarError("BAD_ARGUMENT", "음들의 원곡 시각이 오디오 밖입니다(시간 지도를 확인).",
-                       {"first_note_sec": r(starts.min()), "last_note_end_sec": r(ends.max()),
-                        "duration_sec": r(info["duration_sec"])})
+    # a note of which nothing is in the recording is not judged and stands in no count
+    inside = (ends > 0) & (starts < info["duration_sec"])
+    if not inside.any():
+        raise outside_error(starts, ends, info["duration_sec"])
+    outside = None if inside.all() else {
+        "notes": int(np.sum(~inside)), "measures": ranges(sorted({tmap.pos(n["tick"])[1] for n, k in zip(notes, inside) if not k}))}
+    index = [i + 1 for i, k in enumerate(inside) if k]
+    notes, starts, ends = [n for n, k in zip(notes, inside) if k], starts[inside], ends[inside]
     pmin = min(n["pitch"] for n in notes)
     pmax = max(n["pitch"] for n in notes)
     lo_ = max(28, pmin - 31) if lo is None else lo
@@ -1050,6 +1093,8 @@ def run_lead_check(original: Path, notes: list[dict], tmap, source: str, side_k:
     t_feat = time.perf_counter() - t_start
     py = pyin_track(original, t0, t1, int(band[0]), int(band[1]) + 1) if use_pyin else None
     rows = check_notes(sp, notes, tmap, shift, pr, mode, py)
+    for x, i in zip(rows, index):
+        x["index"] = i                                      # its place in the list that was given
     tr_info = apply_transcription(rows, transcription["notes"], transcription.get("head_sec", 1.0)) \
         if transcription is not None else None
     if tr_info is not None:
@@ -1065,7 +1110,6 @@ def run_lead_check(original: Path, notes: list[dict], tmap, source: str, side_k:
         time_info = None
     secs = sections or auto_sections(rows)
     summ = summarise(rows, secs)
-    outside = int(np.sum((starts < 0) | (starts >= info["duration_sec"])))
     warns = []
     cnt = summ["counts"]
     if mode == "mix":
@@ -1078,7 +1122,8 @@ def run_lead_check(original: Path, notes: list[dict], tmap, source: str, side_k:
             warns.append(f"틀림이 {cnt['wrong']}/{cnt['notes']}음({100 * cnt['wrong'] / cnt['notes']:.0f}%)으로 많다: 악보가 "
                          "정말 틀렸거나 믹스가 빽빽해 판정을 믿기 어렵다 — 스템으로 확인한다")
     if outside:
-        warns.append(f"원곡 오디오 밖에 놓인 음 {outside}개(시간 지도를 확인)")
+        summ["outside_recording"] = outside
+        warns.append(outside_notes_text(outside) + "(시간 지도를 확인)")
     if offset_info is not None:
         edge = int(round(1000 * OFFSET_RANGE_SEC))
         at_edge = abs(offset_info["global_offset_ms"]) >= edge or \
@@ -1110,6 +1155,6 @@ def run_lead_check(original: Path, notes: list[dict], tmap, source: str, side_k:
                          "harmonics_pass1": list(H1), "harmonics_pass2": list(H2), "whiten_bins": WHITEN_BINS,
                          "span_sec": [r(t0, 3), r(t1, 3)],
                          "voiced_pct": r(100 * float(np.mean(np.isfinite(sp["ridge"]))), 1),
-                         "pyin": bool(use_pyin), "repet": use_repet, "notes_outside_audio": outside, "params": pr},
+                         "pyin": bool(use_pyin), "repet": use_repet, "notes_outside_audio": outside["notes"] if outside else 0, "params": pr},
             "timing_sec": {"features": r(t_feat, 2), "total": r(time.perf_counter() - t_start, 2)},
             "limits": LIMITS}

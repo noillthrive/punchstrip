@@ -30,13 +30,19 @@ import mabibridge.midi.MeasureMap;
  * silent padding note is still there with its start, length and velocity 0; a merged track may keep the end with a note of
  * any of its sources. {@code change_finalized} lifts these two and nothing else.</p>
  *
+ * <p><b>Who plays them</b>: the signature and marked tuning notes are written for their instrument, so in a finished score a
+ * change that gives them to another one, or takes a part with notes out of what is played, is refused as well; a new track
+ * is held to that whatever the score holds. With {@code change_finalized} the call does what it was asked, no note is
+ * changed for it, and the reply names the notes ({@link OpeningCues#touched}).</p>
+ *
  * <p><b>End padding</b> is known by the note itself: silent, {@link Finalize#PAD_LEN} ticks long or less than twice that,
  * and the last of its track. It stays padding whether or not its track has other notes, wherever the other tracks end and
  * also without other tracks, so what was written before does not matter. Only a later note on its own track, possible when
  * its end is no longer the end of the score, makes it a silent note like any other.</p>
  *
  * <p>Nothing in a score says that score_finalize ran, so a finished score is known by its shape: it has the signature, or
- * silent end padding that meets another track. Its end is common when two tracks end there, with or without padding. A
+ * silent end padding that meets another track. A signature counts whatever instrument it is for: one that was left under
+ * another instrument still says that the score was finished. The end is common when two tracks end there, with or without padding. A
  * score without either has nothing to protect but the limits. A part that was over its limit already may stay over; only a
  * growing overflow counts. In a finished score it is refused; while a score is being written it is a warning, except for
  * the calls that ask for it ({@code strict}). A change of the tempo map writes the MML of every track anew, so then all
@@ -51,8 +57,8 @@ final class FinishedGuard {
 		}
 	}
 
-	/** What {@link #check} found that does not stop the change: over = growing overflows, fewerRanks = see there. */
-	record Checked(List<String> over, List<String> fewerRanks) {}
+	/** What {@link #check} found that does not stop the change: over = growing overflows, fewerRanks = see there, touched = {@link OpeningCues#touched}. */
+	record Checked(List<String> over, List<String> fewerRanks, List<String> touched) {}
 
 	private final Project p;
 	private final Project.WriteOptions options;
@@ -68,6 +74,7 @@ final class FinishedGuard {
 	private final Map<Integer, Long> trackEnds = new HashMap<>();
 	private final Map<Integer, Map<Sound, Integer>> passages = new HashMap<>();
 	private final Map<Integer, List<Sound>> pads = new HashMap<>();
+	private final Map<Integer, Map<Part, OpeningCues.Use>> uses = new HashMap<>();
 	private final Map<Integer, CharLimits.Evaluation> limits = new HashMap<>();
 	private final Map<Integer, CharLimits.Rank> lowest = new HashMap<>();
 	private final Set<Integer> written;
@@ -81,7 +88,7 @@ final class FinishedGuard {
 		CharLimits.rank(options.rank()); // a wrong value is refused here, also when there is no track to judge by it
 		CharLimits.checkRule(options.songRule());
 		tempos = tempos(p);
-		signatures = Finalize.ownSignatures(p);
+		signatures = Finalize.signatures(p, true);
 		long[] passage = passage(signatures, p.measureMap());
 		passageStart = passage[0];
 		passageEnd = passage[1];
@@ -93,6 +100,7 @@ final class FinishedGuard {
 			pads.put(t, pad.stream().map(Sound::of).toList());
 			trackEnds.put(t, Finalize.trackEnd(tr));
 			passages.put(t, inPassage(tr));
+			uses.put(t, OpeningCues.uses(p, t));
 			limits.put(t, p.rankCheck(t, options.rank(), options.songRule()));
 			lowest.put(t, lowestRank(t));
 		}
@@ -144,7 +152,7 @@ final class FinishedGuard {
 	}
 
 	/** The end padding of a track (see the class comment). */
-	private static List<MMLNoteEvent> padding(MMLTrack tr) {
+	static List<MMLNoteEvent> padding(MMLTrack tr) {
 		List<MMLNoteEvent> pads = new ArrayList<>();
 		long end = Finalize.trackEnd(tr);
 		for (Part part : Part.values()) {
@@ -235,6 +243,7 @@ final class FinishedGuard {
 	 *                    call, where the overflow of one part is what makes room in another
 	 */
 	Checked check(IntFunction<List<Integer>> origin, boolean strict, boolean reportOnly) {
+		List<String> touched = checkPlayers(origin);
 		if (!options.changeFinalized()) {
 			if (!signatures.isEmpty()) {
 				checkSignature(origin);
@@ -244,7 +253,7 @@ final class FinishedGuard {
 				checkEnds(origin);
 			}
 		}
-		return checkLimits(origin, (strict || finished()) && !reportOnly);
+		return checkLimits(origin, (strict || finished()) && !reportOnly, touched);
 	}
 
 	/** The number an agent knows the track by: a refused call leaves the old ones. */
@@ -252,15 +261,38 @@ final class FinishedGuard {
 		return old.size() == 1 ? old.get(0) : track;
 	}
 
+	/** What the change gave to another instrument: refused, or the warnings of a call that may. A merge keeps the instrument and carries no song part. */
+	private List<String> checkPlayers(IntFunction<List<Integer>> origin) {
+		List<String> warnings = new ArrayList<>();
+		for (int t = 1; t <= p.trackCount(); t++) {
+			List<Integer> old = origin.apply(t);
+			if (old.size() > 1 || old.size() == 1 && !finished()) {
+				continue;
+			}
+			List<OpeningCues.Touched> l = OpeningCues.touched(p, t, old.isEmpty() ? null : uses.get(old.get(0)));
+			if (!l.isEmpty() && !options.changeFinalized()) {
+				throw new EngineException(EngineException.FINALIZED, l.get(0).why()
+						+ ". 일부러 하려면 change_finalized: true를 줄 것(음은 하나도 바꾸지 않고 응답 warnings에 알림). 새 악기의 것이 필요하면 마무리하기 전 악보에서 악기를 바꾸고 score_finalize",
+						details("track", known(t, old)));
+			}
+			l.forEach(x -> warnings.add(x.warning()));
+		}
+		return warnings;
+	}
+
 	private void checkSignature(IntFunction<List<Integer>> origin) {
 		Set<Integer> signed = new HashSet<>();
-		for (Map<String, Object> s : Finalize.ownSignatures(p)) {
+		for (Map<String, Object> s : Finalize.signatures(p, true)) {
 			if (signatures.stream().anyMatch(b -> b.get("measure").equals(s.get("measure")) && b.get("unit_ticks").equals(s.get("unit_ticks")))) {
 				signed.add((Integer) s.get("track"));
 			}
 		}
 		Set<Integer> had = new HashSet<>();
-		signatures.forEach(s -> had.add((Integer) s.get("track")));
+		for (Map<String, Object> s : signatures) { // in a part nobody plays it is no one's
+			if (uses.get((Integer) s.get("track")).entrySet().stream().anyMatch(e -> e.getKey().key().equals(s.get("slot")) && e.getValue().played())) {
+				had.add((Integer) s.get("track"));
+			}
+		}
 		for (int t = 1; t <= p.trackCount(); t++) {
 			List<Integer> old = origin.apply(t);
 			Map<Sound, Integer> now = inPassage(p.trackRef(t));
@@ -333,7 +365,7 @@ final class FinishedGuard {
 		return l;
 	}
 
-	private Checked checkLimits(IntFunction<List<Integer>> origin, boolean refuse) {
+	private Checked checkLimits(IntFunction<List<Integer>> origin, boolean refuse, List<String> touched) {
 		List<String> warnings = new ArrayList<>();
 		List<String> fewer = new ArrayList<>();
 		boolean all = !tempos.equals(tempos(p));
@@ -371,6 +403,6 @@ final class FinishedGuard {
 				}
 			}
 		}
-		return new Checked(warnings, fewer);
+		return new Checked(warnings, fewer, touched);
 	}
 }

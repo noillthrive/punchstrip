@@ -143,17 +143,27 @@ def viterbi_track(sal_band, voicing, jump_cost=6.0, octave_cost=4.0, step_bins=2
     return np.where(path == nb, -1, path)
 
 
-def track(y, sr, lo, hi, method, params: dict | None = None):
-    """Frame track: dict with t (sec), midi (float, nan unvoiced), voicing (0..1), band salience, pyin, meta."""
+def _of(path: Path | None, what: tuple, make):
+    """``make()``, kept when it is made of the whole of a file and nothing else (``io.kept``)."""
+    return make() if path is None else io.kept([path], what, make)
+
+
+def track(y, sr, lo, hi, method, params: dict | None = None, path: Path | None = None):
+    """Frame track: dict with t (sec), midi (float, nan unvoiced), voicing (0..1), band salience, pyin, meta. ``path``: the file of which
+    y is the whole at sr."""
     import librosa
     import numpy as np
 
     pr = {"level_db": 28.0, "peaky": 2.2, "sub_penalty": 0.45, "jump_cost": 6.0, "octave_cost": 4.0,
           "sharpen": 3.0, "whiten": 0.5, **(params or {})}
-    C = _cqt(y, sr)
-    Cc = whiten(C, pr["whiten"]) if pr["whiten"] else np.sqrt(C)
+
+    def peaks():
+        C = _cqt(y, sr)
+        return whiten(C, pr["whiten"]) if pr["whiten"] else np.sqrt(C)
+
+    Cc = _of(path, ("whitened spectrum", sr, HOP, pr["whiten"]), peaks)
     sal_all = salience(Cc, pr["sub_penalty"])
-    nf = C.shape[1]
+    nf = Cc.shape[1]
     t = librosa.frames_to_time(np.arange(nf), sr=sr, hop_length=HOP)
     b_lo = int(round((lo - CQT_LO) * BPS)) + 1
     b_hi = int(round((hi - CQT_LO) * BPS)) + 1
@@ -171,9 +181,12 @@ def track(y, sr, lo, hi, method, params: dict | None = None):
     meta = {"frames": int(nf), "level_ref_db": ref}
     pyin = None
     if method in ("pyin", "auto"):
-        f0, vflag, vp = librosa.pyin(y, fmin=float(librosa.midi_to_hz(lo - 0.5)),
-                                     fmax=float(librosa.midi_to_hz(hi + 0.5)), sr=sr, frame_length=2048,
-                                     hop_length=HOP)
+        fmin, fmax = float(librosa.midi_to_hz(lo - 0.5)), float(librosa.midi_to_hz(hi + 0.5))
+
+        def pitches():
+            return librosa.pyin(y, fmin=fmin, fmax=fmax, sr=sr, frame_length=2048, hop_length=HOP)
+
+        f0, vflag, vp = _of(path, ("pyin", sr, fmin, fmax, HOP, "nan"), pitches)
         n = min(len(f0), nf)
         pm = np.full(nf, np.nan)
         pv = np.zeros(nf)
@@ -206,12 +219,12 @@ def track(y, sr, lo, hi, method, params: dict | None = None):
 
 # ---------------------------------------------------------------- segmentation
 
-def onsets(y, sr, nf, delta=0.12, edb=None, dip_db=6.0):
-    """Onset frames: spectral-flux peaks, plus re-attacks after a level dip of >= dip_db (repeated syllables)."""
+def onsets(y, sr, nf, delta=0.12, edb=None, dip_db=6.0, path: Path | None = None):
+    """Onset frames: spectral-flux peaks, plus re-attacks after a level dip of >= dip_db (repeated syllables). ``path`` as in ``track``."""
     import librosa
     import numpy as np
 
-    env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP, aggregate=np.median, lag=2, max_size=3)
+    env = _of(path, ("melody onsets", sr, HOP), lambda: librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP, aggregate=np.median, lag=2, max_size=3))
     env = env[:nf] if env.size >= nf else np.pad(env, (0, nf - env.size))
     nrm = env / (np.percentile(env, 99) + 1e-9)
     pk = librosa.util.peak_pick(nrm, pre_max=3, post_max=3, pre_avg=10, post_avg=10, delta=delta, wait=5)
@@ -410,9 +423,9 @@ def analyse_melody(path: Path, bpm: float, first: float, num: int, den: int, gri
     mnt = gt if min_note_ticks is None else min_note_ticks
     mgap = gt if merge_gap_ticks is None else merge_gap_ticks
     pr = params or {}
-    tr = track(y, SR, range_low, range_high, method, pr)
+    tr = track(y, SR, range_low, range_high, method, pr, path if _y is None else None)
     nf = tr["t"].size
-    ons = onsets(y, SR, nf, pr.get("onset_delta", 0.12), tr["edb"], pr.get("dip_db", 6.0))
+    ons = onsets(y, SR, nf, pr.get("onset_delta", 0.12), tr["edb"], pr.get("dip_db", 6.0), path if _y is None else None)
     raw, tuning = segment(tr, ons, pr.get("min_frames", 6), pr.get("change_semi", 0.6), pr.get("change_frames", 6))
     for n in raw:
         note_checks(tr, n, tuning, method)
@@ -471,19 +484,20 @@ def analyse_melody(path: Path, bpm: float, first: float, num: int, den: int, gri
     after = t >= first
     voiced = np.isfinite(tr["midi"])
     loud = tr["loud"] & after
-    span_ticks = max(1.0, g.sec2tick(dur) - g.tick0)
+    span_ticks = max(1.0, g.sec2tick(dur) - max(float(g.tick0), g.sec2tick(0.0)))    # the recorded time on the grid
     cover = {"voiced_pct": r(100 * float(np.mean(voiced[after])) if after.any() else 0.0, 1),
              "voiced_of_loud_pct": r(100 * float(np.mean(voiced[loud])) if loud.any() else 0.0, 1),
              "loud_pct": r(100 * float(np.mean(loud[after])) if after.any() else 0.0, 1),
              "note_time_pct": r(100 * sum(n["length_ticks"] for n in notes) / span_ticks, 1)}
     by_m = Counter(n["measure"] for n in notes)
-    last_m = g.measure_of(g.sec2tick(dur))
-    per_measure = [{"measure": m, "notes": by_m.get(m, 0)} for m in range(measure_offset, last_m + 1)]
+    first_m, last_m = g.first_recorded, g.last_recorded(dur)
+    last_m = max([last_m, *by_m])
+    per_measure = [{"measure": m, "notes": by_m.get(m, 0)} for m in range(first_m, last_m + 1)]
     secs = sections
     auto = not secs
     if auto:
         secs = [{"name": f"m{a}-{min(a + 7, last_m)}", "from_measure": a, "to_measure": min(a + 7, last_m)}
-                for a in range(measure_offset, last_m + 1, 8)]
+                for a in range(first_m, last_m + 1, 8)]
     sec_out = []
     for s in secs:
         ns = [n for n in notes if s["from_measure"] <= n["measure"] <= s["to_measure"]]
@@ -497,7 +511,7 @@ def analyse_melody(path: Path, bpm: float, first: float, num: int, den: int, gri
                   for n in notes]
     return {"grid": {"bpm": bpm, "first_downbeat_sec": first, "time_signature": f"{num}/{den}",
                      "ticks_per_measure": g.tpm, "measure_offset": measure_offset, "grid": grid_kind,
-                     "grid_ticks": gt, "min_note_ticks": mnt, "merge_gap_ticks": mgap},
+                     "grid_ticks": gt, "min_note_ticks": mnt, "merge_gap_ticks": mgap, **g.outside()},
             "track": {"method": method, "sr": SR, "hop": HOP, "bins_per_semitone": BPS, "harmonics": N_HARM,
                       "range_low": range_low, "range_high": range_high, "tuning_cents": r(100 * tuning, 1),
                       **{k: (r(v, 3) if isinstance(v, float) else v) for k, v in tr["meta"].items()}},

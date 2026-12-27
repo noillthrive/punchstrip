@@ -290,4 +290,34 @@ public class SilentNoteTest {
 		assertEquals(0, m.ok("compare", obj("from_measure", 1, "to_measure", 1, "measure_offset", "auto"))
 				.get("measure_offset_used").getAsInt());
 	}
+
+	/** score_notes marks a note silent for its pitch or for its velocity; score_stats counts the two apart, the end padding by itself. */
+	@Test
+	public void theCountsOfScoreStatsAgreeWithTheMarksOfScoreNotes() {
+		int lead = finished();
+		m.ok("track_add", obj("name", "bass", "program", 29));
+		m.put(3, "melody", note(384L * lead, 96, 58), note(384L * lead + 96, 96, 40, 0), note(384L * lead + 192, 96, 59, 0), note(384L * lead + 288, 96, 41));
+		m.put(3, "chord1", note(384L * lead, 96, 30, 0));
+		// {pitch without sound, velocity 0, of these the end padding}
+		int[][] want = { { 0, 0, 0 }, { 0, 1, 1 }, { 2, 3, 0 } };
+		for (boolean detail : new boolean[] { true, false }) {
+			for (int t = 1; t <= 3; t++) {
+				JsonObject st = m.ok("score_stats", obj("detail", detail)).getAsJsonArray("tracks").get(t - 1).getAsJsonObject();
+				assertEquals("track " + t, want[t - 1][0], st.get("silent_notes").getAsInt());
+				assertEquals("track " + t, want[t - 1][1], st.get("velocity_zero_notes").getAsInt());
+				assertEquals("track " + t, want[t - 1][2], st.get("end_padding_notes").getAsInt());
+				int marked = 0;
+				int both = 0;
+				for (String part : new String[] { "melody", "chord1" }) {
+					for (JsonObject n : notes(t, part)) {
+						marked += n.get("silent").getAsBoolean() ? 1 : 0;
+						both += n.get("vel").getAsInt() == 0 && n.get("pitch").getAsInt() == 59 ? 1 : 0;
+					}
+				}
+				assertEquals("track " + t, marked, want[t - 1][0] + want[t - 1][1] - both);
+			}
+		}
+		String text = m.tools.get("score_stats").description();
+		assertTrue(text, text.contains("silent_notes") && text.contains("velocity_zero_notes") && text.contains("end_padding_notes"));
+	}
 }

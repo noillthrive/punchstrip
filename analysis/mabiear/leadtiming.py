@@ -89,7 +89,7 @@ def track(path, t0: float, t1: float, lo: float, hi: float, chunk: float = 30.0)
     for k0 in range(first, last, per):
         k = np.arange(k0, min(last, k0 + per))
         a = (k[0] * HOP - size) / SR
-        x, start = load_stereo(path, max(0.0, a), min(dur, (k[-1] * HOP + size) / SR))
+        x, start = load_stereo(path, max(0.0, a), min(dur, (k[-1] * HOP + size) / SR), silence=True)
         x = np.pad(x, ((size, size), (0, 0)))
         at = np.round((k * HOP / SR - start) * SR).astype(int) + size - size // 2
         rows = np.clip(at, 0, len(x) - size)[:, None] + np.arange(size)[None, :]

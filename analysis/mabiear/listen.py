@@ -1,6 +1,8 @@
 """listening files: phone_version (one file -> phone WAV) and excerpt_ab (A = render, B = original or a second render).
 
-Phone format = mono PCM_16 at 22.05 kHz, peak-normalised to 0.98.
+Phone format = mono PCM_16 at 22.05 kHz, peak-normalised to 0.98. With phone false an excerpt keeps the sample rate, the channels and
+the PCM depth of its source; a source in floating point is written as PCM_16, which phones and every editor open, and only
+``float_wav`` writes 32-bit float. The 16-bit write is libsndfile's in both cases: the next lower step, no dither.
 Output rule (differs from the JSON tools): these tools write *new* audio files whose names never equal an input
 (suffix "_폰용", "_A_우리", "_B_원곡"), so they may write next to / below the input folder (the project's
 `렌더/<곡>/변형/폰용/` layout). Protected folders (project file, --protect) are still refused (PROTECTED_PATH), a target equal
@@ -33,7 +35,8 @@ log = logging.getLogger("mabiear.listen")
 
 PHONE_SR = 22050
 PHONE_PEAK = 0.98
-WAV_SUBTYPES = ("PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE")
+WAV_SUBTYPES = ("PCM_16", "PCM_24", "PCM_32", "FLOAT")     # what is written, by depth
+FLOAT_SUBTYPES = ("FLOAT", "DOUBLE")                       # of a source: samples that may lie above full scale
 
 
 # ---------------------------------------------------------------- paths
@@ -83,13 +86,8 @@ def write_wav(target: Path, y, sr: int, subtype: str, overwrite: bool) -> None:
 
 def read_native(path: Path):
     """(frames x channels float32, sr, subtype)."""
-    sf = io._sf()
-    try:
-        y, sr = sf.read(str(path), dtype="float32", always_2d=True)
-        sub = sf.info(str(path)).subtype
-    except Exception as e:
-        raise EarError("AUDIO_READ_FAILED", f"오디오를 읽지 못했습니다: {path}", {"path": str(path), "reason": str(e)})
-    return y, int(sr), sub
+    y, sr = io.read_audio(path)
+    return y, sr, io.probe(path)["subtype"]
 
 
 def to_phone_mono(y2d, sr: int, target_sr: int):
@@ -138,6 +136,33 @@ def _stats(y, sr: int, path: Path) -> dict:
 
 
 # ---------------------------------------------------------------- phone_version
+
+def mono_loss(sides: list[tuple[str, Path, list]], seconds: bool = False) -> dict | None:
+    """The ``stereo`` block of a mono file made of ``sides`` = [(name, file, [(measure, start, end)])]: what the fold of
+    left and right loses in it. None when nothing does."""
+    from . import stereo
+
+    lo, hi = stereo.CHROMA_RANGE
+    return stereo.mono_block([dict(name=n, plus=[p], spans=spans, lo=lo, hi=hi) for n, p, spans in sides], seconds)
+
+
+def phone_loss(src: Path) -> dict | None:
+    """``mono_loss`` of a whole file, by its seconds."""
+    sec = io.probe(src)["duration_sec"]
+    spans = [(i, float(i), min(i + 1.0, sec)) for i in range(math.ceil(sec))]
+    return io.kept_block(src, ("lost in mono",), lambda: mono_loss([("input", src, spans)], seconds=True))
+
+
+def heard_spans(windows: list[dict], side: str) -> list[tuple[int, float, float]]:
+    """The seconds of one side ("A" or "B") that its excerpts hold, by measure; the lead-in belongs to the first measure of
+    a window, the tail to its last."""
+    col, start, out = 1 if side == "A" else 2, f"{side.lower()}_start_sec", []
+    for w in windows:
+        ends = [*(b[col] for b in w["bars"][1:]), w[start] + w["length_sec"]]
+        starts = [w[start], *ends[:-1]]
+        out += [(b[0], max(0.0, x), y) for b, x, y in zip(w["bars"], starts, ends)]
+    return out
+
 
 def run_phone_version(src: Path, target: Path, sample_rate: int, peak: float, normalize: bool, overwrite: bool) -> dict:
     y2, sr, sub = read_native(src)
@@ -552,28 +577,33 @@ def _placement_at(ya, sra, yb, srb, a0: float, a1: float, w: dict, claim: tuple)
     return {"result": "fits" if ok - best > CHECK_SURE and np.isfinite(near[here]).any() else "unclear", **out}
 
 
-def loud_parts(y2d, sr: int, phone: bool):
-    """파일의 어디가 무음인지(chroma.silent_share 에 준다): 크로마 비교와 같은 무음 기준, 겹치지 않는 틀.
+def frame_power(y2d, phone: bool = False):
+    """The power of the whole frames in y2d. Of a file read in pieces of whole frames, one after the other, the same.
 
     내보내는 파일에서 들리는 대로 잰다. phone 은 채널을 섞은 소리의 세기(섞어서 지워진 소리는 폰 파일에서도 들리지 않는다), 아니면
     채널마다 잰 세기의 평균(위상이 반대인 좌우도 소리가 난다)."""
+    from .chroma import HOP
+
+    n = y2d.shape[0] // HOP
+    y = y2d[:n * HOP]
+    if phone:
+        y = y.mean(axis=1, keepdims=True)
+    return (y * y).mean(axis=1).reshape(n, HOP).mean(axis=1)
+
+
+def quiet_parts(power, sr: int, end_sec: float):
+    """파일의 어디가 무음인지(chroma.silent_share 에 준다): 크로마 비교와 같은 무음 기준, 겹치지 않는 틀. power = 파일의 모든 틀의 세기(``frame_power``)."""
     from types import SimpleNamespace
 
     import numpy as np
 
     from .chroma import HOP, quiet_frames
 
-    n = y2d.shape[0] // HOP
-    y = y2d[:n * HOP]
-    if phone:
-        y = y.mean(axis=1, keepdims=True)
-    power = (y * y).mean(axis=1).reshape(n, HOP).mean(axis=1)
-    return SimpleNamespace(times=(np.arange(n) + 0.5) * HOP / sr, silent=quiet_frames(np.sqrt(power)),
-                           end_sec=y2d.shape[0] / sr)
+    return SimpleNamespace(times=(np.arange(len(power)) + 0.5) * HOP / sr, silent=quiet_frames(np.sqrt(power)), end_sec=end_sec)
 
 
 def silent_sides(w: dict, heard: dict) -> str | None:
-    """발췌의 마디들이 무음인 쪽: "A", "B", "both", 없으면 None. heard = {"A": loud_parts, "B": loud_parts}."""
+    """발췌의 마디들이 무음인 쪽: "A", "B", "both", 없으면 None. heard = {"A": quiet_parts, "B": quiet_parts}."""
     from .chroma import SILENT_SHARE, silent_share
 
     at = {"A": (w["a_measure_sec"], w["a_span_sec"]), "B": (w["b_measure_sec"], w["b_span_sec"])}
@@ -628,9 +658,39 @@ def joined_name(prefix: str, label: str | None, first: str, phone: bool, version
     return "_".join(x for x in (head or "excerpt", lab, order) if x) + ("_phone.wav" if phone else ".wav")
 
 
-def _prep(path: Path, phone: bool):
-    y2, sr, sub = read_native(path)
-    return y2, sr, ("PCM_16" if phone else (sub if sub in WAV_SUBTYPES else "PCM_16"))
+class Samples:
+    """The samples of a file (frames x channels) as ``read_native`` gives them, read where they are asked for: y[a:b]. ``loud`` =
+    ``quiet_parts`` of the file."""
+
+    def __init__(self, path: Path, phone: bool):
+        info = io.probe(path)
+        self.path, self.sr, self.subtype = path, info["sample_rate"], info["subtype"]
+        frames, self.loud = io.kept([path], ("loud parts", phone), lambda: self._listen(phone))
+        self.shape = frames, info["channels"]
+
+    def _listen(self, phone: bool):
+        import numpy as np
+
+        io.note_read(self.path, io.VALUES)
+        n, power = 0, [np.zeros(0, np.float32)]
+        for x, _ in io.audio_pieces(self.path):             # each of whole frames of ``frame_power``
+            io.silence_damage(x)
+            n += len(x)
+            power.append(frame_power(x, phone))
+        return n, quiet_parts(np.concatenate(power), self.sr, n / self.sr)
+
+    def __getitem__(self, at: slice):
+        a, b, _ = at.indices(self.shape[0])
+        return io.read_audio(self.path, a, max(a, b))[0]
+
+
+def _prep(path: Path, phone: bool, float_wav: bool = False):
+    """(samples, sample rate, subtype to write, whether float samples are written as PCM at their own level)"""
+    y2 = Samples(path, phone)
+    sr, sub = y2.sr, y2.subtype
+    if float_wav:
+        return y2, sr, "FLOAT", False
+    return y2, sr, (sub if not phone and sub.startswith("PCM_") and sub in WAV_SUBTYPES else "PCM_16"), not phone and sub in FLOAT_SUBTYPES
 
 
 def side_names(versions: bool, labels: dict[str, str] | None = None) -> dict[str, str]:
@@ -725,21 +785,21 @@ def join_pairs(windows: list[dict], parts: list[dict], first: str, gap: float, p
 
 def run_excerpt_ab(render: Path, other: Path, windows: list[dict], targets: list[tuple[Path | None, Path | None]],
                    phone: bool, overwrite: bool, claim: tuple | None = None, join: dict | None = None,
-                   versions: bool = False, labels: dict[str, str] | None = None) -> tuple[list[dict], list[str], dict | None]:
+                   versions: bool = False, labels: dict[str, str] | None = None,
+                   float_wav: bool = False) -> tuple[list[dict], list[str], dict | None]:
     """Cut at the native rate (sample = round(start * native sr)), then (phone) mix to mono, resample, normalise.
 
     claim (plan_windows; None = no check): also ask the audio whether B sits where A does (placement). An excerpt whose bars
     are silent on a side is cut all the same and named in a warning. A target of None: that side gets no file of its own.
     join {"target", "first", "gap", "pair_gap"}: also write the joined file. versions: `other` is a second render.
-    labels (check_labels): the names given for the sides, for the warnings.
+    labels (check_labels): the names given for the sides, for the warnings. float_wav (phone false only): 32-bit float files.
+    An excerpt of a float source above full scale is turned down to PHONE_PEAK, as 16 bits would cut its peaks off.
     Returns (files, warnings, joined)."""
-    ya, sra, suba = _prep(render, phone)
-    yb, srb, subb = _prep(other, phone)
-    files, warns, unsure, away, quiet, parts = [], [], [], [], [], []
+    ya, sra, suba, was_a = _prep(render, phone, float_wav)
+    yb, srb, subb, was_b = _prep(other, phone, float_wav)
+    files, warns, unsure, away, quiet, parts, lowered = [], [], [], [], [], [], []
     use_b = join is not None or any(tb is not None for _, tb in targets)
-    loud = {"A": loud_parts(ya, sra, phone)}
-    if use_b:
-        loud["B"] = loud_parts(yb, srb, phone)
+    loud = {"A": ya.loud, **({"B": yb.loud} if use_b else {})}
     name = {k: f"{k} {v}" for k, v in side_names(versions, labels).items()}
     for w, (ta, tb) in zip(windows, targets):
         n_len = w["length_sec"]
@@ -756,8 +816,8 @@ def run_excerpt_ab(render: Path, other: Path, windows: list[dict], targets: list
             elif p["result"] == "unclear" and not w["silent"]:
                 unsure.append(f"{w['from']}~{w['to']}")
         part = {}
-        for side, y, sr, sub, mstart, t in (("A", ya, sra, suba, w["a_measure_sec"], ta),
-                                            ("B", yb, srb, subb, w["b_measure_sec"], tb)):
+        for side, y, sr, sub, was_float, mstart, t in (("A", ya, sra, suba, was_a, w["a_measure_sec"], ta),
+                                                       ("B", yb, srb, subb, was_b, w["b_measure_sec"], tb)):
             if t is None and join is None:
                 continue
             start = w["a_start_sec"] if side == "A" else w["b_start_sec"]
@@ -767,10 +827,15 @@ def run_excerpt_ab(render: Path, other: Path, windows: list[dict], targets: list
                 continue
             if phone:
                 seg, _ = scale_peak(seg, PHONE_PEAK, True)
+            more = {"subtype": sub} if was_float or float_wav else {}
+            if was_float and seg.size and float(abs(seg).max()) > 1.0:
+                seg, g = scale_peak(seg, PHONE_PEAK, True)
+                more["gain_db"] = r(20 * math.log10(g), 2)
+                lowered.append(f"{name[side]} {w['from']}~{w['to']}마디 {more['gain_db']:+.1f}dB")
             write_wav(t, seg, out_sr, sub, overwrite)
             files.append({"side": side, "measures": [w["from"], w["to"]], "path": str(t), "start_sec": r(start, 4),
                           "measure_start_sec": r(mstart, 4), "pad_start_sec": r(ps, 3), "pad_end_sec": r(pe, 3),
-                          **_stats(seg, out_sr, t)})
+                          **_stats(seg, out_sr, t), **more})
         parts.append(part)
     joined = None
     if join is not None:
@@ -779,6 +844,8 @@ def run_excerpt_ab(render: Path, other: Path, windows: list[dict], targets: list
         write_wav(join["target"], y, sr, max(suba, subb, key=WAV_SUBTYPES.index), overwrite)
         joined = {"path": str(join["target"]), "first": join["first"], "gap_sec": join["gap"], "pair_gap_sec": join["pair_gap"],
                   **_stats(y, sr, join["target"]), "gain_db": r(20 * math.log10(g), 2), "pairs": pairs}
+    if lowered:
+        warns.append(f"16비트에 담을 수 있는 크기를 넘어 소리를 줄여 쓴 파일: {', '.join(lowered)}. 원래 크기 그대로가 필요하면 float_wav: true로 쓴다")
     if quiet:
         warns.append(f"고른 마디가 무음이다: {', '.join(quiet)}. 쉬는 마디면 그대로 두고, 소리가 나야 할 곳이면 마디 번호와 자리를 확인한다. "
                      "무음으로는 A와 B가 같은 자리인지 확인할 수 없다")

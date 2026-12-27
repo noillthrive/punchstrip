@@ -22,6 +22,8 @@ from typing import NamedTuple
 
 import numpy as np
 
+from .grid import MIDI_TEMPO_RANGE, enough_digits
+
 SCHEMA = "punchstrip-draft/report-1"
 
 
@@ -35,11 +37,20 @@ class Ask(NamedTuple):
     agent: str | None = None
 
 
+# The loss of a semitone band in the mean of left and right from which the report asks: about a quarter of the amplitude is
+# left (25.1 %), so the sentences name the limit itself. mabi-ear's own limit (6 dB, about half the amplitude) is passed
+# somewhere in most bars of an ordinary stereo recording; what it finds is in the JSON and is not asked about.
+STEREO_ASK_DB = 12.0
+STEREO_LOST = f"좌우를 평균하면서 소리가 서로 지워져 일부 음역의 신호가 {STEREO_ASK_DB:g} dB 넘게 약해진"
+
+
 def _stereo_agent(role: str) -> str:
     return ("매니페스트로 고치는 항목이 아닙니다. 모노로 합치면 그 소리가 또 지워지니 스테레오 그대로 들려줍니다(이런 마디가 든 발췌는 "
             "스테레오로 잘라 두었습니다). 빠진 음이 있다는 답이면 악보로 옮긴 뒤 적습니다. 귀로 정하기 어려우면 원곡의 왼쪽과 오른쪽 "
-            "채널을 각각 모노 파일로 저장해 이 도구를 따로 돌리고 그 마디를 비교합니다. 어느 높이의 소리가 얼마나 지워졌는지는 "
-            f"draft_report.json의 roles.{role}.stereo에 있습니다.")
+            "채널을 각각 모노 파일로 저장해 이 도구를 따로 돌리고 그 마디를 비교합니다. draft_report.json에서는 "
+            f"roles.{role}.stereo.bars(6 dB 넘게 약해진 마디 전부, 묻지 않는 곳도 들어 있음)와 "
+            f"roles.{role}.stereo.ask.unresolved_bars({STEREO_ASK_DB:g} dB 넘게 약해져 확인이 필요한 마디 전부)부터 봅니다. "
+            "음높이와 dB를 적은 per_bar에는 약해진 소리가 큰 마디만 들어 있습니다.")
 
 
 ASKS = (
@@ -48,7 +59,8 @@ ASKS = (
         "마디의 첫 박이 확실하지 않은 곳입니다. 조금 앞에서부터 박을 세며 들으면 첫 박이 고르게 이어지나요, 중간에 "
         "어긋나나요?",
         "짧거나 긴 마디(2/4, 3/4, 5/8)가 있다는 답이면 매니페스트 grid.meter_changes, 마디선이 처음부터 밀렸다는 답이면 "
-        "grid.bar1_shift_beats에 적습니다. 원곡에 클릭을 얹어 들려주면 더 정확히 알 수 있습니다."),
+        "grid.bar1_shift_beats, 첫 박이 고르게 이어진다는 답이고 보고서의 격자에 짧거나 긴 마디가 "
+        "잡혔다면 grid.meter_holds에 그 마디를 넉넉히 포함한 범위를 적습니다. 원곡에 클릭을 얹어 들려주면 더 정확히 알 수 있습니다."),
     Ask("grid", ("GRID_TEMPO_SEGMENT",),
         "빠르기가 곡의 주된 빠르기와 다르게 잡혔습니다. 실제로 빨라지거나 느려지나요?",
         "빠르기가 그대로라는 답이고 도구가 두 배나 절반으로 잡은 것이면 매니페스트 grid.tempo_fold로 고칩니다."),
@@ -84,20 +96,23 @@ ASKS = (
         "화음을 또렷하게 읽지 못했습니다. 기타나 피아노처럼 화음을 치는 악기가 들리나요?",
         "chord_hint의 근음이 들리는 화음과 맞는지도 함께 확인합니다."),
     Ask("stereo", ("LEAD_STEREO_CANCEL",),
-        "멜로디를 뽑을 때 왼쪽과 오른쪽 소리를 합치면서 일부가 서로 지워진 곳입니다. 초안에 빠지거나 약하게 잡힌 음이 있을 수 "
-        "있습니다. 이어폰으로 들으면 초안에 없는 멜로디 음이 들리나요?", _stereo_agent("lead")),
+        f"멜로디를 뽑을 때 {STEREO_LOST} 곳입니다. {{share}}초안에 "
+        "빠지거나 약하게 잡힌 음이 있을 수 있습니다. 이어폰으로 들으면 초안에 없는 멜로디 음이 들리나요?", _stereo_agent("lead")),
     Ask("stereo", ("BASS_STEREO_CANCEL",),
-        "베이스를 뽑을 때 왼쪽과 오른쪽 소리를 합치면서 일부가 서로 지워진 곳입니다. 초안에 빠지거나 약하게 잡힌 음이 있을 수 "
-        "있습니다. 이어폰으로 들으면 초안에 없는 베이스 음이 들리나요?", _stereo_agent("bass")),
+        f"베이스를 뽑을 때 {STEREO_LOST} 곳입니다. {{share}}초안에 "
+        "빠지거나 약하게 잡힌 음이 있을 수 있습니다. 이어폰으로 들으면 초안에 없는 베이스 음이 들리나요?", _stereo_agent("bass")),
     Ask("stereo", ("CHORDS_STEREO_CANCEL",),
-        "화음을 읽을 때 왼쪽과 오른쪽 소리를 합치면서 일부가 서로 지워진 곳입니다. 초안의 화음에 빠진 음이 있을 수 있습니다. "
-        "이어폰으로 들으면 초안의 화음과 다르게 들리나요?", _stereo_agent("chords")),
+        f"화음을 읽을 때 {STEREO_LOST} 곳입니다. {{share}}초안의 "
+        "화음에 빠진 음이 있을 수 있습니다. 이어폰으로 들으면 초안의 화음과 다르게 들리나요?", _stereo_agent("chords")),
 )
 ASKED = {c for q in ASKS for c in q.codes}
-# role -> the code of bars where its stem cancels between the channels (stereo_role), and the start of the sentence that
-# replaces the question when that is so in more than half of the song's bars
+# role -> the code of bars where its stem cancels between the channels (stereo_role), the start of the sentence that
+# replaces the question when that is so in more than half of the song's bars, and what its share is a share of
 STEREO_CODE = {"lead": "LEAD_STEREO_CANCEL", "bass": "BASS_STEREO_CANCEL", "chords": "CHORDS_STEREO_CANCEL"}
 STEREO_WHOLE = {"lead": "멜로디를 뽑을 때", "bass": "베이스를 뽑을 때", "chords": "화음을 읽을 때"}
+STEREO_PART = {"lead": "멜로디를 뽑은 소리", "bass": "베이스를 뽑은 소리", "chords": "화음을 읽은 소리"}
+STEREO_HANDLED = ("pooled", "per_channel")     # what mabi-ear says of a role it lost nothing of: a line, no question
+STEREO_OPEN_SEC = 0.05                         # of a bar without a sure pitch, from which it stays a question
 GRID_EVIDENCE = Ask(
     "grid_evidence", (),
     "곡 전체: 이 곡의 빠르기를 4분음표 기준 BPM {bpm}, 박자를 {meter}박자로 잡았습니다. 이 빠르기와 박자가 맞나요?",
@@ -172,6 +187,8 @@ def grid_evidence(duration: float, grid, manifest_grid: dict | None, input_info:
         why.append(f"마디가 적음({len(grid.bars)} < {MIN_BARS})")
     if not BPM_RANGE[0] <= grid.quarter_bpm <= BPM_RANGE[1]:
         why.append(f"드문 템포({grid.quarter_bpm:.0f}, 보통 {BPM_RANGE[0]:.0f}–{BPM_RANGE[1]:.0f})")
+    if any(e["type"] == "manifest_tempo_meter" for e in grid.events):
+        why.append(f"박자({grid.meter.ts})는 매니페스트의 템포에 맞춰 고른 것")
     if grid.meter.ts not in COMMON_METERS:
         why.append(f"드문 박자({grid.meter.ts})")
     given = bool(mg.get("tempo_bpm")) and bool(mg.get("meter"))
@@ -262,7 +279,8 @@ def bass_light(bf, a, b):
         # itself puts in doubt is on the bass-octave lists, and what the game cannot sound has its own line
         if sum(d["low"] for d in s) / n >= 0.3:
             yel.append("BASS_LOW_NOTES")
-        if sum(d["amb"] for d in s) / n >= 0.4:
+        # a note that the octave detector moved is on the count; the warning is for what is still open
+        if sum(d["amb"] - d.get("amb_moved", 0) for d in s) / n >= 0.4:
             yel.append("BASS_OCTAVE_AMBIGUOUS")
     return _light(red, yel), red + yel
 
@@ -334,14 +352,21 @@ def headline(sections, grid, has_lead: bool, reviewed_bars: set, tempo_segments:
     return "playable", why
 
 
+def measured_ko(e: dict) -> str:
+    """The measured tempo of an event and the whole number the MIDI has for it."""
+    bpm = e.get("measured_bpm", 0)
+    written = int(round(bpm))                                     # as midi_tempo rounds
+    return f"녹음에서 잰 템포는 {enough_digits(bpm, written)} BPM이고, MIDI에는 {written} BPM으로 썼습니다."
+
+
 def event_ko(e: dict) -> str:
     """Korean text of a grid event for the md report (the JSON keeps the English `detail` and the `type` code)."""
     t = e.get("type")
     f = e.get("factor")
     if t == "tempo_fold":
-        return f"Beat This가 이 구간을 주 박의 x{f:.3g}로 잡아서 다시 접었습니다."
+        return f"Beat This가 이 구간을 주 박의 {f:.3g}배로 잡아서 다시 접었습니다."
     if t == "tempo_segment":
-        return (f"주 템포와 다른 템포({e.get('bpm_quarter', 0):.1f})가 이어집니다. MIDI는 주 템포 하나로 쓰고 마디는 녹음을 "
+        return (f"주 템포와 다른 템포({e.get('bpm_quarter', 0):.1f} BPM)가 이어집니다. MIDI는 주 템포 하나로 쓰고 마디는 녹음을 "
                 "따릅니다.")
     if t == "segment_boundary":
         return (f"템포 구간이 여기서 시작합니다. 이 마디는 녹음에서 {e.get('cells_in_audio', 0):.1f}칸이고 "
@@ -349,7 +374,7 @@ def event_ko(e: dict) -> str:
     if t == "odd_bar" and e.get("cause") == "fold_override_edge":
         return f"매니페스트 tempo_fold 범위의 끝을 {e.get('ts', '')} 한 마디로 맞췄습니다. 들어서 확인하세요."
     if t == "odd_bar":
-        return (f"템포 구간이 여기서 시작합니다. 앞 마디가 {e.get('ts', '')}(녹음에서 {e.get('cells_in_audio', 0):.1f}칸)라 "
+        return (f"템포 구간이 여기서 시작합니다. 앞 마디가 {e.get('ts', '')} 박자(녹음에서 {e.get('cells_in_audio', 0):.1f}칸)라 "
                 "박자 바뀜이 의심됩니다.")
     if t == "rephase":
         return (f"Beat This의 첫박이 여기서부터 옮겨 갑니다. {e.get('ts', '')} 한 마디로 마디선을 다시 맞췄습니다(박자 바뀜 "
@@ -365,13 +390,20 @@ def event_ko(e: dict) -> str:
     if t == "odd_detected_bar":
         return f"Beat This가 {e.get('bar')}마디 근처의 한 마디에서 {e.get('beats')}박을 셌습니다. 짧거나 긴 마디가 의심됩니다."
     if t == "manifest_tempo_level":
-        return (f"매니페스트 템포 {e.get('given_bpm', 0):g}에 맞춰 박 단위를 x{f:.3g}로 바꿨습니다. MIDI 템포는 녹음에서 잰 "
-                f"값({e.get('measured_bpm', 0):.1f})입니다.")
+        return f"매니페스트 템포 {e.get('given_bpm', 0):g} BPM에 맞춰 박 단위를 {f:.3g}배로 바꿨습니다. {measured_ko(e)}"
+    if t == "manifest_tempo_meter":
+        return (f"자동으로 찾은 템포(4분음표 기준 {e.get('found_bpm', 0):.0f} BPM)가 게임의 템포 "
+                f"범위({MIDI_TEMPO_RANGE[0]}–{MIDI_TEMPO_RANGE[1]} BPM)를 벗어나, 매니페스트 템포 "
+                f"{e.get('given_bpm', 0):g} BPM에 맞춰 {e.get('ts', '')} 박자로 읽었습니다. 박자가 다르면 매니페스트 grid.meter에 "
+                "적어 주세요.")
     if t == "manifest_tempo":
-        return (f"매니페스트는 템포 {e.get('given_bpm', 0):g}, 녹음의 박은 {e.get('measured_bpm', 0):.1f}입니다. 마디 길이가 "
-                "녹음과 맞도록 MIDI 템포는 잰 값을 씁니다.")
+        return (f"매니페스트에 적은 템포는 {e.get('given_bpm', 0):g} BPM입니다. {measured_ko(e)} 마디 길이가 녹음과 맞도록 잰 템포를 "
+                "씁니다.")
     if t == "manifest_tempo_fold":
-        return f"매니페스트 tempo_fold x{f:.3g}. 이 범위 밖의 마디는 자동 격자 그대로입니다."
+        return f"이 구간에 매니페스트 tempo_fold를 적용했습니다(배율 {f:.3g})."
+    if t == "manifest_hold":
+        return (f"매니페스트 meter_holds 범위({e.get('bar')}-{e.get('bar_end')}마디)에서 Beat This의 첫박 {e.get('downbeats_off')}개가 "
+                "잇달아 마디선을 벗어납니다. 이 범위의 마디 수가 맞는지 들어서 확인하세요.")
     return str(e.get("detail", ""))
 
 
@@ -382,6 +414,10 @@ STANDING = [
               "lower로 한 목소리를 고르거나 mute). 그곳의 lead는 훨씬 덜 정확합니다(한 듀엣 곡에서 첫째 목소리 재현율이 혼자 "
               "부르는 곳 0.95, 화음 구간 0.56)."},
 ]
+
+
+def _bars_in(spans) -> int:
+    return sum(b - a + 1 for a, b in spans)
 
 
 def _merged(spans) -> list[list[int]]:
@@ -395,31 +431,99 @@ def _merged(spans) -> list[list[int]]:
     return out
 
 
-def stereo_role(found: dict, role: str, stem: str, grid, duration: float | None = None, left_out: bool = False) -> dict:
+def _open_sec(grid, n: int, spans) -> float:
+    """How much of bar n lies in these spans of seconds."""
+    t0, t1 = grid.bar_span(n, n)
+    return sum(max(0.0, min(t1, b) - max(t0, a)) for a, b in spans or [])
+
+
+def _named_bars(grid, spans) -> list[list[int]]:
+    """The bars in which mabi-ear names these open seconds (unresolved_sec). It counts them in steps of
+    STEREO_OPEN_SEC, so they reach up to that far past a bar line: a bar needs twice as much."""
+    return _merged([b.n, b.n] for b in grid.bars if spans and _open_sec(grid, b.n, spans) >= 2 * STEREO_OPEN_SEC - 1e-6)
+
+
+def _open_bars(bars, grid, block: dict) -> list[list[int]]:
+    """Of these bar ranges the bars that a tool did not settle, by the seconds in its `stereo` block: it read the two
+    channels nowhere in the bar (read_sec), or STEREO_OPEN_SEC of the bar have no pitch they agree on (unresolved_sec)."""
+    return _merged([n, n] for a, b in bars for n in range(a, b + 1) if _open_sec(grid, n, block.get("read_sec")) <= 0
+                   or _open_sec(grid, n, block.get("unresolved_sec")) >= STEREO_OPEN_SEC)
+
+
+def stereo_role(found: dict, role: str, stem: str, grid, duration: float | None = None, left_out: bool = False,
+                handled: str | None = None, block: dict | None = None) -> dict:
     """`roles.<role>.stereo`: the bars where the average of left and right, which the role's trackers listen to, loses
-    part of the stem. found: the result of the `stereo` stage. A role it says nothing about was not measured, which is
-    not the same as nothing cancelling (`bars` empty). whole_song: more than half of the song's bars, told in one
-    sentence under the role instead of a question. left_out: the role itself is missing, so nothing is said."""
-    out = {"stem": stem, **({"role_left_out": True} if left_out else {})}
-    roles = found.get("roles") or {}
-    if role not in roles:
-        return {"measured": False, **out, "reason": found.get("problem") or "no result for this role"}
-    x = roles[role] or {}
-    bars = _merged(x.get("measures_at") or [])
-    n = sum(b - a + 1 for a, b in bars)
-    out = {"measured": True, **out, "bars": bars, "bars_total": n, "whole_song": 2 * n > len(grid.bars)}
+    part of the stem. found: the result of the `stereo` stage. It is told twice in the same words: at mabi-ear's own limit
+    (the detail), and in `ask` at STEREO_ASK_DB, which alone decides what the report says and asks.
+    A role that a limit says nothing about was not measured at it, which is not the same as nothing cancelling (`bars`
+    empty). whole_song: more than half of the song's bars (of `ask`: told in one sentence under the role instead of a
+    question). left_out: the role itself is missing, so nothing is said.
+    unresolved_bars: those of `bars` in which the role was read from that average only. All of them, unless the tool that
+    gave the role's notes says otherwise in `handled` ("pooled" and "per_channel": it read both channels and lost nothing;
+    "warned", or None from a tool that does not say: it read the average) or in the seconds of its own `stereo` block.
+    Everything is measured on the stem and on this grid, never on notes: what splits, merges or removes notes later
+    changes none of it."""
+    end, who = math.inf if duration is None else duration, {"stem": stem, **({"role_left_out": True} if left_out else {})}
+    why, ask = found.get("problem"), found.get("ask") or {}
+    out = _stereo_at(found.get("roles") or {}, role, who, why, grid, end, handled, block, (block or {}).get("unresolved_sec"))
+    if out.get("bars"):
+        out["code"] = STEREO_CODE[role]
+    return {**out, "ask": _stereo_at(ask.get("roles") or {}, role, {"loss_db": -STEREO_ASK_DB}, why, grid, end, handled, block,
+                                     (ask.get("unresolved_sec") or {}).get(role), (ask.get("whole") or {}).get(role) or {})}
+
+
+def _stereo_at(roles: dict, role: str, who: dict, problem: str | None, grid, end: float, handled: str | None,
+               block: dict | None, named, whole: dict | None = None) -> dict:
+    """What one limit found of a role (see stereo_role). named: the seconds the role's tool leaves open at this limit. How
+    the tool read its stem (handled, block) does not depend on the limit.
+    whole (of `ask`): what the reading that gave `named` says of the stem from its beginning to its end. When it names a bar
+    that the reading of the bars does not have, the share and the strongest notes are its own, so that they are of all the
+    places named; affected_pct_of says which ("bars": of all energy in the song's bars, "stem": in the whole stem)."""
+    named = _named_bars(grid, named)
+    if role not in roles and not named:
+        return {"measured": False, **who, "reason": problem or "no result for this role"}
+    x = roles.get(role) or {}
+    bars = _merged((x.get("measures_at") or []) + named)
+    of = whole if whole and bars != _merged(x.get("measures_at") or []) else x
+    if block and ("read_sec" in block or "unresolved_sec" in block):
+        left = _open_bars(bars, grid, block)
+        handled = "warned" if left else "per_channel"
+    else:
+        left = [] if handled in STEREO_HANDLED else bars
+    out = {"measured": True, **who, "bars": bars, "bars_total": _bars_in(bars),
+           "whole_song": 2 * _bars_in(left or bars) > len(grid.bars)}
     if bars:
-        out |= {"code": STEREO_CODE[role], "times": _times(grid, bars, math.inf if duration is None else duration),
-                "affected_pct": x.get("affected_pct"), "strongest": x.get("strongest"),
+        out |= {**({"handled": handled} if handled else {}), **({"unresolved_bars": left} if left else {})}
+        out |= {"times": _times(grid, bars, end), "affected_pct": of.get("affected_pct_exact", of.get("affected_pct")),
+                **({} if whole is None else {"affected_pct_of": "bars" if of is x else "stem"}), "strongest": of.get("strongest"),
                 "per_bar": [{"bar": m["measure"], **{k: v for k, v in m.items() if k != "measure"}}
                             for m in x.get("measures") or []]}
     return out
 
 
 def stereo_asked(stereo: dict | None, role: str) -> list[list[int]]:
-    """The bars the stereo question of a role names: none when it covers most of the song or the role is missing."""
+    """The bars the stereo question of a role names, those that lose STEREO_ASK_DB and that its tool left open: none when
+    they are most of the song or the role is missing."""
     x = (stereo or {}).get(role) or {}
-    return [] if x.get("whole_song") or x.get("role_left_out") else x.get("bars") or []
+    ask = x.get("ask") or {}
+    return [] if ask.get("whole_song") or x.get("role_left_out") else ask.get("unresolved_bars") or []
+
+
+def stereo_share(x: dict | None, role: str) -> str:
+    """The sentence on how much of the role's sound its question is about, with a space after it: the energy that the bands
+    and moments that lose STEREO_ASK_DB hold before the channels are averaged, of all that was measured for the role. It is
+    not the energy lost. One below 0.1 % is still said; the JSON has it in full. "" when there is nothing to ask about."""
+    ask = (x or {}).get("ask") or {}
+    pct = ask.get("affected_pct")
+    return "" if pct is None else (
+        f"좌우를 합치기 전 {STEREO_PART[role]}에서 잰 전체 에너지 중, 상쇄가 일어난 시간대와 음역에 해당하는 비율은 "
+        + (f"{round(pct, 1):g}%" if pct >= 0.1 else "0.1% 미만") + "입니다. "
+        + ("마디로 나누지 않고 소리 파일 전체에서 잰 비율입니다. " if ask.get("affected_pct_of") == "stem" else ""))
+
+
+def cancels_in(stereo: dict, a: int, b: int) -> bool:
+    """Does any role's stem cancel in bars a to b, at either limit? A mono cut of them would lose that sound."""
+    return any(x <= b and y >= a for s in stereo.values() for at in (s, s["ask"]) for x, y in at.get("bars") or [])
 
 
 def stereo_codes(stereo: dict | None, role: str, a: int, b: int) -> list[str]:
@@ -427,11 +531,23 @@ def stereo_codes(stereo: dict | None, role: str, a: int, b: int) -> list[str]:
 
 
 def stereo_lines(x: dict | None, role: str, n_bars: int) -> list[str]:
-    """Under the role's line in the md, when its stem cancels in most of the song."""
-    if not x or not x.get("whole_song") or x.get("role_left_out"):
+    """Under the role's line in the md: when its stem loses STEREO_ASK_DB in most of the song, and where its tool read the
+    channels separately, which needs no answer."""
+    share, x = stereo_share(x, role), {} if not x or x.get("role_left_out") else x["ask"]
+    if not x.get("bars"):
         return []
-    return [f"   - 곡 전체: {STEREO_WHOLE[role]} 좌우 소리를 합치면서 일부가 서로 지워진 마디가 전체의 절반을 넘습니다"
-            f"({n_bars}마디 중 {x['bars_total']}마디). "
+    n, left = x["bars_total"], _bars_in(x.get("unresolved_bars") or [])
+    if not left:
+        return ["   - 좌우 상쇄: 왼쪽과 오른쪽을 합치면 소리가 서로 크게 지워지는 " + (
+            f"마디가 전체의 절반을 넘어({n_bars}마디 중 {n}마디) 좌우를 따로 읽었습니다." if x["whole_song"]
+            else f"곳은 좌우를 따로 읽었습니다: {where_text(x['bars'], x['times'])}")]
+    calm = [f"   - 좌우 상쇄: 왼쪽과 오른쪽을 합치면 소리가 서로 크게 지워지는 {n}마디 중 {n - left}마디는 좌우를 따로 읽었습니다."]
+    calm = calm if left < n else []
+    if not x["whole_song"]:                                   # the bars left open are the question
+        return calm
+    return calm + [
+            f"   - 곡 전체: {STEREO_WHOLE[role]} {STEREO_LOST} 마디가 "
+            f"전체의 절반을 넘습니다({n_bars}마디 중 {left}마디). {share}"
             + ("초안의 화음에 빠진 음이" if role == "chords" else "초안에 빠지거나 약하게 잡힌 음이")
             + " 있을 수 있으니 이어폰으로 원곡과 초안을 비교해 주세요.",
             f"   - 에이전트용: {_stereo_agent(role)}"]
@@ -541,11 +657,11 @@ def alternatives_question(entries) -> dict | None:
 
 
 def questions(sections, evidence: dict | None = None, *, grid, exact: dict | None = None, duration: float | None = None,
-              alternatives=None, octave_apart: bool = False):
+              alternatives=None, octave_apart: bool = False, stereo: dict | None = None):
     """The standing questions first, then one question per entry of ASKS with all the bar ranges that call for it and their
     times on `grid` (`exact`: see exact_bars; `duration`: the recording's length, where the last bar may end later), then
     the one about `alternatives` (lead.alternatives), whose `where` is the line of places as printed. `octave_apart`: some
-    kept bass repeat is written with its two notes octaves apart.
+    kept bass repeat is written with its two notes octaves apart. `stereo`: role -> stereo_role, for the share it names.
     The per-section LEAD_TWO_VOICES flag is not asked (it does not find harmony bars reliably); the standing question is."""
     out = [dict(q) for q in STANDING]
     if evidence and evidence.get("uncertain"):
@@ -554,12 +670,14 @@ def questions(sections, evidence: dict | None = None, *, grid, exact: dict | Non
                     "agent": GRID_EVIDENCE.agent.format(why="; ".join(evidence["reasons"]))})
     end = math.inf if duration is None else duration
     gloss = SNARE_GLOSS
+    share = {STEREO_CODE[r]: stereo_share(x, r) for r, x in (stereo or {}).items()}
     for q in ASKS:
         spans, codes = asked_spans(q, sections, grid, exact or {})
         if not spans:
             continue
         out.append({"kind": q.kind, "bars": spans, "times": _times(grid, spans, end), "codes": codes,
-                    "text": q.text.format(gloss=gloss, octave=OCTAVE_APART if octave_apart else "", beat=BEAT_KO[grid.meter.qfac], per_beat=grid.meter.k),
+                    "text": q.text.format(gloss=gloss, octave=OCTAVE_APART if octave_apart else "", beat=BEAT_KO[grid.meter.qfac], per_beat=grid.meter.k,
+                                           share=share.get(q.codes[0], "")),
                     "agent": q.agent})
         if "{gloss}" in q.text:
             gloss = ""
@@ -745,6 +863,19 @@ def chord_line(c: dict, skipped) -> str:
     return s
 
 
+def mean_lines(db: float | None) -> list[str]:
+    """One line when the channels cancel strongly over the whole recording (audio.CANCEL_DB) and the run went on. It says
+    what audio.cancel_note says of a run that stopped."""
+    if db is None:
+        return []
+    left = 100 * 10 ** (db / 20)
+    return ["- 좌우 상쇄: 이 녹음은 왼쪽과 오른쪽 소리가 서로 지워져서, 둘을 합치면 "
+            + (f"크기가 원래의 {left:.0f}% 정도로 줄어듭니다" if left >= 1 else "거의 아무 소리도 남지 않습니다")
+            + ". 이 도구는 좌우를 합쳐서 분석하므로 초안 전체에 빠지거나 약하게 잡힌 음이 있을 수 있습니다. 오디오 편집 프로그램에서 "
+              "왼쪽이나 오른쪽 한쪽 소리만 모노 파일로 저장하거나, 한쪽 채널의 위상을 반전(Invert)해 저장한 뒤 그 파일로 다시 "
+              "실행해 주세요."]
+
+
 def render_md(R: dict) -> str:
     g = R["grid"]
     L = []
@@ -762,7 +893,9 @@ def render_md(R: dict) -> str:
     L.append(f"**판정: {R['headline']['label']}** — " + "; ".join(R["headline"].get("reasons_ko") or R["headline"]["reasons"]))
     L.append("")
     L.append(f"- 입력: `{R['input']['name']}` ({R['input']['duration_sec']:.1f}초)")
-    L.append(f"- 템포 {g['tempo_bpm']} (측정 {g['quarter_bpm']:.2f}), 박자 {g['meter']}, 1마디 시작 {g['bar1_sec']:+.3f}초, "
+    L += mean_lines(R["input"].get("mean_loss_db"))
+    L.append(f"- 템포 {g['tempo_bpm']} (측정 {enough_digits(g['quarter_bpm'], g['tempo_bpm'], 2)}), "
+             f"박자 {g['meter']}, 1마디 시작 {g['bar1_sec']:+.3f}초, "
              f"{g['n_bars']}마디, 격자 칸 = {'16분음표' if g['cell_ticks'] == 120 else '8분음표'}")
     roles = R["roles"]
     lead = roles["lead"]
@@ -792,7 +925,7 @@ def render_md(R: dict) -> str:
     L.append(chord_line(roles["chords"], R.get("skipped")))
     L += stereo_lines(roles["chords"].get("stereo"), "chords", g["n_bars"])
     blind = [ROLE_TRACK[r] for r in STEREO_CODE for x in [roles[r].get("stereo") or {}]
-             if x.get("measured") is False and not x.get("role_left_out")]
+             if (x.get("ask") or {}).get("measured") is False and not x.get("role_left_out")]
     if blind:
         L.append(f"- 좌우 소리가 서로 지워지는 곳이 있는지 확인하지 못했습니다({', '.join(blind)}). 그런 곳이 없다는 뜻은 아닙니다.")
     tr = R.get("try") or {}
@@ -806,7 +939,17 @@ def render_md(R: dict) -> str:
     for x in tr.get("suggestions_ko") or []:
         L.append(f"- 제안: {x}")
     if R.get("manifest", {}).get("applied"):
-        L.append(f"- 매니페스트 적용: " + "; ".join(R["manifest"]["log"]) )
+        x = R["manifest"]
+        L.append("- 매니페스트 적용: " + ("; ".join(x["log"]) or "없음"))
+        L += [f"   - 효과가 없는 항목: {e['ko']}" for e in x.get("no_effect") or []]
+        if x.get("tempo"):
+            t = x["tempo"]
+            L.append(f"   - 템포: 매니페스트에 적은 값 {t['given_bpm']:g} BPM, 녹음에서 잰 값 "
+                     f"{enough_digits(t['measured_bpm'], t['midi_bpm'])} BPM, MIDI에 쓴 값 {t['midi_bpm']} BPM")
+        if x.get("base_grid"):
+            L.append("   - 이 녹음에는 자동 격자가 없습니다. 매니페스트 grid.tempo_fold와 grid.meter_holds의 마디 번호는 "
+                     f"{x['base_grid']['name_ko']}({x['base_grid']['bars']}마디)를 기준으로 셉니다. grid.bar1_shift_beats에는 "
+                     "마디선을 옮길 박 수를 적습니다.")
     L.append("")
     L.append("## 격자 사건")
     if not g["events"]:

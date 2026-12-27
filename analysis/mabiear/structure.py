@@ -39,6 +39,7 @@ from pathlib import Path
 
 from . import io
 from .io import EarError, r
+from .stems import bars_outside, outside_block
 
 log = logging.getLogger("mabiear.structure")
 
@@ -96,27 +97,24 @@ def features(paths: list[Path], bpm: float, first: float, beats_per_measure: int
     dur = n / SR
     msec = beats_per_measure * beat_sec
     avail = int(np.floor((dur - first) / msec + 1e-6))
+    nm = avail if n_measures is None else min(n_measures, avail)
+    beats = first + beat_sec * np.arange(max(0, nm) * beats_per_measure + 1)
     if avail < 2:
         raise EarError("BAD_ARGUMENT", "마디가 2개도 들어가지 않습니다(first_downbeat_sec·bpm 확인).",
                        {"duration_sec": r(dur, 2), "measure_sec": r(msec, 3)})
-    nm = avail if n_measures is None else min(n_measures, avail)
-    beats = first + beat_sec * np.arange(nm * beats_per_measure + 1)
     mix = np.sum(ys, axis=0)
     harm_parts = [y for p, y in zip(paths, ys) if not _DRUM.search(p.name)]
-    if len(paths) == 1:
-        harm = librosa.effects.harmonic(mix, margin=2.0)
-        chroma_src = "hpss_harmonic_of_mix"
-    elif harm_parts:
-        harm = np.sum(harm_parts, axis=0)
-        chroma_src = "non_drum_stems"
-    else:
-        harm = mix
-        chroma_src = "all_files"
-    ch = librosa.feature.chroma_cqt(y=harm, sr=SR, hop_length=HOP)
+    chroma_src = "hpss_harmonic_of_mix" if len(paths) == 1 else "non_drum_stems" if harm_parts else "all_files"
+
+    def heard():
+        harm = librosa.effects.harmonic(mix, margin=2.0) if len(paths) == 1 else np.sum(harm_parts, axis=0) if harm_parts else mix
+        return librosa.feature.chroma_cqt(y=harm, sr=SR, hop_length=HOP), librosa.feature.mfcc(y=mix, sr=SR, hop_length=HOP, n_mfcc=20)
+
+    # the names decide which files are drums, and a file can have several (links)
+    ch, mf = io.kept(paths, ("structure", tuple(bool(_DRUM.search(p.name)) for p in paths)), heard)
     tc = librosa.frames_to_time(np.arange(ch.shape[1]), sr=SR, hop_length=HOP)
     B = _beat_chroma(ch, tc, beats).reshape(nm, beats_per_measure, 12)
     Cn = B / (np.linalg.norm(B, axis=2, keepdims=True) + 1e-9)
-    mf = librosa.feature.mfcc(y=mix, sr=SR, hop_length=HOP, n_mfcc=20)
     tf = librosa.frames_to_time(np.arange(mf.shape[1]), sr=SR, hop_length=HOP)
     M = np.zeros((nm, 20))
     db = np.zeros(nm)
@@ -124,7 +122,7 @@ def features(paths: list[Path], bpm: float, first: float, beats_per_measure: int
         sel = (tf >= beats[m * beats_per_measure]) & (tf < beats[(m + 1) * beats_per_measure])
         if sel.any():
             M[m] = mf[:, sel].mean(1)
-        a, b = int(beats[m * beats_per_measure] * SR), int(beats[(m + 1) * beats_per_measure] * SR)
+        a, b = max(0, int(beats[m * beats_per_measure] * SR)), int(beats[(m + 1) * beats_per_measure] * SR)
         seg = mix[a:b]
         db[m] = 20 * np.log10(np.sqrt(np.mean(seg ** 2)) + 1e-9) if seg.size else -120.0
     Mz = (M - M.mean(0)) / (M.std(0) + 1e-9)
@@ -247,7 +245,20 @@ def analyse_structure(paths: list[Path], bpm: float, first: float, num: int, den
     import numpy as np
 
     beat_sec = (4.0 / den) * 60.0 / bpm
-    F = features(paths, bpm, first, num, beat_sec, n_measures)
+    # whole bars only, at both ends: a bar outside the recording, or cut by its start by more than half a beat, is compared with
+    # none and stands in no count
+    skip = gone = bars_outside(bpm, first, num, den)
+    skip += first + (skip * num + 0.5) * beat_sec < -1e-9
+    if n_measures is not None and n_measures - skip < 2:
+        cut = "(앞이 잘린 마디 포함)" if skip > gone else ""
+        raise EarError("BAD_ARGUMENT", f"n_measures {n_measures}마디 가운데 앞 {skip}마디는 녹음 밖이라{cut} 견줄 마디가 2개가 안 됩니다. "
+                       f"n_measures를 {skip + 2} 이상으로 주거나 first_downbeat_sec를 확인하세요.",
+                       {"n_measures": n_measures, "measures_outside": skip})
+    if skip and source_measures is not None and source_measures[1] < measure_offset + skip:
+        raise EarError("BAD_ARGUMENT", f"source_measures {source_measures[0]}–{source_measures[1]}마디는 모두 녹음 밖이라 원본이 될 수 없습니다"
+                       f"(견주는 첫 마디는 {measure_offset + skip}마디).",
+                       {"source_measures": source_measures, "first_measure": measure_offset + skip})
+    F = features(paths, bpm, first + skip * num * beat_sec, num, beat_sec, None if n_measures is None else n_measures - skip)
     S, Smf, active, n = F["S"], F["Smf"], F["active"], F["n"]
     if thresholds is None:
         thr_c, thr_m, dist = auto_thresholds(S[0], Smf, active)
@@ -257,7 +268,8 @@ def analyse_structure(paths: list[Path], bpm: float, first: float, num: int, den
         _, _, dist = auto_thresholds(S[0], Smf, active)
         mode = "given"
     runs = find_runs(S, Smf, active, thr_c, thr_m, min_run)
-    off = measure_offset
+    off = measure_offset + skip
+    past = [] if n_measures is None or n_measures - skip <= n else [[off + n, measure_offset + n_measures - 1]]
     lo = hi = None
     if source_measures is not None:
         lo, hi = source_measures[0] - off, source_measures[1] - off
@@ -308,8 +320,10 @@ def analyse_structure(paths: list[Path], bpm: float, first: float, num: int, den
                             "source": s[0] if s else None, "kind": s[1] if s else None,
                             "transpose": s[2] if s else None})
     return {"grid": {"bpm": bpm, "first_downbeat_sec": first, "time_signature": f"{num}/{den}",
-                     "measure_offset": off, "measures": n, "measures_available": F["available"],
-                     "measure_sec": r(num * beat_sec, 4), "duration_sec": r(F["duration_sec"], 2)},
+                     "measure_offset": measure_offset, "measures": n, "measures_available": F["available"],
+                     "measure_sec": r(num * beat_sec, 4), "duration_sec": r(F["duration_sec"], 2),
+                     **outside_block(([[measure_offset, measure_offset + gone - 1]] if gone else []) + past,
+                                     **({"cut_measure": off - 1} if skip > gone else {}))},
             "features": {"chroma": F["chroma_source"], "files": [str(p) for p in paths], "sr": SR, "hop": HOP},
             "thresholds": {"mode": mode, "chroma": r(thr_c, 3), "mfcc": r(thr_m, 3), "min_run_measures": min_run,
                            "distribution": dist},

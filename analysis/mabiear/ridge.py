@@ -13,12 +13,15 @@ notes an octave low and turn accompaniment bleed into notes. Rules only:
    real partials); the real fundamental and the octaves above it have both, so a candidate **passes** when
    odd / even >= ``odd_even_min`` (0.6) and its harmonic level (odd + even) is >= 0.5 of the best candidate's.
 3. Register: the duration-weighted 70th percentile of the pitch of the first-pass notes with confidence >= 0.6.
-   Among the passing candidates the one nearest to the register wins (a real tone an octave below the lead —
-   accompaniment bleed — also passes, so "lowest passing" would pick the bleed). ``octave_ambiguous`` when another
-   candidate passes and is nearer to the register than 7 semitones, or none passes.
-4. Bleed: a note 9 or more semitones below the register with no passing candidate near it is bleed when the previous
-   note's pitch still sounds through it (its excess >= 0.6 of its own level: the lead is holding) -> the previous note is
-   extended; or when its harmonic level is below 0.4 of the median note -> dropped (``dropped_bleed``).
+   The lowest passing candidate is a real tone; the octave above it always passes too, its partials are the even ones of
+   the lower. So the lowest is taken when it is the only one that passes or is clearly one tone (odd / even >=
+   ``solo_ratio``, 0.9). Below that ratio a second tone boosts its even partials, and the passing candidate nearest to
+   the register wins. ``octave_ambiguous`` in that second case, when none passes (the one with the highest level is
+   taken), or for a kept note far below the register.
+4. Bleed: a note 9 or more semitones below the register, in this order: the previous note's pitch still sounds through it
+   (its excess >= 0.6 of its own level: the lead is holding) -> the previous note is extended; it is one tone -> replaced
+   by a complete tone near the register if one sounds there, else dropped (``dropped_bleed``); its harmonic level is
+   below 0.4 of the median note -> dropped.
 5. Grid: onsets and ends to the grid (16th = 24 ticks, 32nd = 12; ``triplets`` = the nearer of the 16th and the
    eighth-triplet grid, 24 / 32 ticks), one line, same-pitch neighbours merged unless a spectral-flux onset of the stem
    falls within 30 ms of the second start (a re-attack), notes shorter than ``min_note_ticks`` dropped.
@@ -47,8 +50,8 @@ RIDGE_LIMITS = [
     "One line only (the strongest voice of the stem, from the salience track); a doubled or harmonised lead keeps "
     "the stronger voice.",
     "Bends and slides land on the pitch held longest; very fast runs (< 70 ms per note) merge into their neighbours.",
-    "The octave is chosen among the candidates whose harmonics are complete, nearest to the line's register: a solo "
-    "that jumps more than an octave away from its usual register for one note may be folded back (octave_ambiguous).",
+    "The octave is the lowest one whose harmonics are complete. Where two octaves seem to sound at once it is the one "
+    "nearer to the line's register, so a note far from that register may be folded back (octave_ambiguous).",
     "Positions come from the given bpm / first_downbeat_sec (no phase search).",
 ]
 
@@ -61,7 +64,7 @@ def stft_excess(path: Path, t0: float, t1: float):
 
     from .leadcheck import load_stereo
 
-    x, start = load_stereo(path, max(0.0, t0), t1)
+    x, start = load_stereo(path, max(0.0, t0), t1, silence=True)
     y = x.mean(axis=1)
     A = np.abs(librosa.stft(y, n_fft=NFFT, hop_length=HOP, center=True))
     df = SR / NFFT
@@ -288,8 +291,8 @@ def analyse_ridge(path: Path, bpm: float, first: float, num: int, den: int, grid
              "loud_pct": first_pass["coverage"]["loud_pct"],
              "note_time_pct": r(100 * sum(n["length_ticks"] for n in notes) / span_ticks, 1)}
     first_m = g.measure_of(span0)
-    last_m = g.measure_of(g.sec2tick(s1))
     by_m = Counter(n["measure"] for n in notes)
+    last_m = max([g.last_recorded(s1), *by_m])
     per_measure = [{"measure": m, "notes": by_m.get(m, 0)} for m in range(first_m, last_m + 1)]
     secs = sections
     auto = not secs
@@ -310,7 +313,7 @@ def analyse_ridge(path: Path, bpm: float, first: float, num: int, den: int, grid
                   for n in notes]
     return {"grid": {"bpm": bpm, "first_downbeat_sec": first, "time_signature": f"{num}/{den}",
                      "ticks_per_measure": g.tpm, "measure_offset": measure_offset, "grid": grid_kind,
-                     "grid_ticks": gt, "triplets": triplets, "min_note_ticks": mnt, "merge_gap_ticks": gt},
+                     "grid_ticks": gt, "triplets": triplets, "min_note_ticks": mnt, "merge_gap_ticks": gt, **g.outside()},
             "track": {**first_pass["track"], "method": "ridge", "first_pass": "salience", "stft_n_fft": NFFT,
                       "stft_hop": HOP, "register_midi": register, "span_sec": [r(s0, 3), r(s1, 3)],
                       "params": pr},

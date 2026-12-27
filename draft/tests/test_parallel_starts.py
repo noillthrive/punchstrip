@@ -16,7 +16,9 @@ import pytest
 from punchstrip_draft import cache as C
 from punchstrip_draft import cli
 from punchstrip_draft import config as CFG
+from punchstrip_draft import features as FE
 from punchstrip_draft import fetch_url
+from punchstrip_draft import models
 from punchstrip_draft import pipeline as PL
 from test_pipeline import _paths, _write_mix, mocked  # noqa: F401  (fixture)
 
@@ -299,3 +301,20 @@ def test_a_lock_that_cannot_be_had_stops_the_run_and_costs_no_role(mocked, tmp_p
     with pytest.raises(C.CacheLockError, match="-drums-"):
         PL.run(_write_mix(tmp_path / "song.wav"), tmp_path / "o", _paths(tmp_path), PL.Options(quiet=True))
     assert not (tmp_path / "o" / "roles.mid").exists()
+
+
+def test_python_s_build_settings_are_read_before_the_stages_run_side_by_side(mocked, tmp_path, monkeypatch):  # noqa: F811
+    """Read for the first time by two threads at once (torch's import and librosa's), one of them can get None."""
+    order, real, beats, feats = [], PL.sysconfig.get_config_vars, models.beats, FE.stem_feats
+
+    def noted(name, f):
+        def go(*a, **k):
+            order.append((name, threading.current_thread() is threading.main_thread()))
+            return f(*a, **k)
+        return go
+    monkeypatch.setattr(PL.sysconfig, "get_config_vars", noted("settings", real))
+    monkeypatch.setattr(models, "beats", noted("beats", beats))
+    monkeypatch.setattr(FE, "stem_feats", noted("feats", feats))
+    PL.run(_write_mix(tmp_path / "s.wav"), tmp_path / "o", _paths(tmp_path), PL.Options(quiet=True, shifts=1))
+    first = [n for n, _ in order].index("settings")
+    assert order[first][1] and first < min(order.index(("beats", False)), order.index(("feats", False)))

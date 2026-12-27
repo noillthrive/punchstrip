@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -36,7 +37,7 @@ from . import report as RP
 from .cache import (CacheStageError, SongCache, clear_hint, finite_positive, is_link, jsave, key_of, plain_result,
                     remove_tree, sha256_file, write_text_new)
 from .config import InputError, OutputError, Paths, SetupError, WorkerError, check_ear, check_game
-from .grid import build_grid, onset_times
+from .grid import onset_times
 from .notes import pname
 
 WORKER = Path(__file__).resolve().parent / "ear_worker.py"
@@ -202,6 +203,16 @@ def _decode_ok(d: Path, res) -> str | None:
     return None
 
 
+def _tone_ok(n: int):
+    """The check of a cached tone_changes result: two numbers or None for each of the n raw bass notes."""
+    def check(d: Path, res) -> str | None:
+        ch = res.get("changes") if isinstance(res, dict) else None
+        fits = isinstance(ch, list) and len(ch) == n and all(
+            c is None or isinstance(c, list) and len(c) == 2 and all(type(v) in (int, float) for v in c) for c in ch)
+        return None if fits else "changes"
+    return check
+
+
 def _chords_ok(d: Path, res) -> str | None:
     """A cached chord result with nothing in it but errors is a failed stage: compute it again."""
     bad = plain_result(d, res)
@@ -220,12 +231,28 @@ def _stereo_ok(d: Path, res) -> str | None:
         return bad
     if not isinstance(res, dict) or not isinstance(res.get("roles"), dict):       # no result.json at all: None
         return "no roles"
-    for x in res["roles"].values():
+    ask = res.get("ask")
+    if not isinstance(ask, dict) or not all(isinstance(ask.get(k), dict) for k in ("roles", "unresolved_sec", "whole")):
+        return "no second limit"
+    if not all(isinstance(at, list) and all(isinstance(r, list) and len(r) == 2 and all(type(t) in (int, float) for t in r) for r in at)
+               for at in ask["unresolved_sec"].values()):
+        return "seconds"
+    if not all(isinstance(x := ask["whole"].get(role), dict) and type(x.get("affected_pct_exact")) in (int, float)
+               for role, at in ask["unresolved_sec"].items() if at):
+        return "seconds without their share"
+    for x in [*res["roles"].values(), *ask["roles"].values()]:
         at = x.get("measures_at") if isinstance(x, dict) else [] if x is None else None
         if not isinstance(at, list) or not all(isinstance(r, list) and len(r) == 2 and all(type(n) is int for n in r)
                                                and 1 <= r[0] <= r[1] for r in at):
             return "bar ranges"
     return None
+
+
+def _one_channel(mix: Path, block: int = 10 * A.SR) -> bool:
+    """Do both channels of the decode hold the same samples (a mono recording)?"""
+    import soundfile as sf
+    return all(np.array_equal(y[:, 0], y[:, -1])
+               for y in sf.blocks(str(mix), blocksize=block, dtype="float32", always_2d=True))
 
 
 def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict) -> dict:
@@ -264,6 +291,9 @@ def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict
         raise InputError(f"'{audio_path.name}'에 들리는 소리가 거의 없습니다({peak}, -50 dBFS를 넘는 "
                          f"시간 {loud['active_sec']}초). 음악 파일인지 확인하세요. 아무것도 쓰지 않았습니다.")
     box["mix"] = mix                    # there is sound: a later stop may be for channels that cancel
+    # Decided here, once. What the stems of a mono recording differ left and right comes from the separation, so nothing in
+    # the report of such a run speaks of two channels, whatever a tool says of a stem (`_stereo`, `stereo`, `mean_loss`).
+    mono = _one_channel(mix)
     info = cache.run("input_info", key_of("input_info", k_dec, 3), lambda d: {
         "sample_rate": A.input_rate(audio_path), "bandwidth_hz": round(A.bandwidth_hz(mix))})[1]
     # the input is usable: now the tools (fail with the fix before minutes of work)
@@ -303,9 +333,14 @@ def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict
         return cache.run("stem_feats", k_feats, lambda d: FE.stem_feats(stems, mix))[1]
 
     def _bass():
-        return soft("bass_raw", lambda: cache.run("bass_raw", k_bass, lambda d: run_ear(
+        raw = soft("bass_raw", lambda: cache.run("bass_raw", k_bass, lambda d: run_ear(
             paths, croot, d, {"task": "bass_raw", "bass": str(stems["bass"])}))[1],
             {"notes": [], "frames": {}, "skipped": True})
+        if raw["notes"]:
+            ch = cache.run("bass_tone", key_of("bass_tone", k_bass, 3), lambda d: {"changes": FE.tone_changes(
+                A.read_mono(stems["bass"], FE.SR)[0], raw["notes"])}, check=_tone_ok(len(raw["notes"])))[1]["changes"]
+            raw = {**raw, "notes": [{**n, "tone_change": c} for n, c in zip(raw["notes"], ch)]}
+        return raw
 
     def _game():
         res = {}
@@ -319,6 +354,10 @@ def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict
                 {"seed": seed, "lang": opts.lang})[1]
         return res
 
+    # torch and librosa's libraries both ask Python for these when they are first imported. Python 3.11 fills them in on the
+    # first call without a lock, and a second thread that asks meanwhile gets None: torch's import then fails. A run reaches
+    # this point without torch when the stems come from the cache.
+    sysconfig.get_config_vars()
     with ThreadPoolExecutor(max_workers=4) as ex:
         f_beats, f_feats, f_bass, f_game = ex.submit(_beats), ex.submit(_feats), ex.submit(_bass), ex.submit(_game)
         bt, feats, bass_raw, games = f_beats.result(), f_feats.result(), f_bass.result(), f_game.result()
@@ -331,13 +370,15 @@ def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict
         y = A.load_mono(stems["drums"], 22050)
         return {"onsets": [round(float(x), 4) for x in onset_times(y, 22050)]}
     on = cache.run("drum_onsets", key_of("drum_onsets", k_sep), _onsets)[1]["onsets"]
-    base = build_grid(bt["beats"], bt["downbeats"], on, duration)
+    base = MF.automatic_grid(opts.manifest, bt["beats"], bt["downbeats"], on, duration)
     gpart = MF.grid_part(opts.manifest)
     grid = MF.corrected_grid(opts.manifest, base, bt["beats"], bt["downbeats"], on, duration) if gpart else base
     if opts.manifest and not gpart:
         MF.check_ranges(opts.manifest, base, grid)        # every problem at once, before any work or output
+    idle_mf = MF.no_effect(opts.manifest, grid) if gpart else []                 # from here on as if these were not written
+    gpart = MF.grid_part(MF.in_effect(opts.manifest, grid)) if gpart else gpart
     evidence = RP.grid_evidence(duration, grid, gpart, info)
-    k_grid = key_of("grid", k_gin, MF.grid_key(opts.manifest), [(b.start, b.end) for b in grid.bars][:3],
+    k_grid = key_of("grid", k_gin, MF.grid_key({"grid": gpart}), [(b.start, b.end) for b in grid.bars][:3],
                     len(grid.bars), grid.segments)
 
     # 5. grid-dependent mabi-ear tools + salience, in parallel
@@ -407,13 +448,15 @@ def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict
 
     def _stereo():
         """Where the average of left and right that the trackers (GAME and mabi-ear's) listen to loses part of a role's
-        stem. Measured on this grid's own bars, not taken from the tools' replies: the bass entry point gives none, and
-        the others count in one fixed grid that leaves these bars after an odd bar or a tempo change. A failure costs
+        stem. Measured on this grid's own bars, not taken from the tools' replies: the bass entry point names seconds
+        only, and the others count in one fixed grid that leaves these bars after an odd bar or a tempo change. A failure costs
         the notice only; it is no skipped role."""
+        if mono:
+            return {"roles": dict.fromkeys(role_stem), "ask": {"roles": dict.fromkeys(role_stem)}}
         bars = [[b.n, round(max(0.0, b.start), 4), round(min(b.end, duration), 4)] for b in grid.bars]
         try:
-            return cache.run("stereo", key_of("stereo", k_sep, role_stem, bars, k_ear), lambda d: run_ear(
-                paths, croot, d, {"task": "stereo", "bars": bars,
+            return cache.run("stereo", key_of("stereo", k_sep, role_stem, bars, k_ear, RP.STEREO_ASK_DB), lambda d: run_ear(
+                paths, croot, d, {"task": "stereo", "bars": bars, "ask_db": RP.STEREO_ASK_DB, "seconds": ["bass"],
                                   "signals": {r: str(stems[s]) for r, s in role_stem.items()}}), check=_stereo_ok)[1]
         except WorkerError as e:
             warn(f"{e}. 왼쪽과 오른쪽 소리가 서로 지워지는 곳은 재지 못한 채 계속합니다. {e.hint()}")
@@ -454,13 +497,16 @@ def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict
         mel_other = f_o.result() if f_o else None
         bdet = f_b.result()
         heard = f_st.result()
-    left_out = {"lead": (mel_other if instrumental else mel if opts.lead == "ear" else {}).get("skipped"),
-                "bass": bass_raw.get("skipped"), "chords": ch.get("skipped")}
-    stereo = {r: RP.stereo_role(heard, r, s, grid, duration, bool(left_out[r])) for r, s in role_stem.items()}
+    # The results whose notes are written. GAME says nothing of the channels: it reads the mean of the vocal stem.
+    read = {"lead": mel_other if instrumental else mel if opts.lead == "ear" else {}, "bass": bass_raw, "chords": ch}
+    said = {r: (None, None) if mono else (x.get("stereo_handled"), x.get("stereo")) for r, x in read.items()}
+    stereo = {r: RP.stereo_role(heard, r, s, grid, duration, bool(read[r].get("skipped")), *said[r])
+              for r, s in role_stem.items()}
+    mean_loss = 0.0 if mono else A.mean_loss_db(mix)
 
     # 6. assembly
     say(opts, "[6/6] 조립 (roles.mid, 보고서, 발췌)")
-    log_mf = []
+    log_mf = MF.applied(MF.in_effect(opts.manifest, grid) if idle_mf else opts.manifest) if opts.manifest else []
     if instrumental:
         lead_rows = [[a, b, p] for a, b, p, *_ in mel_other["notes"]]
         lead_src = "most salient non-vocal line (mabi-ear stem_melody_notes on the 'other' stem): weak vocal stem"
@@ -592,7 +638,7 @@ def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict
         exact = RP.exact_bars(grid, jumps, bflags, stereo)
         asked = RP.questions(sections, evidence, grid=grid, exact=exact, duration=duration,
                              alternatives=(other or {}).get("entries"),
-                             octave_apart=any(d["repeats_octave_apart"] for d in bflags))
+                             octave_apart=any(d["repeats_octave_apart"] for d in bflags), stereo=stereo)
 
         # excerpts of the original: what the questions ask about, then the least certain sections
         exdir = stage / "excerpts"                         # the stage folder is new and empty
@@ -603,7 +649,7 @@ def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict
             t0, t1 = max(0.0, t0 - RP.EXCERPT_MARGIN), min(duration, t1 + RP.EXCERPT_MARGIN)
             t1 = min(t1, t0 + RP.EXCERPT_SEC)              # only a single bar can be longer
             name = f"ex{i}_bars_{a}-{b}.wav"
-            both = any(x <= b and y >= a for s in stereo.values() for x, y in s.get("bars") or [])
+            both = RP.cancels_in(stereo, a, b)
             A.excerpt(mix, t0, t1, exdir / name, stereo=both)
             excerpts.append({"file": f"excerpts/{name}", "start_sec": round(t0, 2), "end_sec": round(t1, 2),
                              "channels": 2 if both else 1, **e})
@@ -652,7 +698,8 @@ def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict
             "created": time.strftime("%Y-%m-%d %H:%M:%S"),
             "input": {"name": audio_path.name, "sha256_16": sha[:16], "duration_sec": round(duration, 2),
                       "decoder": r_dec["decoder"], "sample_rate": info.get("sample_rate"),
-                      "bandwidth_hz": info.get("bandwidth_hz")},
+                      "bandwidth_hz": info.get("bandwidth_hz"),
+                      **({"mean_loss_db": round(mean_loss, 1)} if mean_loss <= A.CANCEL_DB else {})},
             "outputs": {"midi": "roles.mid", **midi_info},
             "grid": {**{k: v for k, v in grid.as_dict().items() if k not in ("bars", "evidence")},
                      "downbeat_agreement": grid.evidence.get("downbeat_agreement"),
@@ -669,10 +716,15 @@ def _run(audio_path: Path, out_dir: Path, paths: Paths, opts: Options, box: dict
             "sections": sections,
             "questions": asked,
             "excerpts": excerpts,
-            "manifest": {"applied": bool(opts.manifest), "log": log_mf,
+            "manifest": {"applied": bool(opts.manifest), "log": log_mf, **({"no_effect": idle_mf} if idle_mf else {}),
                          "grid_changed": bool(gpart),
-                         "bar_numbers": "meter changes, note edits and reviewed ranges: this report's grid; tempo_fold and "
-                                        "bar1_shift: the automatic grid (base_bars in each section)"},
+                         "bar_numbers": "grid.meter_changes, lead, bass and reviewed: this report's grid; grid.tempo_fold and "
+                                        f"grid.meter_holds: {MF.base_name_en(base)} (base_bars in each section); "
+                                        "grid.bar1_shift_beats is a number of beats",
+                         **({"base_grid": {"entries": base.made_from, "bars": len(base.bars), "name_ko": MF.base_name(base)}}
+                            if base.made_from else {}),
+                         **({"tempo": {"given_bpm": gpart["tempo_bpm"], "measured_bpm": grid.quarter_bpm,
+                                       "midi_bpm": grid.tempo_bpm}} if (gpart or {}).get("tempo_bpm") else {})},
             "limits": RP.LIMITS,
             "timing": cache.log + [{"stage": "total", "status": "", "seconds": round(time.perf_counter() - t_start, 1)}],
             "per_bar": {"lead": [{**d, "notes": RP.written_notes(grid, rows["lead"], d["bar"], d["bar"])[1]}

@@ -15,7 +15,7 @@ relative to the `draft` folder unless stated otherwise; `<punchstrip>` is the fo
 | `설정 문제: Demucs 가중치 ... 없습니다` / `Beat This 가중치가 없습니다` | run `fetch-models` (with the same `--models-dir`, if one is used) |
 | `설정 문제: Demucs를 불러오지 못했습니다` | `draft\.venv` missing or broken: run `setup-draft.cmd` again |
 | `입력 문제: ... 들리는 소리가 거의 없습니다` / `오디오로 읽지 못했습니다` | not music or not audio; convert to wav or flac |
-| `입력 문제: 박을 거의 찾지 못했습니다` and other grid stops | no clear beat, or tempo outside 32–255; give `grid.tempo_bpm` + `grid.meter` if the beat is clear. When this (or a failed GAME or mabi-ear stage that stops the run) goes on with `이 녹음은 왼쪽과 오른쪽 소리가 서로 지워져서`, the channels cancel: invert one channel, or export one side as a mono file, and run that file |
+| `입력 문제: 박을 거의 찾지 못했습니다` and other grid stops | almost no beat: no manifest entry helps. Every other grid stop lists the values of `grid.tempo_bpm` and `grid.meter` that give a grid, if it found any; one of the two is often enough. When this (or a failed GAME or mabi-ear stage that stops the run) goes on with `이 녹음은 왼쪽과 오른쪽 소리가 서로 지워져서`, the channels cancel: invert one channel, or export one side as a mono file, and run that file |
 | `출력 문제: --out의 ...을(를) 바꿀 수 없습니다` | close the program that holds the file; `--out` is unchanged; re-run |
 | `출력 문제: --out의 ...이(가) 보통 파일이 아닙니다` / `excerpts가 폴더가 아니거나 ... 링크입니다` | a folder or link sits where a result file or the `excerpts` folder goes; move it away (the tool never deletes it) |
 | `설정 문제: draft\local.json을 읽지 못했습니다` | fix the JSON in `draft\local.json` (an object of path strings) or delete the file |

@@ -231,7 +231,7 @@ def test_an_asked_length_is_kept_when_the_recording_has_4_4(ts, p2):
 def test_a_bar_with_a_fraction_at_the_edges_of_a_tempo_fold_range():
     """The first and the last bar of the range: written with the asked length, or refused when the range has no room for
     it; never with the length of a 4/4 bar. A bar of whole beats is as long as it was."""
-    for p, factor in ((0.5, 1), (0.5, 2), (1.0, 2)):
+    for p, factor in ((0.5, 2), (1.0, 2)):                 # factor 1 changes no bar here: there would be no range
         s = tempo_change(0, p, p)
         base = build_grid(s[0], s[1], s[0], s[2])
         fold, beat = [{"bars": [9, 14], "factor": factor}], p / factor
@@ -254,8 +254,8 @@ def test_a_bar_with_a_fraction_at_the_edges_of_a_tempo_fold_range():
 def test_named_bars_after_a_fraction_at_the_end_of_a_tempo_fold_range():
     """Two fractions that make up whole beats fill the range; a named 4/4 or 3/4 that a fraction before it pushes over the
     end is refused, not cut; an unnamed bar there takes up the difference."""
-    s = tempo_change(0, p2=0.5)
-    fold = [{"bars": [9, 14], "factor": 1}]
+    s = tempo_change(0, 1.0, 1.0)
+    fold = [{"bars": [9, 11], "factor": 2}]                # six bars at 0.5 s a beat
     for pair in (("7/8", "9/8"), ("9/8", "7/8"), ("15/16", "17/16")):
         _, g = grids(s, [{"bar": 13 + i, "ts": ts} for i, ts in enumerate(pair)], tempo_fold=fold)
         assert [(b.ts, b.end - b.start) for b in g.bars[12:14]] == [(ts, pytest.approx(beats_of(ts) * 0.5)) for ts in pair]
@@ -264,7 +264,7 @@ def test_named_bars_after_a_fraction_at_the_end_of_a_tempo_fold_range():
         with pytest.raises(MF.ManifestError, match="tempo_fold"):
             grids(s, [{"bar": b, "ts": ts, "bars": n} for b, ts, n in changes], tempo_fold=fold)
     _, g = grids(s, [{"bar": 9, "ts": "9/8"}], tempo_fold=fold)
-    assert [(b.ts, round(b.end - b.start, 3)) for b in g.bars[8:15]] == [("9/8", 2.25)] + [("4/4", 2.0)] * 4 + [("4/4", 1.75), ("4/4", 2.0)]
+    assert [(b.ts, round(b.end - b.start, 3)) for b in g.bars[8:15]] == [("9/8", 2.25)] + [("4/4", 2.0)] * 4 + [("4/4", 1.75), ("4/4", 4.0)]
 
 
 def test_a_length_that_the_grid_of_the_song_cannot_hold_is_refused():
@@ -294,7 +294,7 @@ def test_a_refusal_at_the_end_of_a_tempo_fold_range_says_what_to_change(capsys):
     what is left, the least a bar can last and the ways out, and each way out it names works."""
     s, fold = tempo_change(0, p2=0.5, after=15), [{"bars": [9, 14], "factor": 2}]
     text = refusal(s, [{"bar": 20, "ts": "15/16"}], tempo_fold=fold)
-    for part in ("grid.meter_changes: 마디 20부터 15/16로", "마디 20 뒤로 tempo_fold 범위의 끝(26.30초)까지 0.06초", "0.1초보다",
+    for part in ("grid.meter_changes: 마디 20부터 15/16 박자로", "마디 20 뒤로 tempo_fold 범위의 끝(26.30초)까지 0.06초", "0.1초보다",
                  "tempo_fold 범위를 뒤로 한 마디 늘려 주세요", "마디 19에서 끝나도록"):
         assert part in text
     for bar, end in ((20, 15), (19, 14)):
@@ -327,7 +327,7 @@ def test_half_a_beat_left_in_a_fast_tempo_fold_range_asks_for_whole_beats():
     ({"bar": 12, "ts": "1/8", "bars": 60}, "마디 수(bars)를 줄이거나")])
 def test_a_refused_meter_names_the_entry_and_the_kind_of_value_to_give(change, what):
     text = refusal(tempo_change(0, p1=0.35, p2=0.35), [change])
-    assert text.startswith(f"grid.meter_changes: 마디 {change['bar']}부터 {change['ts']}로") and what in text
+    assert text.startswith(f"grid.meter_changes: 마디 {change['bar']}부터 {change['ts']} 박자로") and what in text
 
 
 @pytest.mark.parametrize("ts,whole", [("11/16", 2), ("15/16", 3), ("19/16", 4)])

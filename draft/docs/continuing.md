@@ -28,8 +28,10 @@ relative to the `draft` folder unless stated otherwise; `<punchstrip>` is the fo
    track with `fold_to_range: [26, 67]`), or the call is refused (`PITCH_NOT_PRODUCIBLE`).
 3. After arranging, `render_wav`, then mabi-ear `align`, `lead_check` and `vocal_agreement` against the original. Before
    you call the lead checked, listen to the places the reply of `lead_check` names (slides come first), then to the first notes
-   of each kind in its `doubtful` list
-   ("agree" is about pitch only), and correct nothing from bars its "좌우 상쇄" line names.
+   of each kind in the `doubtful` list of the `_leadcheck.json` it writes
+   ("agree" is about pitch only), and correct nothing from bars its "좌우 상쇄" line names. For accompaniment notes in
+   doubt give `lead_check` `mode: "accompaniment"`: it says whether a sound at each written pitch is in the recording, which
+   is evidence, not proof, that the note is right.
 
 Measured during development: 18 bars of a rock song copied straight from `roles.mid` (lead, bass, drums) rendered
 to chroma similarity 0.89 and onset F 0.83 against the original; the `roles.mid` of all five benchmark songs load in

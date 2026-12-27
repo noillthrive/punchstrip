@@ -125,10 +125,16 @@ def _chords():
     return g, _section(g, 5, 8, lab["codes"]), RP.exact_bars(g, [], []), lambda a, b: lab["conf"] < CH.LOW_CONF
 
 
+def _loses(role, bars, weaker=()):
+    """What the stage found of a role: `bars` at the limit the report asks from, those and `weaker` at the lower one."""
+    at = {r: {"measures_at": [[n, n] for n in sorted(x)], "affected_pct": 5.0} for r, x in (("ask", bars), ("all", {*bars, *weaker}))}
+    return {"roles": {role: at["all"]}, "ask": {"roles": {role: at["ask"]}}}
+
+
 def _cancels(role):
-    """The role's stem loses sound in bars 6 and 7 (mabi-ear's finding, in the bars of the report)."""
+    """The role's stem loses that much sound in bars 6 and 7, and less than that around them."""
     g = _grid()
-    x = RP.stereo_role({"roles": {role: {"measures_at": [[6, 7]]}}}, role, "x", g)
+    x = RP.stereo_role(_loses(role, {6, 7}, {2, 5, 8}), role, "x", g)
     return g, _section(g, 5, 8, RP.stereo_codes({role: x}, role, 5, 8)), RP.exact_bars(g, [], [], {role: x}), \
         lambda a, b: (a, b) == (6, 7)
 
@@ -154,9 +160,12 @@ CLAIMS = {
     "HAT_DENSE": ("하이햇·라이드 심벌 소리가 합쳐서 한 박(4분음표)에 평균 4번 넘게 잡혔습니다.",
                   lambda: _drums("ride", 65, 0.0, 65 / 16 > 4)),
     "CHORDS_LOW_CONF": ("화음을 또렷하게 읽지 못했습니다.", _chords),
-    "LEAD_STEREO_CANCEL": ("멜로디를 뽑을 때 왼쪽과 오른쪽 소리를 합치면서 일부가 서로 지워진 곳입니다.", lambda: _cancels("lead")),
-    "BASS_STEREO_CANCEL": ("베이스를 뽑을 때 왼쪽과 오른쪽 소리를 합치면서 일부가 서로 지워진 곳입니다.", lambda: _cancels("bass")),
-    "CHORDS_STEREO_CANCEL": ("화음을 읽을 때 왼쪽과 오른쪽 소리를 합치면서 일부가 서로 지워진 곳입니다.", lambda: _cancels("chords")),
+    "LEAD_STEREO_CANCEL": ("멜로디를 뽑을 때 좌우를 평균하면서 소리가 서로 지워져 일부 음역의 신호가 12 dB 넘게 약해진 곳입니다.",
+                           lambda: _cancels("lead")),
+    "BASS_STEREO_CANCEL": ("베이스를 뽑을 때 좌우를 평균하면서 소리가 서로 지워져 일부 음역의 신호가 12 dB 넘게 약해진 곳입니다.",
+                           lambda: _cancels("bass")),
+    "CHORDS_STEREO_CANCEL": ("화음을 읽을 때 좌우를 평균하면서 소리가 서로 지워져 일부 음역의 신호가 12 dB 넘게 약해진 곳입니다.",
+                             lambda: _cancels("chords")),
 }
 
 
@@ -413,8 +422,7 @@ def _song(seed):
     more, gone = np.random.default_rng(100 + seed), {}             # bars whose stem cancels: none, a few, most
     for role, n in zip(("lead", "bass", "chords"), np.roll([0, 5, 9 if seed % 2 else 25], seed)):
         gone[role] = {int(x) for x in more.choice(np.arange(1, N + 1), n, replace=False)}
-    stereo = {r: RP.stereo_role({"roles": {r: {"measures_at": [[n, n] for n in sorted(x)]}}}, r, r, g)
-              for r, x in gone.items()}
+    stereo = {r: RP.stereo_role(_loses(r, x, range(1, N + 1, 2)), r, r, g) for r, x in gone.items()}
     secs = [_section(g, a, a + 3, RP.grid_light(g, a, a + 3)[1] + RP.lead_light(sig, None, jumps, a, a + 3, False)[1]
                      + RP.bass_light(flags, a, a + 3)[1]
                      + [c for r in gone for c in RP.stereo_codes(stereo, r, a, a + 3)]) for a in range(1, N + 1, 4)]
@@ -583,7 +591,7 @@ def _all_texts():
 def test_a_question_asks_one_thing_in_plain_korean():
     for q in _all_texts():
         words = set(re.findall(r"[A-Za-z][A-Za-z_.]+", q["text"]))
-        assert words <= {"BPM"}, (words, q["text"])
+        assert words <= {"BPM"} | ({"dB"} if q["kind"] == "stereo" else set()), (words, q["text"])      # the limit by its name
         assert "매니페스트" not in q["text"] and "격자" not in q["text"] and "~" not in q["text"] + (q["agent"] or "")
         assert q["text"].count("?") == 1, q["text"]
 
@@ -626,7 +634,8 @@ def test_every_question_tells_the_agent_what_takes_the_answer(capsys):
     options = set(re.findall(r"--[a-z][a-z-]+", capsys.readouterr().out))
     span = {"bars": [1, 2]}
     KEYS = {"grid.meter_changes": [{"bar": 3, "ts": "2/4"}], "grid.bar1_shift_beats": 1, "grid.meter": "6/8",
-            "grid.tempo_fold": [dict(span, factor=2)], "grid.tempo_bpm": 97, "lead.octave": [dict(span, shift=12)],
+            "grid.tempo_fold": [dict(span, factor=2)], "grid.meter_holds": [span], "grid.tempo_bpm": 97,
+            "lead.octave": [dict(span, shift=12)],
             "lead.voice": [dict(span, use="upper")], "lead.replace": [{"pos": "1:1:0", "pitch": 60}],
             "bass.repeats": [dict(span, mode="split")], "bass.octave": [dict(span, shift=12)],
             "bass.replace": [{"pos": "1:1:0", "pitch": 40}]}

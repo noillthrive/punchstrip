@@ -78,28 +78,37 @@ def onset_curve(y, sr: int, band: str):
     return (env / scale if scale > 1e-12 else env), hop
 
 
-def pick_peaks(env, sr: int, hop: int):
+def pick_peaks(env, sr: int, hop: int, wait_ms: float = 70.0):
     import librosa
     import numpy as np
 
     fr = sr / hop
     w = lambda ms: max(1, int(round(ms / 1000 * fr)))  # noqa: E731
     idx = librosa.util.peak_pick(env, pre_max=w(30), post_max=w(30), pre_avg=w(100), post_avg=w(100), delta=0.05,
-                                 wait=w(70))
+                                 wait=w(wait_ms))
     t = idx * hop / sr
     s = env[idx] if idx.size else np.zeros(0)
     return t, s
 
 
-def _active(y, sr: int, starts, ml: float, dur: float):
+def activity(y, sr: int):
+    """(RMS of every 50 ms, the level from which a measure is active); None for a signal shorter than that."""
     import numpy as np
 
     hop = int(0.05 * sr)
     if y.size < hop:
-        return np.ones(len(starts), dtype=bool)
+        return None
     fr = np.sqrt(np.mean(y[: y.size // hop * hop].reshape(-1, hop).astype(np.float64) ** 2, axis=1))
-    loud = float(np.percentile(fr, 95))
-    thr = loud * 10 ** (-30 / 20)
+    return fr, float(np.percentile(fr, 95)) * 10 ** (-30 / 20)
+
+
+def _active(levels, starts, ml: float, dur: float):
+    """Which of the measures from ``starts`` on are active. levels = ``activity``."""
+    import numpy as np
+
+    if levels is None:
+        return np.ones(len(starts), dtype=bool)
+    fr, thr = levels
     out = []
     for s in starts:
         a, b = max(0, int(s / 0.05)), min(fr.size, int(math.ceil(min(dur, s + ml) / 0.05)))
@@ -115,14 +124,14 @@ def _grid(c: float, period: float, dur: float):
     return c + np.arange(k0, k1 + 1) * period if k1 >= k0 else np.zeros(0)
 
 
-def score_phase(c: float, ml: float, beats: int, q: float, peaks_t, peaks_s, y, sr, dur, win: float,
+def score_phase(c: float, ml: float, beats: int, q: float, peaks_t, peaks_s, levels, dur, win: float,
                 act_cache: dict) -> dict:
     import numpy as np
 
     D = _grid(c, ml, dur)
     key = (round((c % ml), 6), "m")
     if key not in act_cache:
-        act_cache[key] = _active(y, sr, D, ml, dur)
+        act_cache[key] = _active(levels, D, ml, dur)
     act = act_cache[key]
     if peaks_t.size and D.size:
         dist = peaks_t[:, None] - D[None, :]
@@ -141,7 +150,7 @@ def score_phase(c: float, ml: float, beats: int, q: float, peaks_t, peaks_s, y, 
     B = _grid(c, q, dur)
     kb = (round((c % q), 6), "b")
     if kb not in act_cache:
-        act_cache[kb] = _active(y, sr, B, q, dur)
+        act_cache[kb] = _active(levels, B, q, dur)
     actb = act_cache[kb]
     if peaks_t.size and B.size:
         bh = (np.abs(peaks_t[:, None] - B[None, :]) <= win).any(axis=0)
@@ -174,16 +183,17 @@ def analyse_downbeat(path: Path, bpm: float, beats: int, candidates: list[float]
         cands = search_candidates(search["around_sec"], search["step"], bpm, beats)
     else:
         cands = list(candidates)
-    env, hop = onset_curve(y, sr, band)
+    env, hop = io.kept([path], ("onset curve", band), lambda: onset_curve(y, sr, band))
+    levels = io.kept([path], ("activity",), lambda: activity(y, sr))
     pt, ps = pick_peaks(env, sr, hop)
     strong_thr = STRONG_REL * float(np.percentile(ps, 90)) if ps.size else 0.0
     sel = ps >= strong_thr
     st, ss = pt[sel], ps[sel]
     cache: dict = {}
-    rows = [score_phase(c, ml, beats, q, st, ss, y, sr, dur, win, cache) for c in cands]
+    rows = [score_phase(c, ml, beats, q, st, ss, levels, dur, win, cache) for c in cands]
     for row, c in zip(rows, cands):  # all peaks (not only strong), for reference
         row["hits_all_peaks"] = int((np.abs(((pt - c + ml / 2) % ml) - ml / 2) <= win).sum()) if pt.size else 0
-    base = [score_phase(c, ml, beats, q, st, ss, y, sr, dur, win, cache)["share"] or 0.0
+    base = [score_phase(c, ml, beats, q, st, ss, levels, dur, win, cache)["share"] or 0.0
             for c in (cands[0] + ml * j / 64 for j in range(64))] if cands else [0.0]
     b_mean, b_p90 = float(np.mean(base)), float(np.percentile(base, 90))
 
@@ -202,7 +212,7 @@ def analyse_downbeat(path: Path, bpm: float, beats: int, candidates: list[float]
 
     rest = [i for i in order[1:] if not is_twin(cands[i])]
     second = rows[rest[0]] if rest else None
-    twin = score_phase(cb + ml / 2, ml, beats, q, st, ss, y, sr, dur, win, cache) if beats % 2 == 0 else None
+    twin = score_phase(cb + ml / 2, ml, beats, q, st, ss, levels, dur, win, cache) if beats % 2 == 0 else None
     bs = best["share"] or 0.0
     ss2 = (second["share"] or 0.0) if second else 0.0
     if bs >= 0.8 and bs >= 1.5 * ss2:
@@ -219,7 +229,7 @@ def analyse_downbeat(path: Path, bpm: float, beats: int, candidates: list[float]
         np.add.at(hist, k, 1)
     phase_hist = {"step": "sixteenth", "origin_sec": r(cb, 4), "counts": hist.tolist(),
                   "text": "best 위상에서 16분음표 칸마다 센 강한 피크 수(0 = 1박, 4 = 2박, …)"}
-    off = score_phase(cb + q / 2, ml, beats, q, st, ss, y, sr, dur, win, cache)
+    off = score_phase(cb + q / 2, ml, beats, q, st, ss, levels, dur, win, cache)
     bsh, osh = best.get("beat_share") or 0.0, off.get("beat_share") or 0.0
     beat_phase = {"phase_sec": r(cb % q, 4), "beat_share": r(bsh, 3), "offbeat_phase_sec": r((cb + q / 2) % q, 4),
                   "offbeat_share": r(osh, 3), "on_vs_off": r(bsh / osh, 2) if osh > 0 else None}

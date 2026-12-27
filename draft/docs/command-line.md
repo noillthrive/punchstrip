@@ -54,7 +54,7 @@ this PC or to a network path. Give the audio file itself.
 | `--lead-tracker game\|ear` | `game` (default) or `ear` = mabi-ear `stem_melody_notes` on the vocal stem. |
 | `--ear-python`, `--ear-pkg` | mabi-ear's python and package folder (defaults: [Where things are found](install.md#where-things-are-found)). |
 | `--salience` | experimental: lets the two-pitch salience test flag harmony bars and writes `lead_alt_experimental`. Measured: it did not find harmony bars on the duet benchmark. |
-| `--bass-merge split\|merge\|none` | same-pitch repeats: `split` (default: keep re-struck repeats), `merge` (mabi-ear's merge), `none` (notes as tracked). |
+| `--bass-merge split\|merge\|none` | same-pitch repeats: `split` (default: keep those struck again and octave leaps read as one pitch), `merge` (mabi-ear's merge), `none` (notes as tracked). |
 | `--drums-normalise` | also write `drums_norm`: each bar's kick/snare/hat pattern replaced by the song's most common bar pattern it is close to. What sounds before the first full bar stays as heard. |
 | `--drums-ghosts` | also write ghost notes on the snare key (38, velocity 35). Off by default: measured to cost snare accuracy. |
 | `--drums-snare prior\|all` | `prior` (default): drop low-confidence snares on a kick and, in blocks whose snares keep a steady pattern, the snares off it; `all` = every snare as heard (0.7.x behaviour). See [Drum filter](how-it-works.md#drum-filter-and-lead-snap). |

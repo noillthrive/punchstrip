@@ -17,11 +17,14 @@ import java.util.Map;
  * @param soundingNameMin  그 음 이름
  * @param soundingPitchMax 가장 높은 들리는 음
  * @param soundingNameMax  그 음 이름
- * @param silentNotes      무음 구간(베이스 56~61 등)에 적혀 소리가 나지 않는 음 수
+ * @param silentNotes      무음 구간(베이스 56~61 등)에 적혀 소리가 나지 않는 음 수(세기는 보지 않음)
+ * @param velocityZeroNotes 세기 0이라 소리가 나지 않는 음 수(음높이는 보지 않음)
+ * @param endPaddingNotes  velocityZeroNotes 가운데 곡 끝 맞춤 음 수({@link FinishedGuard}의 정의)
  */
 public record TrackStats(int track, String name, int program, Map<String, Integer> chars, Limits limits,
 		String defaultRule, String rankText, double playTimeSec, String sounding, Integer soundingPitchMin,
-		String soundingNameMin, Integer soundingPitchMax, String soundingNameMax, int silentNotes) {
+		String soundingNameMin, Integer soundingPitchMax, String soundingNameMax, int silentNotes,
+		int velocityZeroNotes, int endPaddingNotes) {
 
 	public record Limits(SongExcluded songExcluded, SongIncluded songIncluded) {}
 

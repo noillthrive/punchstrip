@@ -153,7 +153,9 @@ final class ProjectTools {
 				});
 
 		r.add("track_set",
-				"트랙의 이름·악기·노래 악기·좌우·음량·글자 수 기본 판정을 바꾼다. 준 값만 바뀐다.",
+				"트랙의 이름·악기·노래 악기·좌우·음량·글자 수 기본 판정을 바꾼다. 준 값만 바뀐다. 마무리한 악보에서 시그니처나 조율음을 내는 "
+						+ "악기를 바꾸거나 음이 있는 파트를 연주하지 않게(노래 제외 등) 하면 FINALIZED로 거절한다. change_finalized: true면 바꾸되 음은 하나도 고치지 않고, "
+						+ "그 음의 자리와 새 악기에 맞는 음높이를 warnings로 알린다. 한도 초과가 늘면 OVER_LIMIT로 거절한다.",
 				props()
 						.add("track", integer("트랙 번호(1부터)", 1, null))
 						.add("name", string("새 트랙 이름(32자까지, 줄바꿈과 \"MML@\" 불가)"))
@@ -162,10 +164,19 @@ final class ProjectTools {
 						.add("panpot", integer("좌우 위치 0~127", 0, 127))
 						.add("volume", integer("음량 0~127", 0, 127))
 						.add("song_rule", stringEnum("이 트랙의 글자 수 기본 판정 기준", SONG_RULES))
+						.add("rank", FitTools.rankArg())
+						.add("change_finalized", bool("true면 시그니처·조율음을 내는 악기도 바꾼다. 음은 그대로 두고 warnings로 알림(기본 false = FINALIZED). 한도 초과는 그래도 OVER_LIMIT"))
 						.object("track"),
-				(s, a) -> s.project().setTrack(a.reqInt("track"), new Project.TrackChanges(a.optString("name"),
-						a.optInt("program"), a.optInt("song_program"), a.optInt("panpot"), a.optInt("volume"),
-						a.optString("song_rule"))));
+				(s, a) -> {
+					Project.TrackSet done = s.project().setTrack(a.reqInt("track"), new Project.TrackChanges(a.optString("name"),
+							a.optInt("program"), a.optInt("song_program"), a.optInt("panpot"), a.optInt("volume"),
+							a.optString("song_rule")), FitTools.rank(a), a.optBool("change_finalized", false));
+					JsonObject o = Json.tree(done.track()).getAsJsonObject();
+					if (!done.warnings().isEmpty()) {
+						o.add("warnings", Json.tree(done.warnings()));
+					}
+					return o;
+				});
 
 		r.add("track_list", "트랙 요약 목록(번호, 이름, 악기, 파트별 음표 수, 허용 파트, sounding_range = 실제로 울리는 최저음~최고음 이름, 무음·타악기 제외).", noArgs(), (s, a) -> {
 			JsonObject o = new JsonObject();

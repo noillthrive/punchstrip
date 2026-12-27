@@ -71,10 +71,10 @@ def run_richness_compare(render_wav: Path, original: Path, align: dict, measures
     yr, sr = io.load_mono(render_wav)
     lo, hi = orig_window(amap, use, cuts)
     yo, _ = io.load_mono(original, offset=lo, duration=hi - lo)
-    on_r, _, _ = detect(yr, sr)
+    on_r = io.kept([render_wav], ("onsets",), lambda: detect(yr, sr)[0])
     on_o, _, _ = detect(yo, sr)
     on_o = on_o + lo  # 원곡 절대 초
-    quiet_r, quiet_o = Silence(yr, sr), Silence(yo, sr, lo)
+    quiet_r, quiet_o = io.kept([render_wav], ("silence",), lambda: Silence(yr, sr)), Silence(yo, sr, lo)
     rows = []
     for m in use:
         am = amap[m["measure"]]

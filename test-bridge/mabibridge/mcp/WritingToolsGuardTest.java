@@ -101,6 +101,10 @@ public class WritingToolsGuardTest {
 						obj("mml", "MML@r1" + tempoText(16) + "c,,;", "program", 0, "insert_at", 1)), null)); // makes track 2 too long
 		WRITERS.put("project_set_tempos", new Writer(List.of(), List.of(), List.of(obj("tempos", tempos(16))),
 				"every note stays at its tick, but the tempo commands stand in the MML of every track"));
+		WRITERS.put("track_set", new Writer(
+				List.of(obj("track", 2, "program", 21), obj("track", 2, "program", 27, "name", "x")), // the signature is written for the instrument
+				List.of(), List.of(obj("track", 2, "program", 121, "change_finalized", true)), // the parts of a voice have the lower limits
+				"no note moves, so the common end stays"));
 		String keeps = "moves or lengthens notes only where neither the signature nor the last note is";
 		WRITERS.put("score_swap_parts", new Writer(List.of(), List.of(), List.of(),
 				"changes no note; an overflow in one part is what makes room in another, so it is reported (rank_over)"));
@@ -115,8 +119,7 @@ public class WritingToolsGuardTest {
 				"reference_cleanup", "compare_set_mapping");
 		other("puts another score in place of the open one", "project_new", "project_open", "restore");
 		other("makes the signature and the padding, with its own check of the limits", "score_finalize");
-		other("changes settings or meter; every note stays at its tick, no MML gets longer", "project_set", "project_set_time_signatures", "track_set",
-				"track_add");
+		other("changes settings or meter; every note stays at its tick, no MML gets longer", "project_set", "project_set_time_signatures", "track_add");
 		other("takes a whole track away; the padding of the others still ends together", "track_delete");
 	}
 
@@ -404,6 +407,6 @@ public class WritingToolsGuardTest {
 			}
 		}
 		assertEquals(new TreeSet<>(List.of("Finalize.padding", "Finalize.placeSignature", "Finalize.signature", "Project.addTrack", "Project.deleteTrack",
-				"Project.restoreState", "Project.setInfo", "Project.setTimeSignatures", "Project.setTrack", "Project.writeNotes")), found);
+				"Project.restoreState", "Project.setInfo", "Project.setTimeSignatures", "Project.writeNotes")), found);
 	}
 }

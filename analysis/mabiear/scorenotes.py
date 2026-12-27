@@ -12,6 +12,12 @@ A note needs ``tick`` and ``len`` (ticks) and ``pitch``; ``sounding_pitch`` is u
 sound - ``vel`` 0 (the end padding of a finished score, a spacer) or marked ``silent: true`` - is never judged: it is left
 out and counted in ``skipped.silent``. Overlapping notes are allowed (the lead may be split over two tracks).
 
+``role`` (written by ``score_notes`` for the notes it recognises by their shape): ``opening_cue`` and ``tuning_mark`` sound but
+are no music of the song. They are left out only in the lead-in, see lead_in(). Elsewhere they are notes of the song that carry a
+mark and are compared; the reply names a cue there, because the song then holds a figure of that shape. ``end_padding`` makes no
+sound, so the rule above leaves it out; the mark only gives it its name in the reply. ``keep_marked`` reads the file as if it had
+no marks.
+
 Time map (one of):
 
 - grid: ``bpm`` + ``first_downbeat_sec`` (+ ``time_signature``, ``measure_offset``): the stem-tool convention,
@@ -28,8 +34,12 @@ from typing import Any
 
 from . import io
 from .io import EarError, r
+from .stems import TIME_LIMIT_SEC
 
 TPQ = 96
+CUE, TUNING, PADDING = "opening_cue", "tuning_mark", "end_padding"
+MARK_KO = {CUE: "시그니처(신호음)로 표시된 음", TUNING: "조율음으로 표시된 음", PADDING: "끝 여백"}
+PLACES_SHOWN = 8         # figures inside the music that the reply names one by one
 
 
 def _note_rows(obj: Any) -> list[dict]:
@@ -56,9 +66,40 @@ def _note_rows(obj: Any) -> list[dict]:
     return []
 
 
+def lead_in(marked: list[tuple], music: float, bar_of) -> set[int]:
+    """Which marked notes are no music: the opening cue and the tuning notes beside it. marked: (key, role, tick in the score, len,
+    source) of every sounding marked note of the file; music: the tick of its first sounding note without a mark; bar_of: tick ->
+    measure. Returns the keys.
+
+    A finished score has its cue in the first bar, before all music. A file may hold one part only, which can enter much later with
+    a figure of that shape: so a figure (up to four notes of one source, each beginning where the last one ends) is left out only
+    when it begins in the first bar and ends its attacks before the music, and always as a whole. A tuning note is left out in the
+    bar of such a cue, and before the music in the bars of the lead-in or the bar after them, which was the first one before the
+    score was finished. Without a cue: before the music in the first bar."""
+    first, figures = bar_of(0), []
+    for key, role, t, ln, src in sorted(marked, key=lambda x: x[2]):
+        if role != CUE:
+            continue
+        f = next((f for f in figures if f["end"] == t and f["src"] == src and len(f["keys"]) < 4), None)
+        if f is None:
+            figures.append(f := {"src": src, "from": t, "keys": [], "ticks": []})
+        f["keys"].append(key)
+        f["ticks"].append(t)
+        f["end"] = t + ln
+    cues = [f for f in figures if bar_of(f["from"]) == first and f["ticks"][-1] < music]
+    bars = {bar_of(t) for f in cues for t in f["ticks"]}
+    last = max((bar_of(f["end"] + TPQ - 1) + 1 for f in cues), default=first)      # whole bars that hold the figure and a quarter
+    return {k for f in cues for k in f["keys"]} | {
+        key for key, role, t, *_ in marked if role == TUNING and (bar_of(t) in bars or (t < music and bar_of(t) <= last))}
+
+
 def load_notes(path: Path, arg: str = "notes_json", pitch_mode: str = "sounding", velocities=None,
-               tick_shift: int = 0, from_tick: int | None = None, to_tick: int | None = None) -> tuple[list[dict], dict]:
-    """Notes sorted by tick: {tick, len, pitch, vel, track, part, name}. Returns (notes, info)."""
+               tick_shift: int = 0, from_tick: int | None = None, to_tick: int | None = None, keep_marked: bool = False,
+               bar_of=None) -> tuple[list[dict], dict]:
+    """Notes sorted by tick: {tick, len, pitch, vel, track, part, name}. Returns (notes, info).
+
+    bar_of: tick -> measure, for the bar of a cue; bars of 4/4 without it. info["marks"] (only when there are any): the marked notes among those asked
+    for, {role, tick, kept}, for marked_block."""
     import json
 
     try:
@@ -72,15 +113,24 @@ def load_notes(path: Path, arg: str = "notes_json", pitch_mode: str = "sounding"
                        {"arg": arg, "path": str(path)})
     vset = None if velocities is None else set(velocities)
     out, skipped = [], {"silent": 0, "velocity": 0, "range": 0, "no_pitch": 0}
+    marks, marked, music = [], [], float("inf")
     for i, n in enumerate(rows):
         try:
             tick = int(n["tick"]) + int(tick_shift)
             ln = int(n["len"])
         except (KeyError, TypeError, ValueError):
             raise EarError("BAD_ARGUMENT", f"음 {i}에 tick/len이 없습니다.", {"arg": arg, "index": i})
+        role = None if keep_marked else n.get("role")
         if n.get("silent") is True or n.get("vel") == 0:
             skipped["silent"] += 1
+            if role == PADDING:
+                marks.append({"role": PADDING, "tick": tick, "kept": False})
             continue
+        at = tick - int(tick_shift)                          # its place in the score, where the first bar is
+        if role in (CUE, TUNING):
+            marked.append((i, role, at, ln, (n.get("track"), n.get("part"))))
+        else:
+            role, music = None, min(music, at)
         p = n.get("sounding_pitch") if pitch_mode == "sounding" and n.get("sounding_pitch") is not None else n.get("pitch")
         if isinstance(p, bool) or not isinstance(p, (int, float)):
             skipped["no_pitch"] += 1
@@ -94,14 +144,67 @@ def load_notes(path: Path, arg: str = "notes_json", pitch_mode: str = "sounding"
         p = int(round(p))
         out.append({"tick": tick, "len": max(1, ln), "pitch": p, "vel": n.get("vel"), "track": n.get("track"),
                     "part": n.get("part"), "name": io.PITCH_NAMES[p % 12] + str(p // 12 - 1),
-                    "written_pos": n.get("pos")})
+                    "written_pos": n.get("pos"), "role": role, "row": i})
+    # the lead-in is a fact of the whole file, whichever of its notes were asked for
+    gone = lead_in(marked, music, bar_of or (lambda t: t // (4 * TPQ))) if marked else set()
+    marks += [{"role": x["role"], "tick": x["tick"], "kept": x["row"] not in gone} for x in out if x["role"]]
+    left = [x for x in out if x["row"] in gone]
+    out = [{k: v for k, v in x.items() if k not in ("role", "row")} for x in out if x["row"] not in gone]
+    if left:
+        skipped["marked"] = len(left)
     out.sort(key=lambda x: (x["tick"], x["pitch"]))
     if not out:
         raise EarError("BAD_ARGUMENT", "고른 조건에 맞는 음이 없습니다(velocities·범위·pitch_mode를 확인)."
-                       + (f" 소리 없는 음 {skipped['silent']}개는 판정하지 않습니다." if skipped["silent"] else ""),
+                       + (f" 소리 없는 음 {skipped['silent']}개는 판정하지 않습니다." if skipped["silent"] else "")
+                       + (only_marked_text(len(left)) if left else ""),
                        {"arg": arg, "skipped": skipped})
     return out, {"notes_in_file": len(rows), "notes_used": len(out), "skipped": skipped, "pitch_mode": pitch_mode,
-                 "velocities": None if vset is None else sorted(vset), "tick_shift": int(tick_shift)}
+                 "velocities": None if vset is None else sorted(vset), "tick_shift": int(tick_shift),
+                 **({"marks": marks} if marks else {})}
+
+
+def only_marked_text(n: int) -> str:
+    return f" 시그니처나 조율음으로 표시된 음 {n}개는 견주지 않습니다(keep_marked: true면 견줌)."
+
+
+def marked_block(marks: list[dict], pos_of) -> dict | None:
+    """What was left out of the comparison because of its mark, for the result: per role how many notes and where the first and
+    the last of them are (pos_of: tick -> position), the marked notes that were compared, and the sentence that says so. A cue
+    inside the music also has its places, one [first, last] for each bar. None when nothing was left out and no cue stands
+    inside the music."""
+    def count(kept):
+        got = {}
+        for role in MARK_KO:
+            ticks = sorted(m["tick"] for m in marks if m["role"] == role and m["kept"] is kept)
+            if ticks:
+                got[role] = {"notes": len(ticks), "first": pos_of(ticks[0]), "last": pos_of(ticks[-1])}
+        return got
+
+    def span(a, b):
+        return a if a == b else f"{a}–{b}"
+
+    def said(x):
+        at = [span(*p) for p in x.get("places", [[x["first"], x["last"]]])]
+        return f"{x['notes']}개({', '.join(at[:PLACES_SHOWN])}" + (f" 외 {len(at) - PLACES_SHOWN}곳" if len(at) > PLACES_SHOWN else "") + ")"
+
+    out, kept = count(False), count(True)
+    if CUE in kept:
+        bars: dict[str, list[str]] = {}
+        for p in (pos_of(t) for t in sorted(m["tick"] for m in marks if m["role"] == CUE and m["kept"])):
+            bars.setdefault(p.split(":")[0], []).append(p)
+        kept[CUE]["places"] = [[p[0], p[-1]] for p in bars.values()]
+    if not out and CUE not in kept:
+        return None
+    say = [", ".join(f"{MARK_KO[k]} {said(x)}" for k, x in out.items()) + "는 녹음과 견주지 않았다"] if out else []
+    if TUNING in kept:
+        say.append(f"곡 안에 있는 조율음 {said(kept[TUNING])}는 견주었다")
+    if CUE in kept:
+        say.append(f"곡 안에 있는 {MARK_KO[CUE]} {said(kept[CUE])}는 곡의 음으로 보고 견주었다")
+    if CUE in out or TUNING in out or CUE in kept:
+        say.append("표시는 음의 모양을 보고 붙인 것이라 곡의 음이 섞일 수 있다")
+    if CUE in out or TUNING in out:
+        say.append("keep_marked: true면 모두 견준다")
+    return {"left_out": out, "kept": kept, "text": ". ".join(say)}
 
 
 class TickMap:
@@ -343,6 +446,9 @@ def build_map(bpm, first_downbeat_sec, time_signature, measure_offset, render_me
         for k, v in (("bpm", bpm), ("first_downbeat_sec", first_downbeat_sec)):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or abs(v) == float("inf"):
                 raise EarError("BAD_ARGUMENT", f"'{k}'는 유한한 숫자여야 합니다.", {k: str(v)})
+        if abs(first_downbeat_sec) > TIME_LIMIT_SEC:
+            raise EarError("BAD_ARGUMENT", f"'first_downbeat_sec'가 범위(±{TIME_LIMIT_SEC:.0f}초) 밖입니다.",
+                           {"first_downbeat_sec": str(first_downbeat_sec)[:40]})
         if not 20 <= bpm <= 400:
             raise EarError("BAD_ARGUMENT", "'bpm'이 범위(20~400) 밖입니다.", {"bpm": bpm})
         mo = 1 if measure_offset is None else measure_offset

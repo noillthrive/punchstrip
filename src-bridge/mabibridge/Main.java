@@ -43,7 +43,7 @@ import mabibridge.mcp.ToolRegistry;
  */
 public final class Main {
 
-	public static final String VERSION = "0.8.0";
+	public static final String VERSION = "0.8.1";
 	/** The MabiIcco version this bridge was built and tested against (not the detected one, see {@link #mabiIccoVersion()}). */
 	public static final String MMLTOOLS_VERSION = "1.5.12";
 

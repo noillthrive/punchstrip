@@ -336,7 +336,9 @@ def test_fold_override_changes_nothing_outside_its_bars(factor):
     assert len(reph) == 1 and g.bars[reph[0]["bar"] - 1].ts == "2/4"    # the automatic re-phase is still there
     inside = [x for x in g.bars if S - 1e-6 <= x.start < E - 1e-6]
     assert len(inside) == (16 if factor == 1.0 else 8)                  # factor 1: the detected 240 beat, unfolded
-    assert any(e["type"] == "manifest_tempo_fold" for e in g.events)
+    # factor 0.5 is what the automatic grid does there already: no barline comes or goes, so the entry changes nothing
+    assert any(e["type"] == "manifest_tempo_fold" for e in g.events) == (factor == 1.0) and g.idle == ([] if factor == 1.0 else [0])
+    assert factor == 1.0 or g.as_dict() == base.as_dict()
     g.check_tempo()
 
 

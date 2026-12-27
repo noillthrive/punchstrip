@@ -73,8 +73,9 @@ Without GAME, run with `--lead-tracker ear`: a weaker lead.
 | 130 | interrupted | run again; the cache keeps finished stages |
 
 **After any exit but 0, `--out` still holds the files of the run before**: do not read them as the new result. Stops with
-a cause you cannot see from the line: no clear beat or a tempo outside 32–255 (give `grid.tempo_bpm` and `grid.meter`); left
-and right cancel each other (invert one channel or export one side, and run that file); a result file open in another
+a cause you cannot see from the line: a tempo outside 32–255 or bars that cannot be right (the line lists the values of
+`grid.tempo_bpm` and `grid.meter` that give a grid, if it found any: write the one that fits the song); almost no beat found (no
+entry helps); left and right cancel each other (invert one channel or export one side, and run that file); a result file open in another
 program (close it); a link or junction inside the cache (look at it before you remove the link; never go around it).
 
 ## A run, in order
@@ -122,11 +123,15 @@ A JSON object, checked as a whole before any work; unknown keys are errors. Bars
 | the barlines are one beat late everywhere | `{"grid": {"bar1_shift_beats": -1}}` |
 | it is 97 BPM in 6/8 | `{"grid": {"tempo_bpm": 97, "meter": "6/8"}}` |
 | bar 107 is a 2/4 bar (`"bars": k` for k bars) | `{"grid": {"meter_changes": [{"bar": 107, "ts": "2/4"}]}}` |
+| the bars are even, but the report has a 5/8 or 3/4 bar at bar 47 | `{"grid": {"meter_holds": [{"bars": [41, 52]}]}}` |
 | every question is answered for every bar | `{"reviewed": [{"bars": [1, <last bar>], "by": "<who>"}]}` |
 
 - `tempo_bpm` counts **quarter notes**, also in 6/8 (1.5 times the dotted-quarter beat), and only picks the beat level.
-- `bar1_shift_beats` and `tempo_fold` use the bar numbers of a run **without** a manifest; everything else those of the
-  corrected grid.
+- `tempo_fold` and `meter_holds` use the bar numbers of the automatic grid: the report of a run **without** a manifest, or
+  `base_bars` of each section in a later one. Where that run stops with exit 2, they count on the grid of the entries that
+  name no bars and say what the beat is (`tempo_bpm`, `meter`, a `tempo_fold` without `bars`): the report of a run with only
+  these; `manifest.base_grid` in the JSON names them. `meter_changes`, note edits and `reviewed` use the corrected grid.
+  `bar1_shift_beats` is a number of beats: + moves every barline later, - earlier.
 - There is no drum key: drum answers are options for the whole song (`--drums-snare all`, `--drums-ghosts`,
   `--drums-side-stick none`) or edits in the score. No entry adds, splits or stretches a note: do that in the score.
 - A position with no note is skipped, not refused: read `manifest.log` in the JSON to see what each edit did.

@@ -4,16 +4,20 @@
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import functools
+import hashlib
 import json
 import logging
 import math
 import os
 import re
-import threading
 from pathlib import Path
 from typing import Any, Iterable
 
 from . import ANALYSIS_DIR
+from .keep import KEPT
 
 log = logging.getLogger("mabiear.io")
 
@@ -815,10 +819,84 @@ def beat_segments(m: dict) -> list[tuple[float, float]]:
 
 # ---------------------------------------------------------------- 오디오
 
-_audio_cache: dict[tuple, Any] = {}
-_audio_order: list[tuple] = []
-_audio_lock = threading.Lock()
-_AUDIO_CACHE_MAX = 6
+FLOAT_MAX = 3.4028234663852886e38       # the largest 32-bit float: infinity passes it, and NaN fails every comparison
+BLOCK = 262144                          # frames of a file that is read piece by piece
+# What a tool does about a damaged sample: only it is 0; it and the other channels at that moment; what holds it is not judged
+VALUES, FRAMES, LEFT_OUT = "values", "frames", "left_out"
+BACK_SEC = 60                           # kept of a file that is decoded from its beginning on
+RUN_UP = 65536                          # frames decoded before the ones that are wanted when a decoder is told to seek
+FAR = 4 * BLOCK                         # frames ahead from which seeking is quicker than decoding on
+_files_read: contextvars.ContextVar[dict | None] = contextvars.ContextVar("files read", default=None)
+_decoders: contextvars.ContextVar[dict | None] = contextvars.ContextVar("files decoded in parts", default=None)
+_identities: contextvars.ContextVar[dict | None] = contextvars.ContextVar("files identified", default=None)
+
+
+def _change_time(path: str) -> int:
+    """When the file system last saw the file change, which a copy that keeps the time of its source does not carry over. 0 where it cannot
+    be asked or, as on FAT and exFAT drives, does not exist."""
+    if os.name != "nt":
+        return os.stat(path).st_ctime_ns
+    import ctypes
+
+    k = _kernel32()
+    h = k.CreateFileW(path, 0x80, 7, None, 3, 0, None)      # to read attributes only; everybody else may read, write and delete it
+    if h in (None, ctypes.c_void_p(-1).value):
+        return 0
+    try:
+        times = (ctypes.c_longlong * 5)()                   # created, read, written, changed; attributes
+        return times[3] if k.GetFileInformationByHandleEx(h, 0, times, ctypes.sizeof(times)) else 0
+    finally:
+        k.CloseHandle(h)
+
+
+@functools.lru_cache(maxsize=1)
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes as w
+
+    k = ctypes.WinDLL("kernel32")
+    k.CreateFileW.restype = w.HANDLE
+    k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+    k.GetFileInformationByHandleEx.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD]
+    k.CloseHandle.argtypes = [w.HANDLE]
+    return k
+
+
+def identity(path: Path) -> tuple:
+    """What tells a file from the one that was there before: normalised path, size, time of its last writing, number in the file system and
+    time of its last change. Asked once per file and call."""
+    known, name = _identities.get(), str(path)
+    if known is not None and name in known:
+        return known[name]
+    st = os.stat(name)
+    got = _norm(path), st.st_size, st.st_mtime_ns, st.st_ino, _change_time(name)
+    if known is not None:
+        known[name] = got
+    return got
+
+
+def kept(paths: list[Path], what: tuple, make):
+    """``make()``, worked out once for these files as they are (``identity``) and for ``what`` = its name and everything else it depends on.
+    What it noted about them (``note_read``) is noted again whenever its value is used, under the paths of the caller. It may read no other
+    file, and its value may hold nothing that can be changed in place (``keep.frozen``)."""
+    try:
+        key = (*what, *(identity(p) for p in paths))
+    except OSError:                                         # not there: whoever reads it says so
+        return make()
+    found, got = KEPT.get(key)
+    if not found:
+        token = _files_read.set({})
+        try:
+            value, seen = make(), _files_read.get()
+        finally:
+            _files_read.reset(token)
+        # A file may be there under two spellings, and a warning names it by the one it was first read under.
+        said, files = [str(p) for p in paths], [k[0] for k in key[len(what):]]
+        got = KEPT.put(key, (value, tuple((said.index(str(p)) if str(p) in said else files.index(k), tuple(sorted(treated)))
+                                          for k, (p, treated) in seen.items())))
+    for i, treated in got[1]:
+        note_read(paths[i], *treated)
+    return got[0]
 
 
 def _sf():
@@ -830,6 +908,15 @@ def _sf():
 
 
 def probe(path: Path) -> dict:
+    return dict(kept([path], ("probe",), lambda: tuple(_probe(path).items())))
+
+
+def kept_block(path: Path, what: tuple, make) -> dict | None:
+    """``kept`` for a part of a result (JSON) that names the file: every call is given one of its own."""
+    return json.loads(kept([path], (*what, path.name), lambda: json.dumps(make())))
+
+
+def _probe(path: Path) -> dict:
     sf = _sf()
     try:
         info = sf.info(str(path))
@@ -840,35 +927,350 @@ def probe(path: Path) -> dict:
             "duration_sec": info.frames / float(info.samplerate), "format": info.format, "subtype": info.subtype}
 
 
+def silence_damage(x, limit: float = FLOAT_MAX, treat: str = VALUES):
+    """Sets the damaged samples of x (frames x channels), those that are no number or lie beyond ``limit``, to 0 in place: one would
+    spoil, or stop, everything that is computed from the frames around it. Every other sample stays. FRAMES as ``treat``, for an
+    analysis that needs all channels of a moment (mid and side): also the other channels of a frame that holds one. The numbers of
+    these frames."""
+    import numpy as np
+
+    if not len(x) or (x.max() <= limit and x.min() >= -limit):
+        return np.zeros(0, int)
+    broken = ~(np.abs(x) <= limit)
+    frames = np.nonzero(broken.any(axis=1))[0]
+    x[frames if treat == FRAMES else broken] = 0
+    return frames
+
+
+def read_audio(path: Path, start: int = 0, stop: int | None = None, treat: str = VALUES):
+    """(frames x channels float32, rate). ``treat`` = what is done about damaged samples (``silence_damage``); LEFT_OUT: nothing, for
+    an analysis that leaves out what holds one."""
+    note_read(path, treat)
+    info = probe(path)
+    if start > 0:
+        x = read_part(path, start, info["frames"] if stop is None else stop)
+    else:
+        try:
+            x, _ = _sf().read(str(path), dtype="float32", always_2d=True, stop=stop)
+        except Exception as e:
+            raise _unreadable(path, e)
+        if not info["subtype"].startswith(ANY_FRAME):
+            with contextlib.closing(_Prints(path, info["frames"])) as prints:
+                for i in range(0, len(x), BLOCK):
+                    prints.add(x[i:i + BLOCK])
+    if treat != LEFT_OUT:
+        silence_damage(x, treat=treat)
+    return x, info["sample_rate"]
+
+
+def _unreadable(path: Path, e: Exception) -> EarError:
+    return EarError("AUDIO_READ_FAILED", f"오디오를 읽지 못했습니다: {path}", {"path": str(path), "reason": str(e)})
+
+
+# Reading in parts. The samples of a part are those of one continuous decode of the file. soundfile seeks to where it already is after
+# every read, and a decoder that is told to seek begins anew: the next samples of an MP3 are then others, up to a few thousand of them.
+# So the first decode from the beginning leaves a fingerprint of every piece. Later a decoder may seek, with a run-up, and what it gives
+# counts only where the fingerprints agree; where one does not, the file is decoded from its beginning, now and from then on.
+
+ANY_FRAME = ("PCM_", "FLOAT", "DOUBLE")     # subtypes of which any frame can be read by itself, also in a FLAC file
+
+
+class _Prints:
+    """The fingerprints of a file's pieces of BLOCK frames, taken from the beginning on as they are decoded; kept when it is closed."""
+
+    def __init__(self, path: Path, frames: int):
+        self.path, self.frames, self.known, self.new, self.at = path, frames, _prints(path), [], 0
+
+    def add(self, x) -> None:
+        if self.at is None or not (len(x) == BLOCK or self.at + len(x) == self.frames):     # cut off, not a piece of the file
+            self.at = None
+            return
+        if self.at // BLOCK >= len(self.known):
+            self.new.append(_print(x))
+        self.at += len(x)
+
+    def go_on(self, f) -> None:
+        """A file that was begun again because what was known of it did not reach far enough is decoded at least twice as far as that: asking
+        for later and later parts then costs a few decodes and not one each, and none costs more than twice what it would alone."""
+        with contextlib.suppress(Exception):                # nobody asked for these samples: whoever does is told that they cannot be read
+            while self.new and self.at is not None and self.at < min(self.frames, 2 * len(self.known) * BLOCK):
+                x = f.read(BLOCK, dtype="float32", always_2d=True)
+                if not len(x):
+                    return
+                self.add(x)
+
+    def close(self) -> None:
+        if self.new and len(self.known) + len(self.new) > len(_prints(self.path)):
+            with contextlib.suppress(OSError):
+                KEPT.put(("prints", identity(self.path)), (*self.known, *self.new))
+
+
+def _print(x) -> bytes:
+    return hashlib.sha256(x).digest()
+
+
+def _prints(path: Path) -> tuple[bytes, ...]:
+    try:
+        return KEPT.get(("prints", identity(path)))[1] or ()
+    except OSError:
+        return ()
+
+
+class _NotTheSame(Exception):
+    """What a decoder gave after a seek is not, or not known to be, what one continuous decode gives."""
+
+
+def _pieces_from(path: Path, first: int):
+    """The pieces of BLOCK frames from the one numbered ``first`` on, by seeking there."""
+    prints = _prints(path)
+    try:
+        with _open(path) as f:
+            f.seek(first * BLOCK - RUN_UP)
+            f.read(RUN_UP, dtype="float32", always_2d=True)
+            at = first * BLOCK
+            for want in prints[first:]:
+                x = f.read(BLOCK, dtype="float32", always_2d=True)
+                if _print(x) != want:
+                    KEPT.put(("no seeking", identity(path)), True)
+                    raise _NotTheSame
+                yield x
+                at += len(x)
+            if at == f.frames:
+                return
+    except _NotTheSame:
+        raise
+    except Exception as e:
+        raise _NotTheSame from e
+    raise _NotTheSame                                       # past what was decoded so far
+
+
+def _jump(path: Path, start: int, stop: int):
+    """(the pieces of a file from the one that holds the frame ``start`` on, the first frame of that one), None when it is not known that a seek
+    gives them up to ``stop``."""
+    first = start // BLOCK
+    try:
+        if first == 0 or stop > len(_prints(path)) * BLOCK or KEPT.get(("no seeking", identity(path)))[0]:
+            return None
+    except OSError:
+        return None
+    return _pieces_from(path, first), first * BLOCK
+
+
+def _open(path: Path):
+    """The file, without soundfile's own seeks."""
+    sf = _sf()
+
+    class Continuous(sf.SoundFile):
+        def seekable(self):
+            return False
+
+    return Continuous(str(path))
+
+
+def audio_pieces(path: Path, stop: int | None = None, size: int = BLOCK):
+    """The file from its beginning (to the frame ``stop``), ``size`` frames at a time and as it is: (frames x channels float32, whether
+    it is the last piece)."""
+    held = None
+    try:
+        with _open(path) as f:
+            left = f.frames if stop is None else min(stop, f.frames)
+            whole = size == BLOCK and not f.subtype.startswith(ANY_FRAME)
+            with contextlib.closing(_Prints(path, f.frames)) if whole else contextlib.nullcontext() as prints:
+                try:
+                    while left > 0 and len(x := f.read(min(size, left), dtype="float32", always_2d=True)):
+                        if prints is not None:
+                            prints.add(x)
+                        if held is not None:
+                            yield held, False
+                        held, left = x, left - len(x)
+                    if held is not None:
+                        yield held, True
+                finally:
+                    if prints is not None:
+                        prints.go_on(f)
+    except Exception as e:
+        raise _unreadable(path, e)
+
+
+class Forward:
+    """Parts of a sound that can only be made from its beginning on (``begin`` gives it piece by piece). It goes on where the last part
+    ended and keeps ``back`` frames behind that, for a caller that walks through it in shorter parts; for anything earlier it begins anew.
+    ``jump`` (start, stop) gives the pieces from a later place on and the frame at which that is, or None (``_jump``)."""
+
+    def __init__(self, begin, back: int, jump=None):
+        self.begin, self.back, self.jump, self.pieces = begin, back, jump, None
+
+    def close(self) -> None:
+        if self.pieces is not None:
+            self.pieces.close()
+        self.pieces = None
+
+    def _go_to(self, start: int, stop: int, jump: bool) -> None:
+        there = self.pieces is not None and start >= self.first
+        if there and start <= self.end + FAR:
+            return
+        to = self.jump(start, stop) if jump and self.jump is not None else None
+        if to is None and there:
+            return
+        self.close()
+        self.pieces, self.first = to or (self.begin(), 0)
+        self.kept, self.end = [], self.first
+
+    def read(self, start: int, stop: int):
+        """Frames start to stop, fewer when it ends before."""
+        try:
+            return self._read(start, stop, True)
+        except _NotTheSame:
+            self.close()
+            return self._read(start, stop, False)
+
+    def _read(self, start: int, stop: int, jump: bool):
+        import numpy as np
+
+        self._go_to(start, stop, jump)
+        out, at, back = None, self.first, self.back if stop - start <= self.back else 0
+        known = iter([*self.kept])
+        while at < stop:
+            x = next(known, None)
+            if x is None:
+                if (x := next(self.pieces, None)) is None:
+                    break
+                self.kept.append(x)
+                self.end += len(x)
+                while len(self.kept) > 1 and self.end - self.first - len(self.kept[0]) >= back:
+                    self.first += len(self.kept.pop(0))
+            if out is None:
+                out = np.empty((stop - start, x.shape[1]), np.float32)
+            a, b = max(at, start), min(at + len(x), stop)
+            if b > a:
+                out[a - start:b - start] = x[a - at:b - at]
+            at += len(x)
+        return np.zeros((0, 1), np.float32) if out is None else out[:max(0, min(at, stop) - start)]
+
+
+@contextlib.contextmanager
+def parts_kept():
+    """While it is open, ``read_part`` goes on in a file where it stopped, instead of from the beginning. One inside another adds nothing."""
+    if _decoders.get() is not None:
+        yield
+        return
+    token, known = _decoders.set({}), _identities.set({})
+    try:
+        yield
+    finally:
+        for f in _decoders.get().values():
+            f.close()
+        _decoders.reset(token)
+        _identities.reset(known)
+
+
+def read_part(path: Path, start: int, stop: int):
+    """The frames ``start`` to ``stop`` as they are (frames x channels float32), fewer when the file ends before."""
+    files, key = _decoders.get(), _norm(path)
+    if files is None or key not in files:
+        try:
+            with _open(path) as f:
+                if f.subtype.startswith(ANY_FRAME):
+                    f.seek(min(start, f.frames))
+                    return f.read(max(0, min(stop, f.frames) - start), dtype="float32", always_2d=True)
+                new = Forward(lambda: (x for x, _ in audio_pieces(path)), BACK_SEC * f.samplerate, lambda a, b: _jump(path, a, min(b, frames)))
+                frames = f.frames
+        except Exception as e:
+            raise _unreadable(path, e)
+        if files is None:
+            with contextlib.closing(new):
+                return new.read(start, stop)
+        files[key] = new
+    return files[key].read(start, stop)
+
+
+def damaged_frames(path: Path, stop: int | None = None, limit: float = FLOAT_MAX):
+    """The numbers of the frames that hold a damaged sample, an array for every piece of the file with one."""
+    if probe(path)["subtype"] not in ("FLOAT", "DOUBLE"):   # whole numbers and the lossy formats hold numbers only
+        return
+    at = 0
+    for x, _ in audio_pieces(path, stop):
+        frames = silence_damage(x, limit)
+        if len(frames):
+            yield at + frames
+        at += len(x)
+
+
+@contextlib.contextmanager
+def files_noted():
+    """While it is open, ``note_read`` keeps the audio files that a tool reads, for ``damaged_files``; with ``parts_kept``."""
+    token = _files_read.set({})
+    try:
+        with parts_kept():
+            yield
+    finally:
+        _files_read.reset(token)
+
+
+def note_read(path: Path, *treats: str | None) -> None:
+    """``treats``: what the reader does about damaged samples (none: this reading decides nothing). ``kept`` notes it again for whoever is
+    given what was made of such a reading."""
+    files = _files_read.get()
+    if files is not None:
+        files.setdefault(_norm(path), (path, set()))[1].update(t for t in treats if t)
+
+
+def names_apart(paths: list[Path]) -> list[str]:
+    """What the reader is told each file is called: its name, with as many of its folders as tell it from another of ``paths`` with the
+    same name. Never the whole path; where nothing but the drive differs, that is added."""
+    rows = [(p.drive.lower(), p.parts[1 if p.anchor else 0:]) for p in paths]
+    low = [(drive, tuple(x.lower() for x in parts)) for drive, parts in rows]
+    out = []
+    for (drive, parts), me in zip(rows, low):
+        n = 1
+        while any(x != me[1] and x[-n:] == me[1][-n:] for _, x in low):
+            n += 1
+        out.append("/".join(parts[-n:]) + (f" ({drive.upper()})" if any(d != drive and x == me[1] for d, x in low) else ""))
+    return out
+
+
+def damaged_files(paths: bool = False) -> list[dict]:
+    """[{"file", "seconds_at": [[from, to]], "handled"}] of the files noted so far that hold a sample that is not a number: the whole
+    seconds with one, of the whole file, whatever part of it the tool was asked for, and what was done about them (VALUES, FRAMES,
+    LEFT_OUT). With ``paths`` also the "path", by which a report tells the files of several results apart."""
+    files, out = [*(_files_read.get() or {}).values()], []
+    for (p, treated), name in zip(files, names_apart([p for p, _ in files])):
+        at: list[list[int]] = []
+        for s in kept([p], ("damaged seconds",), lambda: _damaged_seconds(p)):
+            if at and at[-1][1] == s:
+                at[-1][1] = s + 1
+            else:
+                at.append([s, s + 1])
+        if at:
+            if probe(p)["channels"] == 1:                   # there is no other channel
+                treated = {VALUES if x == FRAMES else x for x in treated}
+            out.append({"file": name, **({"path": str(p)} if paths else {}), "seconds_at": at, "handled": sorted(treated)})
+    return out
+
+
+def _damaged_seconds(path: Path) -> tuple[int, ...]:
+    rate = probe(path)["sample_rate"]
+    return tuple(sorted({s for frames in damaged_frames(path) for s in (frames // rate).tolist()}))
+
+
 def load_mono(path: Path, sr: int = ANALYSIS_SR, offset: float = 0.0, duration: float | None = None):
     """오디오를 모노(채널 평균)로 합치고 sr 로 리샘플한다. 반환 (y float32, sr)."""
     import numpy as np
 
-    st = path.stat()
-    key = (_norm(path), st.st_mtime_ns, st.st_size, sr, round(offset, 4), None if duration is None else round(duration, 4))
-    with _audio_lock:
-        if key in _audio_cache:
-            return _audio_cache[key], sr
-    sf = _sf()
     info = probe(path)
     native = info["sample_rate"]
     start = max(0, int(round(offset * native)))
     stop = None if duration is None else min(info["frames"], start + int(round(duration * native)))
-    try:
-        data, native_sr = sf.read(str(path), dtype="float32", always_2d=True, start=start, stop=stop)
-    except Exception as e:
-        raise EarError("AUDIO_READ_FAILED", f"오디오를 읽지 못했습니다: {path}", {"path": str(path), "reason": str(e)})
-    y = data.mean(axis=1).astype(np.float32)
-    if native_sr != sr and y.size:
-        import librosa
-        y = librosa.resample(y, orig_sr=native_sr, target_sr=sr, res_type="soxr_hq").astype(np.float32)
-    with _audio_lock:
-        _audio_cache[key] = y
-        _audio_order.append(key)
-        while len(_audio_order) > _AUDIO_CACHE_MAX:
-            old = _audio_order.pop(0)
-            _audio_cache.pop(old, None)
-    return y, sr
+
+    def make():
+        data, native_sr = read_audio(path, start, stop)
+        y = data.mean(axis=1).astype(np.float32)
+        if native_sr != sr and y.size:
+            import librosa
+            y = librosa.resample(y, orig_sr=native_sr, target_sr=sr, res_type="soxr_hq").astype(np.float32)
+        return y
+
+    return kept([path], ("mono", sr, start, info["frames"] if stop is None else stop), make), sr
 
 
 def db(x: float, floor: float = -120.0) -> float:
@@ -879,23 +1281,26 @@ def db(x: float, floor: float = -120.0) -> float:
 
 def audio_stats(path: Path) -> dict:
     """원래 샘플레이트·채널 그대로 peak/RMS(dBFS). 블록 단위로 읽어 메모리를 아낀다."""
+    return {k: list(v) if isinstance(v, tuple) else v for k, v in kept([path], ("stats",), lambda: tuple(
+        (k, tuple(v) if isinstance(v, list) else v) for k, v in _audio_stats(path).items()))}
+
+
+def _audio_stats(path: Path) -> dict:
     import numpy as np
 
-    sf = _sf()
+    note_read(path, VALUES)
     info = probe(path)
     peak = 0.0
     sumsq = 0.0
     n = 0
     ch_peak = np.zeros(info["channels"])
     ch_sumsq = np.zeros(info["channels"])
-    try:
-        for block in sf.blocks(str(path), blocksize=262144, dtype="float32", always_2d=True):
-            a = np.abs(block)
-            ch_peak = np.maximum(ch_peak, a.max(axis=0))
-            ch_sumsq += (block.astype(np.float64) ** 2).sum(axis=0)
-            n += block.shape[0]
-    except Exception as e:
-        raise EarError("AUDIO_READ_FAILED", f"오디오를 읽지 못했습니다: {path}", {"path": str(path), "reason": str(e)})
+    for block, _ in audio_pieces(path):
+        silence_damage(block)
+        a = np.abs(block)
+        ch_peak = np.maximum(ch_peak, a.max(axis=0))
+        ch_sumsq += (block.astype(np.float64) ** 2).sum(axis=0)
+        n += block.shape[0]
     if n:
         peak = float(ch_peak.max())
         sumsq = float(ch_sumsq.sum())

@@ -65,6 +65,9 @@ Part of the agent reference; the front page is [`AGENTS.md`](../AGENTS.md). File
 - **What to do with a `score_audit` finding**: `fix_tool` names the tool. `unison_clash`: when both notes start together
   (`same_start`), delete one; when the second is struck while the first still sounds (`retrigger`), keep both and
   shorten the earlier one (`score_edit_notes`, `set.len`); on percussion it can usually stay. `score_stats` lists up to 10 examples, at least one of each kind that occurs. `mic_note_too_long`: the
-  same with a `len` of 2.75 s or less. `stray_note`: listen first, then
+  same with a `len` of 2.75 s or less. `note_outlasts_sound`: the instrument falls silent (`sounds_sec`) before the note ends:
+  split the note where the sound has to go on, else shorten it. `signature_misfit`, `tuning_note_misfit`: set the pitches in
+  `expected` with `score_edit_notes` (`change_finalized: true` in a finished score). When `expected_part` is not the part of the
+  notes, or `expected` is empty: [what to do](correcting-and-finishing.md#editing-a-finalized-score). `stray_note`: listen first, then
   delete only the ticks that are not needed. The short reply lists 3 places per finding, `detail: true` lists `examples`
   of them (10, up to 50).

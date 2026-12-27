@@ -5,9 +5,9 @@ compare rendered audio with the original recording. It is two MCP servers over s
 
 | Server | Language | Tools | Version | What it does |
 |---|---|---|---|---|
-| `mabiicco` (the bridge) | Java 17 | 47 | 0.8.0 | scores (`.mmi`): create, open, save as, edit tracks and notes, compare two versions, MML size and rank limits, note-preserving size fixes, audit, reference MIDI / MusicXML / sheet-music PDF, comparison, offline WAV render, ensemble finishing |
-| `mabi-ear` | Python 3.11 | 19 | 0.8.0 | renders vs. the original recording: alignment, chroma, onsets, richness, balance, loudness inside the mix against the original stems, reports, stem extraction (drums, bass, melody, chords, repeats), listening excerpts, note-by-note lead check, agreement with a singing transcription |
-| punchstrip-draft (optional, no server) | Python 3.11 | — | 0.8.0 | one recording to a role-split reference MIDI and a check report |
+| `mabiicco` (the bridge) | Java 17 | 47 | 0.8.1 | scores (`.mmi`): create, open, save as, edit tracks and notes, compare two versions, MML size and rank limits, note-preserving size fixes, audit, reference MIDI / MusicXML / sheet-music PDF, comparison, offline WAV render, ensemble finishing |
+| `mabi-ear` | Python 3.11 | 19 | 0.8.1 | renders vs. the original recording: alignment, chroma, onsets, richness, balance, loudness inside the mix against the original stems, reports, stem extraction (drums, bass, melody, chords, repeats), listening excerpts, note-by-note lead check, agreement with a singing transcription |
+| punchstrip-draft (optional, no server) | Python 3.11 | — | 0.8.1 | one recording to a role-split reference MIDI and a check report |
 
 punchstrip contains no MabiIcco code. The bridge loads the installed MabiIcco's `MabiIcco.jar` (from `MABIICCO_APP`) and
 stops with a message saying so when it is missing. MabiIcco is its author's program:
@@ -148,7 +148,7 @@ not repeat it unchanged.
 | `NO_NOTE`, `AMBIGUOUS_NOTE` | the message names the notes that are there: correct `pos`, or add the `pitch` |
 | `PITCH_NOT_PRODUCIBLE` | the instrument cannot sound that pitch: move the note by octaves, or choose another instrument (`instruments`) |
 | `OVER_LIMIT`, warning `rank_over` | the edit puts a part over its character limit, or further over. The error changed nothing; with the warning the notes were written: use another part, or make room first (`score_pack_parts`, `score_close_gaps`) |
-| `FINALIZED` | the call would change the signature or the common end that `score_finalize` made, or a silent note of 6–11 ticks at the end of a track (protected in a score that was never finalized too): work in the measures between. Only when that change is wanted: the same call with `change_finalized: true`, then `score_finalize` again ([editing a finalized score](docs/correcting-and-finishing.md#editing-a-finalized-score)) |
+| `FINALIZED` | the call would change the signature or the common end that `score_finalize` made, give the signature or a tuning note to another instrument (`track_set`, `track_import_mml`), leave a part with notes unplayed, or change a silent note of 6–11 ticks at the end of a track (protected in a score that was never finalized too): work in the measures between. Only when that change is wanted: the same call with `change_finalized: true`, then `score_finalize` again. An instrument change moves no note: instead of finalizing again, set the pitches its warning names with `score_edit_notes` (`change_finalized: true`). When it names another part or no pitch, see [editing a finalized score](docs/correcting-and-finishing.md#editing-a-finalized-score) |
 | `MANIFEST_REJECTED` | nothing was loaded and the previous reference stays: fix the entries listed |
 | `DLS_UNAVAILABLE` | the game's sound banks were not found: ask the user for Mabinogi's `mp3` folder (`MABI_DLS`). Editing and saving work without them |
 | `AUDIVERIS_NOT_FOUND` | step 9 of `INSTALL.md`, after asking the user |

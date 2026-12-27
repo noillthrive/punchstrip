@@ -2,4 +2,4 @@
 plus an honest per-section report. Optional front end of punchstrip; its output enters the reference-MIDI route
 (reference_load -> regrid -> cleanup -> arrange -> verify)."""
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"

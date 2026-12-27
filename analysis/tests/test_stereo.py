@@ -101,13 +101,13 @@ RUN = {
     "chroma_compare": lambda f, src, out: server.tool_chroma_compare(
         str(f["mono"]), str(f["meta"]), str(f[src]), str(f["align"]), out_dir=str(out), name="r", overwrite=True),
 }
-# Tools without the block, each with its reason.
+# Tools outside this list and the one of the tools that report no pitch (stereo.LEVEL_TOOLS, test_stereo_measures.py), each with
+# its reason.
 EXEMPT = {
-    "audio_info": "reads every channel", "loudness_compare": "adds channel power", "align": "times, no pitch reported",
-    "onset_compare": "attacks", "richness_compare": "attacks and levels", "balance": "levels of our own renders",
-    "compare_renders": "two of our own renders", "stem_drum_hits": "attacks", "downbeat_check": "attacks",
-    "phone_version": "a file to listen to", "excerpt_ab": "a file to listen to", "vocal_agreement": "reads no audio",
-    "report": "reads no audio, passes the block of chroma_compare on"}
+    "audio_info": "reads every channel", "loudness_compare": "adds channel power", "balance": "levels of our own renders",
+    "phone_version": "writes a mono file, says so in its own words (test_playback_loss.py)",
+    "excerpt_ab": "writes a mono file, as phone_version", "vocal_agreement": "reads no audio",
+    "report": "reads no audio, passes on the warning of every result it is given (test_stereo_measures.py)"}
 
 
 def run(tool: str, f, src: str, out: Path):
@@ -130,7 +130,8 @@ def cancelled(files, tmp_path_factory):
 
 def test_every_tool_is_on_the_list_or_exempt_with_a_reason():
     tools = {n[5:] for n in dir(server) if n.startswith("tool_")}
-    assert set(stereo.TOOLS) | set(EXEMPT) == tools and not set(stereo.TOOLS) & set(EXEMPT)
+    listed = {*stereo.TOOLS, *stereo.LEVEL_TOOLS}
+    assert listed | set(EXEMPT) == tools and not listed & set(EXEMPT)
 
 
 @pytest.mark.parametrize("tool", stereo.TOOLS)
@@ -253,6 +254,79 @@ def test_a_wide_file_beside_a_pair_that_cancels(tmp_path, files):
     assert [s["signal"] for s in blk["signals"]] == ["harmony"] and [s["signal"] for s in blk["not_measured"]] == ["bass"]
     line, = [x for x in res["summary_text"].splitlines() if "좌우 상쇄" in x]
     assert "3·6마디" in line and "재지 않" in line
+
+
+# ---------------------------------------------------------------- files with different numbers of channels in one sum
+
+def _pad(tmp_path, n, stem="pad"):
+    """A tone in n channels that their average does not hold (n = 1: it does)."""
+    x = sine(60, FIRST, FIRST + 8 * BAR, 0.05)
+    return wav(tmp_path / "in" / f"{stem}.wav", x if n == 1 else np.stack([x * (-1) ** c for c in range(n)], axis=1))
+
+
+CHORDS, REPEATS = server.tool_stem_chords, server.tool_structure_repeats
+
+
+def _sum(tool, paths, **kw):
+    res = tool([str(p) for p in paths], 120.0, FIRST, **kw)
+    return res["result"].get("stereo"), [x for x in res["summary_text"].splitlines() if "좌우 상쇄" in x]
+
+
+def _named(blk):
+    return [(x["signal"], x["files"], x["channels"]) for x in blk.get("not_measured", [])]
+
+
+@pytest.mark.parametrize("tool", [CHORDS, REPEATS])
+@pytest.mark.parametrize("wide_first", [False, True])
+def test_a_wide_file_does_not_hide_the_pair_it_is_added_to(tmp_path, files, tool, wide_first):
+    ps = [files["cancel"], _pad(tmp_path, 4)]
+    blk, (line,) = _sum(tool, ps[::-1] if wide_first else ps)
+    assert [s["measures_at"] for s in blk["signals"]] == [[[A4, A4], [D5, D5]]] and _named(blk) == [("harmony", ["pad.wav"], 4)]
+    assert "3·6마디" in line and "pad.wav(채널 4개)에서는 재지 않" in line
+
+
+def test_a_wide_file_to_subtract_does_not_hide_the_pair(tmp_path, files):
+    blk, _ = _sum(CHORDS, [files["cancel"]], subtract_paths=[str(_pad(tmp_path, 4))])
+    assert [s["measures_at"] for s in blk["signals"]] == [[[A4, A4], [D5, D5]]] and _named(blk) == [("harmony", ["pad.wav"], 4)]
+
+
+@pytest.mark.parametrize("src", ["in phase", "mono"])
+def test_a_wide_drum_file_is_named(tmp_path, files, src):
+    """structure_repeats keeps drum files out of the harmony, but its texture and its silent measures come from all files."""
+    blk, (line,) = _sum(REPEATS, [files[src], _pad(tmp_path, 4, "Drums")])
+    assert blk["signals"] == [] and _named(blk) == [("texture", ["Drums.wav"], 4)] and "Drums.wav" in line and "재지 않" in line
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_drum_files_of_one_or_two_channels_in_phase_change_no_word(tmp_path, files, n):
+    drums = _pad(tmp_path, 1, "drums") if n == 1 else wav(tmp_path / "two" / "drums.wav", sine(60, FIRST, FIRST + 8 * BAR, 0.05)[:, None] * [1, 0.8])
+    assert _sum(REPEATS, [files["in phase"], drums]) == (None, [])
+    blk, _ = _sum(REPEATS, [files["cancel"], drums])
+    assert blk == _sum(REPEATS, [files["cancel"], _pad(tmp_path, 1, "drums")])[0] and "좌우 상쇄: 3·6마디" in blk["warning"]
+
+
+def test_every_wide_file_is_named_with_its_own_channels(tmp_path, files):
+    blk, (line,) = _sum(CHORDS, [files["in phase"], _pad(tmp_path, 4), _pad(tmp_path, 6, "six")], bass_stem_path=str(_pad(tmp_path, 6, "bass")))
+    assert blk["signals"] == [] and _named(blk) == [("harmony", ["pad.wav"], 4), ("harmony", ["six.wav"], 6), ("bass", ["bass.wav"], 6)]
+    assert "pad.wav(채널 4개), six.wav(채널 6개), bass.wav(채널 6개)" in line
+
+
+def test_a_wide_file_counts_as_the_average_of_its_channels(tmp_path, files):
+    """What a tool adds of it: the block of the pair is the same beside the file and beside its average."""
+    x = np.stack([sine(69, FIRST, FIRST + 16, 0.3 * k) for k in (1.0, 0.6, 0.2, 0.2)], axis=1)       # hides A4, not D5
+    wide, mean = wav(tmp_path / "wide.wav", x), wav(tmp_path / "mean.wav", x.mean(1))
+    spans = stereo.grid_spans(GRID, 8)
+    got, want = (stereo.cancelling([files["cancel"], p], [], spans, 24, 108, average=True) for p in (wide, mean))
+    assert got == want and got["measures_at"] == [[D5, D5]]
+    with pytest.raises(stereo.NotMeasured):                 # who asks for the measure itself is not told "nothing cancels"
+        stereo.cancelling([files["cancel"], wide], [], spans, 24, 108)
+
+
+@pytest.mark.parametrize("tool", stereo.TOOLS)
+def test_every_block_says_what_the_tool_did_about_the_loss(tmp_path, files, cancelled, tool):
+    assert cancelled(tool)[1]["stereo"]["handled"] == "warned"
+    _, doc = run(tool, _wide(tmp_path, files, (0, 0, 1, 1)), "wide", tmp_path / "out")
+    assert doc["stereo"]["handled"] == "warned"
 
 
 # ---------------------------------------------------------------- the seconds measured are the seconds analysed

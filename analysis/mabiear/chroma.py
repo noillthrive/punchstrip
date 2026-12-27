@@ -12,10 +12,8 @@ silent by the rule above; `one_sided_silence` names the silent side when only on
 from __future__ import annotations
 
 import logging
-import threading
 import time
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
@@ -31,10 +29,6 @@ UNIFORM = np.full(12, 1.0 / np.sqrt(12.0))
 CHUNK_SEC = 30.0      # 긴 신호의 크로마는 30초 블록으로 나눠 계산(메모리 제한)
 CHUNK_PAD_SEC = 2.0   # 블록 앞뒤 겹침(가장자리 효과 제거)
 SILENT_SHARE = 0.9    # a measure is silent on one side when this share of its frames is silent there
-
-_feat_cache: dict[tuple, Any] = {}
-_feat_order: list[tuple] = []
-_feat_lock = threading.Lock()
 
 
 class Chroma:
@@ -121,22 +115,14 @@ def _chroma_chunked(y: np.ndarray, sr: int) -> np.ndarray:
 
 def for_file(path: Path, offset: float = 0.0, duration: float | None = None) -> Chroma:
     """파일(또는 그 일부)의 크로마. 같은 파일·구간은 프로세스 안에서 재사용한다."""
-    st = path.stat()
-    key = (str(path).lower(), st.st_mtime_ns, st.st_size, round(offset, 4),
-           None if duration is None else round(duration, 4))
-    with _feat_lock:
-        if key in _feat_cache:
-            return _feat_cache[key]
-    t = time.perf_counter()
-    y, sr = io.load_mono(path, offset=offset, duration=duration)
-    c = compute(y, sr, t0=offset)
-    log.info("chroma %s (%.1fs~, %d frames) %.2fs", path.name, offset, c.n, time.perf_counter() - t)
-    with _feat_lock:
-        _feat_cache[key] = c
-        _feat_order.append(key)
-        while len(_feat_order) > 6:
-            _feat_cache.pop(_feat_order.pop(0), None)
-    return c
+    def make():
+        t = time.perf_counter()
+        y, sr = io.load_mono(path, offset=offset, duration=duration)
+        c = compute(y, sr, t0=offset)
+        log.info("chroma %s (%.1fs~, %d frames) %.2fs", path.name, offset, c.n, time.perf_counter() - t)
+        return c
+
+    return io.kept([path], ("chroma", offset, duration), make)
 
 
 def seg_index(times: np.ndarray, t0, t1: float | None = None) -> np.ndarray:

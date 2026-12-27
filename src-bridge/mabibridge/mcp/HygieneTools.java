@@ -81,7 +81,8 @@ final class HygieneTools {
 						+ "절약·힌트) 찾은 것마다 위치와 fix_tool(고치는 도구)이 있다. 검사: rank_over(한도 초과), slot_inversion(파트를 바꾸면 줄어듦), "
 						+ "micro_gaps·drum_fill_savings(score_close_gaps로 줄일 글자), stray_note(긴 쉼표 사이의 짧은 음), "
 						+ "velocity_floor(게임에서 안 들리는 세기), velocity_clipped(타악기·실로폰의 v12 이상), kick_unlayered(킥 41에 43·50을 겹치지 "
-						+ "않음), mic_note_too_long(마이크 음 2.75초 넘음), mic_out_of_range·silent_note(소리 없는 적은 음), out_of_range(음역 "
+						+ "않음), mic_note_too_long(마이크 음 2.75초 넘음), note_outlasts_sound(악기 소리가 끊긴 뒤까지 적힌 음), mic_out_of_range·silent_note(소리 없는 적은 음), "
+						+ "signature_misfit(score_finalize가 이 악기에 쓰는 음높이가 아닌 시그니처: expected)·tuning_note_misfit(이 악기나 파트에서 제 음으로 나지 않는 조율음), out_of_range(음역 "
 						+ "밖), velocity_churn(v 명령이 많음), unison_clash, tempo_mid_note. 음역은 음원(DLS)으로 보고(처음 부르면 몇 초), 읽지 못하면 "
 						+ "properties 음역으로 하고 range_check에 적는다. 짧은 응답은 findings 앞 " + AUDIT_FINDINGS + "개, 찾은 것마다 예시 3개와 지울 틱 " + AUDIT_TICKS
 						+ "개까지.",

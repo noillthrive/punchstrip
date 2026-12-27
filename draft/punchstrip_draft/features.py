@@ -37,6 +37,79 @@ def bass_envelope(y: np.ndarray, sr: int = SR, hop: int = 256) -> tuple[np.ndarr
     return _band_db(S, f, 30, 300), hop / sr
 
 
+TONE_PRE = (0.13, 0.01)      # seconds before the later note's start: the window on the earlier sound
+TONE_POST = (0.02, 0.14)     # seconds after it: the window on the later one, past the attack noise
+TONE_FFT = 2 ** 15            # zero-padded length: under 1 Hz per bin at 22.05 kHz
+TONE_END_DB = 15.0           # a sound that has fallen this much inside a window has ended there
+TONE_FLOOR_DB = 30.0         # a partial this far below the strongest one of its window is not there
+ODD = (3, 5)                 # the odd partials that are read, each beside its two even neighbours
+
+
+def _halves_db(y: np.ndarray, sr: int, t0: float, t1: float, pitch: float) -> tuple[np.ndarray, float] | None:
+    """Level (dB) between t0 and t1 at every half of `pitch`'s frequency up to its sixth partial, each at its best within
+    40 cents: the partials of the pitch and those of the octave under it; and the window's length in periods of the
+    pitch. The window ends where the sound does: where the last stretch of one period begins that is within TONE_END_DB
+    of the loudest one, when more follows. The edge of a sound that stops inside it has a spectrum of its own. None when it
+    is shorter than two periods, where neighbouring partials cannot be told apart."""
+    a, b = max(0, round(t0 * sr)), min(len(y), round(t1 * sr))
+    f = 440.0 * 2 ** ((pitch - 69) / 12)
+    n = round(sr / f)
+    if b - a < 2 * n:
+        return None
+    c = np.concatenate(([0.0], np.cumsum(np.asarray(y[a:b], float) ** 2)))
+    e = c[n:] - c[:-n]                                     # the energy of every stretch of one period
+    last = int(np.flatnonzero(e >= e.max() * 10 ** (-TONE_END_DB / 10))[-1])
+    if last < len(e) - 1:
+        b = a + last
+        if last < 2 * n:
+            return None
+    w = np.hanning(b - a)
+    S = (np.abs(np.fft.rfft(y[a:b] * w, max(TONE_FFT, b - a))) * 2 / w.sum()) ** 2
+    bins = f / 2 * np.arange(1, 2 * (max(ODD) + 1) + 1) * max(TONE_FFT, b - a) / sr
+    lo, hi = np.floor(bins * 2 ** (-40 / 1200)).astype(int), np.ceil(bins * 2 ** (40 / 1200)).astype(int)
+    return _db(np.array([S[p:q + 1].max() if p < len(S) else 0.0 for p, q in zip(lo, hi)])), (b - a) * f / sr
+
+
+def _odd_stand(L: np.ndarray, step: int) -> float | None:
+    """L: _halves_db; step 2 = the partials of the pitch, 1 = those of the octave under it -> how far the odd partials stand
+    over the weaker of their neighbours (dB, mean). One that is not there (TONE_FLOOR_DB) beside a neighbour that is not
+    there either says nothing; None when none says anything."""
+    floor = L.max() - TONE_FLOOR_DB
+    L = np.maximum(L, floor)
+    at = [(L[k * step - 1], min(L[(k - 1) * step - 1], L[(k + 1) * step - 1])) for k in ODD]
+    at = [a - b for a, b in at if max(a, b) > floor + 1e-9]
+    return float(np.mean(at)) if at else None
+
+
+def tone_changes(y: np.ndarray, notes: list[dict], sr: int = SR) -> list[list[float] | None]:
+    """notes: raw bass notes [{t0, t1, pitch}]. Per note that follows one of its pitch: how far the odd partials stand over
+    their even neighbours in the sound before its start and in the sound after it, [the higher, the lower] in dB; read for
+    the pitch and for the octave under it, whichever differs more. None for the first note, after a note of another
+    pitch or in a window too short to tell.
+    The level is left out. A leap of an octave that the tracker read as one pitch takes the odd partials of the lower
+    note away or brings them: they stand on one side and are gone on the other. A filter that opens, a string that brightens
+    or a note that decays moves neighbouring partials together, and the two numbers stay close."""
+    out: list[list[float] | None] = [None] * len(notes)
+    order = sorted(range(len(notes)), key=lambda i: notes[i]["t0"])
+    for j, k in zip(order[:-1], order[1:]):
+        a, b = notes[j], notes[k]
+        if a["pitch"] != b["pitch"]:
+            continue
+        t = b["t0"]
+        u = _halves_db(y, sr, max(a["t0"], t - TONE_PRE[0]), t - TONE_PRE[1], b["pitch"])
+        v = _halves_db(y, sr, t + TONE_POST[0], min(b["t1"], t + TONE_POST[1]), b["pitch"])
+        if u is None or v is None:
+            continue
+        (u, n), (v, m) = u, v
+        best = [0.0, 0.0]
+        for step in (2, 1) if min(n, m) >= 4 else (2,):         # two periods of the octave under it, too
+            s = [_odd_stand(L, step) for L in (u, v)]
+            if None not in s and abs(s[0] - s[1]) > best[0] - best[1]:
+                best = [max(s), min(s)]
+        out[k] = [round(x, 2) for x in best]
+    return out
+
+
 def stem_feats(stems: dict, mix_path) -> dict:
     import librosa
     hop = int(SR * HOP_S)

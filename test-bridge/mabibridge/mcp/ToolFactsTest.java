@@ -60,7 +60,7 @@ public class ToolFactsTest {
 		facts("project_set_time_signatures", "통째로", "1마디", "절대 틱 그대로", "분자", "분모", "앞 항목과 같은 박자", "BAD_ARGUMENT");
 		facts("project_set_tempos", "통째로", "틱 0", "bpm(32~255)", "글자 수", "rank_over", "OVER_LIMIT");
 		facts("track_add", "최대 24개", "1부터");
-		facts("track_set", "준 값만");
+		facts("track_set", "준 값만", "시그니처", "FINALIZED", "OVER_LIMIT");
 		facts("track_delete", "스냅샷", "당겨지고", "restore");
 		facts("track_import_mml", "스냅샷", "MML@", "템포", "BAD_ARGUMENT", "TOO_MANY_TRACKS", "FINALIZED", "OVER_LIMIT");
 		facts("restore", "변경은 사라진다", "song_rule", "compare 매핑");

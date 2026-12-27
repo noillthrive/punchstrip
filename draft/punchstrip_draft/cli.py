@@ -118,7 +118,7 @@ def _writable_dir(d: Path) -> Path:
     p = d
     while not p.exists():
         if p.parent == p:                       # a drive or root that does not exist is its own parent
-            raise SetupError(f"--out 폴더에 쓸 수 없습니다: {shown} (드라이브 {p}가 없습니다)")
+            raise SetupError(f"--out 폴더에 쓸 수 없습니다: {shown} (드라이브가 없습니다: {p})")
         made.append(p)
         p = p.parent
     try:
@@ -146,8 +146,9 @@ def run_cmd(argv, debug: bool = False) -> int:
     ap.add_argument("--out", required=True, help="output folder (roles.mid, draft_report.json/.md, excerpts/)")
     ap.add_argument("--url", help="(optional, off by default) fetch audio with a yt-dlp YOU installed")
     ap.add_argument("--yt-dlp", dest="yt_dlp", help="path of your yt-dlp executable (or env YT_DLP, or PATH)")
-    ap.add_argument("--manifest", help="corrections manifest (JSON). Bar numbers: tempo_fold and bar1_shift_beats on "
-                                       "the automatic grid; meter changes, note edits and reviewed on the corrected grid "
+    ap.add_argument("--manifest", help="corrections manifest (JSON). Bar numbers: tempo_fold and meter_holds on "
+                                       "the automatic grid (without one, on the grid of meter, tempo_bpm and a tempo_fold "
+                                       "without bars alone); meter changes, note edits and reviewed on the corrected grid "
                                        "(see AGENTS.md and manifest.py)")
     ap.add_argument("--cpu", action="store_true", help="never use the GPU")
     ap.add_argument("--shifts", type=int, choices=(1, 2, 3, 4, 5),
@@ -166,7 +167,7 @@ def run_cmd(argv, debug: bool = False) -> int:
                     help="experimental: let the two-pitch salience test flag harmony bars too and write the lead_alt_experimental "
                          "track (measured: it did not find harmony bars on the duet benchmark)")
     ap.add_argument("--bass-merge", choices=("split", "merge", "none"), default="split",
-                    help="same-pitch repeats: split (default: keep repeats with an onset between), merge (mabi-ear), none")
+                    help="same-pitch repeats: split (default: keep those struck again and octave leaps read as one pitch), merge (mabi-ear), none")
     ap.add_argument("--drums-normalise", action="store_true",
                     help="also write drums_norm: each bar replaced by the song's most common bar pattern it is close to")
     ap.add_argument("--drums-ghosts", action="store_true",
@@ -186,7 +187,7 @@ def run_cmd(argv, debug: bool = False) -> int:
     ap.add_argument("--no-try", metavar="NAMES", action="append", default=[],
                     help="switch detectors off, applied after --try (repeatable, comma list or all). All six are on by "
                          "default: hats (open hats heard as closed), crash (crashes the default misses), bass (low "
-                         "re-struck bass notes left out), bass-octave (low bass notes an octave high), lead-low (lead "
+                         "re-struck bass notes left out), bass-octave (low bass notes an octave too high or too low), lead-low (lead "
                          "notes far below the song, usually speech or breath, are dropped), lead-alternatives (one more "
                          "GAME run; the report lists where another reading of the sung line exists, nothing is "
                          "changed). hats and crash "

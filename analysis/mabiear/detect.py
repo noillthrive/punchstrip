@@ -90,13 +90,28 @@ percentile):
   transcriptions; but a true high note that dies away gives the same
   evidence. The test windows (6-128 ms after the onset,
   60 ms later for ``lean_late``) end at the note's end: a note shorter than 66 ms gets no test (a window running into
-  the next note would read that note; pYIN's shortest note, 69.7 ms, is tested). Also the spectral octave
+  the next note would read that note; pYIN's shortest note, 69.7 ms, is tested).
+  The note's body (up to 400 ms, to the note's end) is read for both octaves (``_octave_body``). A note at some pitch
+  has its third partial; where the third partial lies more than 8 dB under both the second and the fourth, that pitch
+  is refuted: only the even partials sound, which are the partials of the note an octave higher. A note at or below
+  MIDI 47 whose written pitch is refuted moves an octave up in any bar (``higher``), unless its fifth partial is there
+  (over the weaker of the fourth and the sixth: a true note that lacks its third partial alone) or its first partial is
+  stronger than its second (that note sounds where it is written; up to 3 dB the first may be another sound's, and the
+  note moves when its sixth partial, the upper octave's third, stands 8 dB over the fifth and the seventh). An octave-high
+  pure sine has no partial that says so, and stays as written. A note whose lower octave is refuted is never lowered,
+  leans nowhere and is not listed; the missing third partial refutes the lower octave only when the written pitch's own
+  third is there. In a poorly voiced bar a note at MIDI 35-47 is lowered like a
+  ``lower`` one when its first partial is more than 12 dB over its second, its lower octave is not refuted and that
+  octave's third partial is a peak of its own, 6 dB over the places between the partials beside it (``low_body``): the
+  low note's own first partial is nearly gone in the stem, its second is read as the pitch and its third is there. In
+  a well voiced bar a true high note can read the same, so nothing is lowered there. Also the spectral octave
   check reads interpolated band power when no FFT bin falls within +-0.6 semitone of the band centre (B0 and other
   notes below about 39 Hz at 22050 / 8192: the band is empty there and would give -120 dB).
 """
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 DRUM_DETECTORS = ("hats", "crash")
 BASS_DETECTORS = ("bass", "bass-octave")
@@ -146,6 +161,21 @@ THIRD_PARTIAL_DB = -24.0   # ... and its 2nd or 4th partial (2/3 or 4/3 of the w
                            # far under the written pitch (measured on 15 such notes: -1.9 to -16.4 dB; a true high note
                            # with only a tone a twelfth under it: -39 dB or less)
 THIRD_SEMITONES = 19       # three times the period = an octave and a fifth down
+BODY_SEC = 0.400           # bass-octave: the partials are read from 6 ms after the onset to the note's end, at most this
+BODY_PERIODS = 3           # ... over at least this many periods of the octave tested (fewer do not part its partials)
+REFUTED_DB = 8.0           # ... an octave is refuted when its third partial is more than this under both its second and
+                           # its fourth
+FIFTH_DB = 0.0             # ... and the note moves up only when its fifth partial, too, is this or less over the weaker of
+                           # its fourth and its sixth (a string plucked at a third of its length has no third partial)
+FIRST_OVER_DB = 3.0        # ... and only when its first partial is not the stronger one; up to this over its second (twice
+                           # the power) it may be another sound's, and the sixth partial has to stand clear as well
+LOST_FIRST_DB = 12.0       # ... the written pitch's first partial more than this over its second: it may be the second partial
+                           # of a note an octave lower
+STANDS_DB = 6.0            # ... which it is only when that low note's third partial stands this much over the places
+                           # between its partials on either side (noise and the skirt of the written pitch do not)
+OWN_THIRD_DB = 8.0         # ... the lower octave is refuted by its missing third partial only when the written pitch's own third
+                           # stands this much over the places halfway to its neighbours: a sound of so few partials that
+                           # this one is missing too says nothing about either octave
 
 
 class DetectorError(ValueError):
@@ -204,10 +234,18 @@ def drum_features(path) -> dict:
     """{"stereo": "stereo"|"narrow"|"mono", "width_db", "x": frames x [H, S, M] in dB re each band's 99.5th
     percentile} (x only for a usable stereo stem). H = mono 6-16 kHz, S = stereo difference 6-16 kHz, M = mono
     950-6000 Hz."""
-    import numpy as np
-    import soundfile as sf
+    from . import io
 
-    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    names = "stereo", "width_db", "x"
+    return dict(zip(names, io.kept([Path(path)], ("drum features",), lambda: tuple(map(_drum_features(path).get, names)))))
+
+
+def _drum_features(path) -> dict:
+    import numpy as np
+
+    from . import io
+
+    data, sr = io.read_audio(path, treat=io.FRAMES)
     if data.shape[1] < 2:
         return {"stereo": "mono", "width_db": None, "x": None}
     data = data[:, :2]
@@ -422,6 +460,14 @@ def sign(changed: int, total: int) -> bool:
 
 # ---------------------------------------------------------------- bass
 
+def low_rate(y):
+    """A mono signal at 22050 Hz -> B_SR (4410 Hz), for the period tests of the bass."""
+    import numpy as np
+    from scipy import signal as sig
+
+    return sig.resample_poly(np.asarray(y, np.float64), 1, 22050 // B_SR)
+
+
 def bass_signal(path) -> dict:
     """The mono bass stem at 4410 Hz and its smoothed band levels E (frames x 4: 30-160, 160-500, 500-1500,
     40-1100 Hz; dB re each band's 99th percentile, 5 ms frames)."""
@@ -432,7 +478,7 @@ def bass_signal(path) -> dict:
     from . import io
 
     y, sr = io.load_mono(path, sr=22050)
-    y = sig.resample_poly(y.astype(np.float64), 1, 5)            # 22050 -> 4410 Hz
+    y = low_rate(y)
     E = []
     for lo, hi in ((30, 160), (160, 500), (500, 1500), (40, 1100)):
         u = sig.sosfilt(sig.butter(3, [lo, hi], fs=B_SR, btype="band", output="sos"), y)
@@ -463,6 +509,32 @@ def _period_pitch(v):
     if lag <= 0:
         return 0.0, 0.0
     return float(69 + 12 * np.log2(B_SR / lag / 440)), float(ac[best])
+
+
+def partial_stand(y, t0, t1, p) -> float:
+    """y: 4410 Hz, p: a pitch (float MIDI) -> how far (dB) its second or its third partial stands between t0 and t1 (at most
+    BODY_SEC) over the places halfway to the partials beside it, the better of the two. A partial is a peak within half
+    a semitone of its place: a rise towards a sound beside it is none (-99). What a string or a synthesizer holds has
+    one; the falling tone of a drum is a single wave, or has overtones at other places."""
+    import numpy as np
+
+    f = 440 * 2 ** ((p - 69) / 12)
+    v = y[max(0, int(round(t0 * B_SR))):int(round(min(t1, t0 + BODY_SEC) * B_SR))]
+    if len(v) < 2 / f * B_SR:
+        return -99.0
+    P = np.abs(np.fft.rfft((v - v.mean()) * np.hanning(len(v)), 16384)) ** 2 + 1e-20
+    fb = np.fft.rfftfreq(16384, 1 / B_SR)
+
+    def at(k):
+        i, j = np.searchsorted(fb, [k * f * 2 ** (-.5 / 12), k * f * 2 ** (.5 / 12)])
+        m = i + int(np.argmax(P[i:j + 1]))
+        return 10 * float(np.log10(P[m])), i < m < j
+    out = -99.0
+    for k in (2, 3):
+        level, peak = at(k)
+        if peak:
+            out = max(out, level - max(at(k - .5)[0], at(k + .5)[0]))
+    return out
 
 
 def attack_cells(bs: dict, cells) -> list[dict]:
@@ -522,6 +594,12 @@ def octave_tests(bs: dict, notes) -> list[dict]:
     local maximum), twice the period > 0.7 and clearer than the written period by more than LEAN_MARGIN. On a true
     high note both read the same, so it never leans. Such a note follows a lowered neighbour (``follow_lowered``).
     ``lower``, ``ac1`` and ``ac2`` use the integer lags.
+    ``higher`` / ``low_body`` (only with t1, any pitch up to OCTAVE_PITCHES[1] / the pitches of ``lower``): what the
+    partials over the note's body say (``_octave_body``; ``third_db``, ``third_low_db`` and ``first_db`` are its
+    measures, ``body_end`` where it ended). ``higher`` = the written pitch is refuted and the partials of the octave
+    above it stand; the consumer raises it in any bar. ``low_body`` = the lower octave's third partial is there and the written pitch
+    reads as its second; the consumer treats it as ``lower``. A note that is ``higher`` or whose lower octave is refuted
+    (``low_refuted``) is never ``lower``, ``lean``, ``lean_late`` or ``both``.
     ``lean_late`` (only for a note that is neither ``lower`` nor ``lean`` and whose end t1 is given): the same lean
     test on the window LATE_LEAN_SEC later, when that whole window (to t0 + LATE_LEAN_SEC + 128 ms) still lies inside
     the note. The window at the onset can be taken by the attack, which repeats at the written period although the
@@ -550,8 +628,13 @@ def octave_tests(bs: dict, notes) -> list[dict]:
         t0, p = x[0], x[1]
         t1 = float(x[2]) if len(x) > 2 and x[2] is not None else None
         t0 = float(t0)
-        row = {"t0": round(t0, 4), "pitch": int(p), "lower": False, "lean": False, "lean_late": False}
-        if not OCTAVE_PITCHES[0] <= p <= OCTAVE_PITCHES[1] or p - 12 < 23:
+        row = {"t0": round(t0, 4), "pitch": int(p), "lower": False, "lean": False, "lean_late": False,
+               "higher": False, "low_body": False}
+        lowest = OCTAVE_PITCHES[0] <= p <= OCTAVE_PITCHES[1] and p - 12 >= 23
+        body = _octave_body(y, t0, t1, p, lowest) if t1 is not None and p <= OCTAVE_PITCHES[1] else {}
+        row.update(body)
+        high = row["higher"] or row.get("low_refuted", False)          # the lower octave is out of question
+        if not lowest:
             out.append(row)
             continue
         # the window never runs past the note: 6-128 ms after the onset, cut at the note's end when it is given (a
@@ -569,10 +652,10 @@ def octave_tests(bs: dict, notes) -> list[dict]:
             return float(2 * v[k:] @ v[:-k] / (v[k:] @ v[k:] + v[:-k] @ v[:-k] + 1e-12))
 
         (a, a_top), (b, b_top) = refined_peak(sim, lag), refined_peak(sim, 2 * lag)
-        lower = bool(b > .7 and b - a > OCTAVE_MARGIN)
-        lean = bool(not lower and b_top > .7 and b_top - a_top > LEAN_MARGIN)
+        lower = bool(not high and b > .7 and b - a > OCTAVE_MARGIN)
+        lean = bool(not high and not lower and b_top > .7 and b_top - a_top > LEAN_MARGIN)
         row.update(ac1=round(a, 3), ac2=round(b, 3), lower=lower, lean=lean, lean_late=False, third=False,
-                   both=bool(a > b > .7))
+                   both=bool(not high and a > b > .7))
         if not lower and p - THIRD_SEMITONES >= 23:
             c_top = refined_peak(sim, 3 * lag)[1]
             row["ac3"] = round(c_top, 3)
@@ -581,13 +664,61 @@ def octave_tests(bs: dict, notes) -> list[dict]:
                 low_db, fifth_db = _low_partials_db(v, B_SR / lag)
                 row.update(ac15=round(h_top, 3), low_partials_db=round(low_db, 1), fifth_partial_db=round(fifth_db, 1))
                 if c_top - h_top > THIRD_MARGIN and fifth_db >= THIRD_FIFTH_DB and low_db >= THIRD_PARTIAL_DB:
-                    row.update(third=True, lean=False, both=False)       # the clearest period is three times: not an octave
+                    # the clearest period is three times: not an octave
+                    row.update(third=True, lean=False, both=False, higher=False, low_body=False)
                     out.append(row)
                     continue
-        if not lower and not lean and t1 is not None and t1 - t0 >= LATE_LEAN_SEC + OCTAVE_WINDOW_SEC[1]:
+        if not (high or lower or lean) and t1 is not None and t1 - t0 >= LATE_LEAN_SEC + OCTAVE_WINDOW_SEC[1]:
             row["lean_late"] = _leans(y, t0 + LATE_LEAN_SEC, lag)
             row["late_end"] = round(t0 + LATE_LEAN_SEC + OCTAVE_WINDOW_SEC[1], 4)
         out.append(row)
+    return out
+
+
+def _octave_body(y, t0, t1, p, lowest) -> dict:
+    """The partials of a note written at p over its body, 6 ms after t0 to t1 (at most BODY_SEC) -> {"body_end", "third_db",
+    "fifth_db", "first_db", "higher"} and, when `lowest` (the note may be lowered) and the body holds BODY_PERIODS of
+    the lower octave, "third_low_db", "stands_db", "own_third_db", "low_refuted" and "low_body"; {} for a shorter body
+    than that of the written pitch, or a silent one.
+    third_db: the third partial over the weaker of the second and the fourth (dB); third_low_db: the same for the pitch
+    an octave lower; first_db: the first partial over the second; fifth_db: the fifth over the weaker of the fourth and
+    the sixth; sixth_db: the sixth over the stronger of the fifth and the seventh; stands_db: the lower octave's third
+    partial over the stronger of the places halfway to its second and fourth.
+    higher: the second and the fourth partial, the upper octave's own first two, stand clear over the third, and the first
+    is not the stronger one. Up to FIRST_OVER_DB over the second it may be the wave of another sound an octave lower;
+    then the sixth, the upper octave's third, has to stand clear too. A first partial stronger than that is the note's
+    own, whatever else is missing.
+    low_refuted: the lower octave's third partial is missing (third_low_db) although the written pitch's own third is
+    there (own_third_db, over the stronger of the places halfway to its second and fourth).
+    A partial is the peak within half a semitone (at least 3 Hz) of its place, Hann window."""
+    import numpy as np
+
+    f = 440 * 2 ** ((p - 69) / 12)
+    end = min(t1 - t0, BODY_SEC)
+    v = y[max(0, int(round((t0 + OCTAVE_WINDOW_SEC[0]) * B_SR))):max(0, int(round((t0 + end) * B_SR)))]
+    if len(v) < max(OCTAVE_MIN_SEC, BODY_PERIODS / f) * B_SR or float(np.mean(v * v)) < 1e-6:
+        return {}
+    P = np.abs(np.fft.rfft((v - v.mean()) * np.hanning(len(v)), 16384)) ** 2
+    fb = np.fft.rfftfreq(16384, 1 / B_SR)
+
+    def db(c):
+        w = max(c * (2 ** (.5 / 12) - 1), 3.0)
+        return float(10 * np.log10(P[(fb >= c - w) & (fb <= c + w)].max() + 1e-20))
+
+    def odd(g, k):
+        return db(k * g) - min(db((k - 1) * g), db((k + 1) * g))
+    up, fifth, first = odd(f, 3), odd(f, 5), db(f) - db(2 * f)
+    sixth = db(6 * f) - max(db(5 * f), db(7 * f))
+    out = {"body_end": round(t0 + end, 4), "third_db": round(up, 1), "fifth_db": round(fifth, 1),
+           "first_db": round(first, 1), "sixth_db": round(sixth, 1),
+           "higher": bool(up < -REFUTED_DB and fifth <= FIFTH_DB
+                          and (first <= 0 or first <= FIRST_OVER_DB and sixth >= REFUTED_DB))}
+    if lowest and len(v) >= BODY_PERIODS / (f / 2) * B_SR:
+        low, stands = odd(f / 2, 3), db(1.5 * f) - max(db(1.25 * f), db(1.75 * f))
+        own = db(3 * f) - max(db(2.5 * f), db(3.5 * f))
+        out.update(third_low_db=round(low, 1), stands_db=round(stands, 1), own_third_db=round(own, 1),
+                   low_refuted=bool(low < -REFUTED_DB and own >= OWN_THIRD_DB),
+                   low_body=bool(low >= -REFUTED_DB and stands > STANDS_DB and first > LOST_FIRST_DB))
     return out
 
 

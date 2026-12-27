@@ -31,7 +31,7 @@ def _refused(song, grid, capsys):
 
 # bars, factor, the range the message proposes (None: to leave the entry out)
 @pytest.mark.parametrize("kw,bars,factor,use", [
-    ({}, [1, 1], 0.5, [1, 2]),                                  # bar 1 is only the silence before the first beat
+    ({}, [1, 1], 0.5, None),                                    # bar 1 is only silence; [1, 2] can be built and joins no bars
     ({"bpm": 140, "first": 1.9}, [1, 1], 2, None),               # one bar more fails as well
     ({"bpm": 140, "first": 1.9}, [2, 2], 2, [2, 3]),
     ({"bpm": 100}, [1, 2], 2, [2, 2]),
@@ -50,8 +50,10 @@ def test_a_tempo_fold_that_cannot_be_built_names_its_entry_and_a_range_that_can(
     else:
         assert "이 항목을 빼 주세요" in text
         for near in [[bars[0], bars[1] + 1]] + ([[bars[0] + 1, bars[1]]] if bars[1] > bars[0] else []):
-            with pytest.raises(MF.ManifestError):
-                _build(song, {"tempo_fold": [{"bars": near, "factor": factor}]})
+            try:
+                assert _build(song, {"tempo_fold": [{"bars": near, "factor": factor}]}).idle == [0]        # changes no bar
+            except MF.ManifestError:
+                pass
 
 
 def test_the_entry_at_fault_is_found_among_several(capsys):
@@ -100,8 +102,8 @@ def test_doing_what_the_message_says_gives_a_manifest_that_works(kw, folds, name
 
 
 def test_a_range_with_room_is_still_proposed(capsys):
-    folds = [{"bars": [1, 1], "factor": 0.5}, {"bars": [4, 5], "factor": 1}]
-    assert '"bars": [1, 2]처럼' in _refused(_song(), {"tempo_fold": folds}, capsys)
+    folds = [{"bars": [2, 2], "factor": 2}, {"bars": [5, 6], "factor": 2}]
+    assert '"bars": [2, 3]처럼' in _refused(_song(bpm=140, first=1.9), {"tempo_fold": folds}, capsys)
 
 
 def test_leaving_a_value_out_is_only_advised_when_the_rest_works(capsys):

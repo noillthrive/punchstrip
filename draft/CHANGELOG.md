@@ -5,6 +5,61 @@ For people who change the code. No run needs this file: what the tool does now i
 `punchstrip_draft/drums.py`). "Six songs" are the six recordings with a human transcription that the rules were
 measured on.
 
+## 0.8.1
+
+### Tempo and bars
+
+- A band that speeds up or slows down a little no longer gets an invented 5/8 or 3/4 bar: the tempo segments follow evenly
+  spaced downbeats. The grid changes only where it contradicts a stretch of 8 even bars or more. Following every downbeat
+  would be simpler, but would carry each slip of the tracker into the barlines and hide the real short bars.
+- New manifest entry `grid.meter_holds`: "the meter holds from bar a to bar b". Naming one bar in `meter_changes` could move
+  the odd bar a few bars on. A range whose bars may be miscounted is named in the report (`manifest_hold`) and not refused:
+  the same evidence comes from downbeats that the tracker hears late, the case the entry is made for.
+- A recording whose automatic tempo was refused ("찾은 템포 ... 밖입니다") stayed refused with the manifest the message asked
+  for. The manifest's tempo, meter and whole-song `tempo_fold` now count before the automatic reading is judged, and the
+  message lists values that work, also for a recording whose detected beats run at two rates.
+- Every edit a refusal offers is tried in the whole manifest first: tried alone, a tempo could be refused again beside a
+  `tempo_fold` range that stayed. The price is time: such a refusal can take several seconds.
+- `grid.tempo_bpm` of twice the detected tempo works for fast songs too, where the doubled beats lie closer than the
+  automatic reading takes for music. A `tempo_fold` without `bars` no longer takes minutes.
+- Where the recording has no automatic grid, ranges count their bars on the grid of the entries that say what the beat is,
+  and the report names these (`manifest.base_grid`). It also lists the grid entries of the manifest and tells the given,
+  the measured and the written tempo apart.
+- A `tempo_fold` range that changes no bar no longer changes the MIDI file; the report says that it had no effect. The event
+  of a fold no longer names the bar after its range.
+- A `tempo_fold` over the whole song with factor 1 no longer reports a tempo segment that starts after the recording ends
+  (`segments` in `draft_report.json`; the bars were right).
+
+### Bass
+
+- mabi-ear reads loud, steady notes that its pitch tracker does not call voiced in a second look, so the draft can hold more
+  bass notes than before. A note has to have a partial of its own: the falling tone of a clean kick has none.
+- `bass-octave` also moves low notes read an octave too low up, in any bar: the test reads the note's partials and needs no
+  share of voiced frames. The first partial must not be the stronger one, or a true low note with a missing third partial
+  would be raised.
+- Octave leaps that the tracker read as one pitch are no longer merged into one held note. They are read from the odd
+  partials, not from the level, because a held note also changes its level and its brightness. A smaller difference counts
+  only where other pairs near it show it too; a pair is no evidence for itself.
+- A note that `bass-octave` moved raises no octave warning by itself (`OCTAVE_MOVED_ONLY`): the warning is for what is open.
+- What this is worth on recordings nobody had tuned on, and what it can still get wrong, is in
+  [`docs/accuracy-and-limits.md`](docs/accuracy-and-limits.md).
+
+### Left and right that cancel
+
+- The question is asked only where a band loses more than 12 dB, no longer 6 dB, and gives the share of the role's sound that
+  lies there. On ordinary stereo recordings the old limit named most of the song. The 6 dB findings stay in
+  `draft_report.json`; the new ones are in `roles.<role>.stereo.ask`. The notes in `roles.mid` do not change by this. The
+  excerpts follow the questions: the default maximum stays at four, but the number and positions of cuts can change.
+- `roles.<role>.stereo` tells the bars left open (`unresolved_bars`) and what the role's tool did there (`handled`).
+- A mono recording is not measured: what its stems differ left and right comes from the separation, and 0.8.0 could say that
+  its chords cancel.
+- A recording that cancels as a whole is named under "입력" with what to do, and has `input.mean_loss_db`.
+
+### The run
+
+- A run that found its stems in the cache could stop while torch was imported. Two threads asked Python for its build settings
+  at once, and the second got nothing; they are now read once before the threads start.
+
 ## 0.8.0
 
 The first version that is part of punchstrip, under punchstrip's version number. What each rule does and why it is not

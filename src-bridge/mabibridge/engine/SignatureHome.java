@@ -16,7 +16,7 @@ import java.util.TreeMap;
  * <li>{@code <program>=<pitch>}: home pitch (sounding MIDI, may be fractional) that the mean of the four passage notes
  * should lie closest to. Programs without an entry use the middle of their producible range.</li>
  * <li>{@code velocity_offset.<program>=<n>}: added to the signature velocity of that program after the velocity-scale
- * conversion, the result clamped to 1..15 (drums: the snares; the crash stays 15). No entry = no offset.</li>
+ * conversion, the result clamped to 1..15 (drums: the snares; the crash is always written {@value Finalize#CRASH_LIFT} above the argument). No entry = no offset.</li>
  * </ul>
  */
 public final class SignatureHome {

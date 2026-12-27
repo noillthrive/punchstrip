@@ -13,13 +13,13 @@ their own default: they run a detector only when their `detectors` argument name
 | `hats` | open hats (the long "tss") written as closed: the default decay test stops at the next hat | closed hat -> open hat; drops a weak closed hat on an off-eighth 16th that is only the open hat's ring, but keeps a distinct second attack there (the hat closing, which the game needs to make the open hat short: the stereo high band rises >= 10 dB from its 40-10 ms valley to within 4 dB of the peak of the previous high-band hit (hat, ride or crash), no snare, kick, crash or ride on it); a bar that lost at least 3 hats this way and has no closed or open hat left is named in the report for listening, and nothing is put back | stereo drum stem |
 | `crash` | crashes over a busy kit missed or written as hats / ride | hat or ride -> crash where the stereo 6-16 kHz level stays high for 40-430 ms after the hit, the hit carries a wash of its own (its own cymbal level, the median over 20-150 ms, at most 6 dB under its own 40-430 ms floor, whatever the song's default crashes) and that level is no more than 12 dB under the song's clear crashes (the 75th percentile of the default crashes' own level, never under -4 dB); the velocity follows that level (108 at full strength, 108 x 10^(dB/40) under it, so 54 at the cut-off); when the hit's wash clearly begins later at another hit (a rise of 6 dB or more 60-350 ms after it, to 4 dB or more over the hit's own level before the rise, another hit within 35 ms of the rise), the hit stays and a crash goes on that hit, as strong as the weaker of the wash's 20-150 ms level against the clear crashes and its 40-430 ms floor against theirs (never under -7 dB), so a short wash is a quiet crash, and never louder than a snare or kick written to `roles.mid` on that tick (the quietest of them, for every wash that adds a crash there, in any order; on any other tick it keeps the wash's velocity); one crash per tick: on a crash already there nothing is added and the louder velocity is kept (a crash the default found or promoted is raised to the wash's own velocity, uncapped); ties at one second go to a crash, then a snare or kick, then the rest | stereo drum stem |
 | `bass` | very low re-struck notes left unvoiced by the pitch tracker (gaps, or one long note) | adds one-cell notes at B1 or lower on empty cells, only in bars where the tracker voiced under half the loud frames; the previous note stops there | — |
-| `bass-octave` | low notes (B1-B2) written an octave high | lowers a note an octave when the waveform repeats more clearly at twice the period, in the same poorly tracked bars; a note whose test leans that way without the margin (by more than 0.01, peaks refined between lags) follows a lowered note of the same pitch right next to it (gap <= 0.5 s), and so does a note whose window at the onset was taken by its attack when the same test 60 ms later leans (the whole later window inside the note); the test windows end at the note's next onset (a raw note of the same pitch that pYIN found inside the note's own raw note is the same sound and does not end it) and a note shorter than 66 ms gets no test (pYIN's shortest note, 69.7 ms, is tested); a note that may have been read on the third partial of a note an octave and a fifth lower (the waveform repeats most clearly at three times the period, also against 1.5 times it, and that low note's 5th partial is within 31 dB and its 2nd or 4th within 24 dB of the written one) stays as written and is listed for review (tag `THIRD_HARMONIC_SUSPECT`, its bar and beat in the report); a note left as written right after a lowered note of the same pitch (at most one cell later) whose waveform repeats at both periods is listed the same way (tag `OCTAVE_HIGH_SUSPECT`) and not moved, because a true high note reads the same; also reads the octave check's empty B0 band by interpolation | — |
+| `bass-octave` | low notes (B2 or lower) written an octave off | **up** (tag `OCTAVE_RAISED`), in any bar: a note whose third partial is missing between its second and fourth, unless its fifth or a strong first partial speaks for the written pitch; a tone without upper partials cannot be read and stays. **Down** (tag `OCTAVE_LOWERED`), only notes from B1 to B2 in the same poorly tracked bars: a note whose waveform repeats more clearly at twice the period, or one that reads as the second partial of a low note whose first is nearly gone; a note that only leans that way follows a lowered note of the same pitch right next to it. Never down: a note whose lower octave has no third partial while the written pitch's own third is there. Left as written and listed for review: a note that may have been read on the third partial of a note an octave and a fifth lower (tag `THIRD_HARMONIC_SUSPECT`, its bar and beat in the report), and one right after a lowered note of the same pitch that repeats at both periods (tag `OCTAVE_HIGH_SUSPECT`), because a true high note reads the same. A note shorter than 66 ms gets no test. The measures: the module text of `analysis/mabiear/detect.py`; where a note's test window ends in the draft: `punchstrip_draft/bass.py` | — |
 | `lead-low` | lead notes far below the rest of the song, which GAME sometimes writes where a voice speaks, whispers or breathes | drops a lead note more than 12 semitones under the median pitch of the song's lead when the second tracker's notes of its pitch class (any octave) cover less than 30 % of it; every other note stays as it was; runs before the manifest edits | the GAME lead of a sung track and notes from the second tracker; otherwise it does not run and the report says nothing |
 | `lead-alternatives` | nothing by itself: it lists where the sung line can be read another way | no note. GAME reads the vocal stem once more at a finer cut, and the places where that and the second tracker have something the written lead does not become the last question of the report | the same; otherwise there is no extra run and no list |
 
 - **When to switch one off**: the user hears one of the losses in the README list "켜 두면 나빠질 수 있는 점" (a closed
   hat written as an open hat, a loud ride written as a crash, a short bass note where the bass rests, a correct low
-  note moved down), or prefers the run with `--no-try <name>` after listening to both. Listen before deciding.
+  note moved an octave), or prefers the run with `--no-try <name>` after listening to both. Listen before deciding.
 - **Suggestions**: a `제안:` line in the top summary of `draft_report.md` appears only for a detector that `--no-try`
   switched off and that would change at least 8 hits or notes and 5 % of its class (for `crash`: at least 4 crashes
   and more than the default found). It names the detector and says to run without the `--no-try` that switched it
@@ -27,6 +27,8 @@ their own default: they run a detector only when their `detectors` argument name
   `hats` sign while `hats` cost it 0.007 hat F. The two lead detectors have no suggestion: switched off, the report is
   silent about them.
 - **How**: `--no-try hats` (or another name, or a comma list) switches those off and keeps the rest.
+  `--no-try bass` leaves out only the notes this detector adds on empty cells; the weak notes of mabi-ear's second look
+  ([bass pitch](how-it-works.md)) stay: take a wrong one out with `bass.drop`.
   `--no-try hats,crash,bass-octave,lead-low,lead-alternatives` leaves only `bass` on. `--no-try all` turns
   everything off, even with `--try all`. In Python, `Options().try_detectors` is the final selection (default
   `detectors.DEFAULT_ON`, all six). Pass `Options(try_detectors=())` to turn everything off.
@@ -85,11 +87,11 @@ their own default: they run a detector only when their `detectors` argument name
   once and names the switch (`- 켠 검출기 (처음부터 켜짐, 끄려면 --no-try 이름): hats: ...; crash: ...; bass: 더한 음 N개; bass-octave: ...`).
 - **Detector fields in `draft_report.json`**: `try` gives `default_on`, the final selection `on`, `lines_ko` and
   `suggestions_ko`. Each drum and bass detector has `ran` and `sign`; its `would_*` counts describe candidate changes even
-  when it is off, while `lowered`, `followed_late`, `listed_19` and `listed_12` are 0 then.
+  when it is off, while `lowered`, `raised`, `followed_late`, `listed_19` and `listed_12` are 0 then.
   - `roles.drums.detectors`: `hats` has `changed`, `emptied_bars` and `would_change`; `crash` has `changed` and
     `would_add`. Under `changed`, `late_wash->crash` counts the crashes added where a later wash begins and
     `late_wash_on_crash` the later washes on a crash already there (no second hit, not in `would_add`).
-  - `roles.bass.detectors`: `bass` has `added` and `would_add`; `bass-octave` has `lowered`, `would_lower`,
+  - `roles.bass.detectors`: `bass` has `added` and `would_add`; `bass-octave` has `lowered`, `would_lower`, `raised`, `would_raise`,
     `followed_late` / `would_follow_late` (of those, the notes that followed through the later test window), `listed_19` /
     `would_list_19` with `listed_19_at` (`pos`, `bar`, `beat`, `sec`, `pitch`, `if_lower`: the pitch 19 semitones lower) for the
     possible third-partial readings, and `listed_12` / `would_list_12` with `listed_12_at` (`if_lower`: an octave lower)
@@ -97,7 +99,7 @@ their own default: they run a detector only when their `detectors` argument name
   - In mabi-ear's results a drum hit's `would` has `crash_db` (the level of its wash against the song's clear crashes) and,
     when the wash begins at a later hit, `crash_at`, the second of that hit (the draft takes the hit within 1 ms, else the
     nearest within 35 ms). The octave rows of the `bass_detect` stage have `lean` and, from the test 60 ms later,
-    `lean_late`; a note reads the row with its own onset and pitch.
+    `lean_late`, and from the partials `higher` (up), `low_body` (down) and `low_refuted` (never down); a note reads the row with its own onset and pitch.
 - **Where the hat slot comes from**: mabi-ear reads "on / off the eighth" on its single-tempo grid, which drifts where
   the recording's tempo moves (on a 200 BPM rock song it put most on-beat hats off the eighths). Each hit carries
   the verdict for both slots and the draft picks by its own bars.
@@ -112,7 +114,9 @@ kick, snare and lead never change):
 | `bass` | bass F +0.12, +0.12, +0.06 on three songs (exact pitch, or pitch class where the truth has no octave) | bass F -0.009 |
 | `bass-octave` | exact-pitch bass F +0.12 and +0.04 on two songs | exact bass F -0.003 |
 
-No detector cost any development song more than 0.02 F on any role.
+No detector cost any development song more than 0.02 F on any role. The bass figures on this page were measured
+without upward corrections and without mabi-ear's second look; what these change is in
+[Measured accuracy](accuracy-and-limits.md#measured-accuracy).
 
 The lead detectors were measured on seven songs with a human MIDI, all seven also used to choose the rules:
 

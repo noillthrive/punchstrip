@@ -26,6 +26,8 @@ tempo_ratio_range=None: 아래 1)~5) 예전 자유 DTW(드럼 없는 성긴 렌�
 8) 내보내는 마디·박 표는 한 지도 안에서 언제나 순서대로다. 경로가 여러 박을 한 시각에 몰아 놓은 곳(collapsed_spans)은
    앞뒤의 제대로 벌어진 박 사이를 곧게 나눠 메우고 beat_repairs 에 몇 개인지·어디인지 적는다. segments 의 경계에서만
    원곡 시각이 건너뛰거나 되돌아간다.
+9) 경로는 음악이 있는 마디만 따라간다(music_span). 앞의 시그니처와 끝의 쉼은 not_placed, 끝에서 작아졌지만 아직 들리는
+   마디(sounding_end)는 지도를 이어 놓고 extrapolated 에 적는다.
 """
 from __future__ import annotations
 
@@ -40,6 +42,8 @@ import numpy as np
 from . import io
 from .chroma import Chroma, HOP, for_file
 from .io import EarError, r
+from .stems import outside_block
+from .stereo import ranges
 
 log = logging.getLogger("mabiear.align")
 
@@ -53,6 +57,25 @@ AUTO_MEDIAN_BEATS = 0.5  # auto: 경계 편차 중앙값 기준(박)
 AUTO_MAX_BEATS = 1.0     # auto: 경계 편차 최대 기준(박, 1마디 이동 중앙값 뒤)
 EDGE_SEC = 1.0           # auto 편차 통계에서 뺄 경로 양 끝 폭(CQT 가장자리 효과, SMOOTH_SEC 와 같은 폭)
 AUTO_SUSTAIN_MEASURES = 2  # auto: 넘는 경계가 이 마디 수(x 마디당 박 수 경계) 이상 이어지면 '튐'이 아님
+LOCAL_SLOPE_SEC = 8.0    # past an end of the music the map goes on with the pace of this much of the path beside it
+QUIET_BAR_DB = 30.0      # a bar this far under the middle bar of the render holds no music (what is left there is ringing)
+LEAD_IN_COST = 0.3       # the notes of a lead-in figure match the recording worse than this on the path, each counted once ...
+LEAD_IN_TIMES = 1.5      # ... and worse than the middle bar by this factor
+LEAD_IN_GAP_DB = 12.0    # its last quarter is this much quieter than its loudest one
+LEAD_IN_BARS = 8         # "the other bars" are the first ones of the music, so that the length of the song decides nothing
+LEAD_IN_MOVED_SEC = 0.04  # a path without the lead-in that moves one of these bars further than this has to be clearly the better one
+FIGURE_UNITS = (0, 1, 2, 3, 8)   # the figure of score_finalize: three short notes and a long one, in units of its short note
+FIGURE_TOL_SEC = 0.035   # an onset this near to a note of the figure is that note
+FIGURE_WEAK = 0.1        # each of its notes begins at least this strongly (share of the strongest)
+FIGURE_STRAY = 0.25      # an onset between them of this strength is another note: the bar holds something else
+FIGURE_HELD_DB = 27.0    # the long note is held: this far under its attack at most, in the middle of its length
+FIGURE_LATE_SEC = 0.09   # an instrument sounds up to this long after the written time, each by its own delay
+FIGURE_WINDOW, FIGURE_BANDS = 1024, 64   # samples of a window and mel bands of the curve its onsets are read from
+TAIL_FLOOR_DBFS = -60.0  # after the music the render still sounds where two blocks in a row reach this ...
+TAIL_UNDER_DB = 45.0     # ... and this far under its loudest second
+TAIL_BLOCK_SEC = 0.1
+FIGURE_FLOOR_DB = 40.0   # onsets are measured above this level under the loudest: from digital silence the first one would dwarf the rest
+LEVEL_FRAME_SEC = 0.1    # a level frame (chroma.compute) reaches less than this far ahead
 AUTO_P90_BEATS = 0.4       # auto: 경계 편차의 90번째 백분위가 이 박 수를 넘으면 편차가 퍼진 것(템포가 바뀜)으로 봄
 
 
@@ -343,8 +366,13 @@ def render_beat_sec(meta: dict) -> tuple[float, str]:
     return 0.5, "기본값 0.5초(메타에 박·템포 없음)"
 
 
+def on_record(a: float, b: float, t: np.ndarray, recorded: tuple[float, float]) -> np.ndarray:
+    """Which of the render seconds t the line a + b t places inside the recording."""
+    return (a + b * t >= recorded[0] - 0.001) & (a + b * t <= recorded[1] + 0.001)
+
+
 def path_deviation_decision(meta: dict, path_map, a: float, b: float, ux: np.ndarray, median_beats: float,
-                            max_beats: float) -> dict:
+                            max_beats: float, recorded: tuple[float, float] | None = None) -> dict:
     """마디·박 경계마다 경로(path_map)와 직선 a + b t 의 편차를 재 직선/경로 중 하나를 고른다.
 
     - 경계 = 메타 마디의 박 시각과 마지막 마디 끝(렌더 초, 같은 시각은 하나로).
@@ -354,12 +382,15 @@ def path_deviation_decision(meta: dict, path_map, a: float, b: float, ux: np.nda
       (DTW 경로의 한두 박짜리 튐은 누르고, 원곡 템포가 실제로 바뀌어 여러 박 이어지는 편차는 남긴다).
       max_raw = 다듬기 전 |최대|(참고값).
     - 박 길이(beat_sec) = 렌더 박 길이 x 템포 비율(원곡 초).
+    - recorded = 녹음에 있는 원곡 시각 (처음, 끝). 직선이 그 밖에 놓는 경계는 세지 않는다.
     """
     from scipy.ndimage import median_filter
 
     ms = meta["measures"]
     t = sorted({round(float(x), 6) for m in ms for x in m["beats"]} | {round(float(ms[-1]["end_sec"]), 6)})
     t = np.asarray(t, dtype=float)
+    if recorded is not None and (k := on_record(a, b, t, recorded)).sum() >= 3:
+        t = t[k]
     dev = np.asarray(path_map(t), dtype=float) - (a + b * t)
     inner = (t >= ux[0] + EDGE_SEC) & (t <= ux[-1] - EDGE_SEC)
     use = inner if inner.sum() >= 3 else np.ones_like(inner)
@@ -441,6 +472,323 @@ def path_deviation_decision(meta: dict, path_map, a: float, b: float, ux: np.nda
                  f"{AUTO_P90_BEATS:g}박을 넘을 때만 경로. 경로 양 끝 {EDGE_SEC:g}초 안 경계는 뺌. "
                  "auto에서 경로를 골랐어도 정렬 신뢰도가 낮음이면 직선(path_refused)"),
     }
+
+
+def figure_unit(meta: dict) -> int:
+    """Ticks of a short note of the figure score_finalize puts in front of a score: it follows the first tempo."""
+    from .scorenotes import tempo_events
+
+    bpm = next((v for _, v in tempo_events(meta)), 120.0)
+    return 12 if bpm < 85 else 24 if bpm < 170 else 48
+
+
+def declared_lead_in(meta: dict) -> int | None:
+    """How many bars at the start of the render its meta names as the signature's (lead_in_measures of render_wav): 0 when it
+    names none there, None when it does not say, as one of an older version or of another program. These bars are not placed,
+    but for a render that has no others and for bars in a segment the caller named (lead_in_placed). A silent bar at the start
+    that is not named falls out by a rule of its own (music_span)."""
+    said = meta.get("lead_in_measures")
+    if not isinstance(said, list) or any(not isinstance(x, int) or isinstance(x, bool) for x in said):
+        return None
+    ms = meta["measures"]
+    return next((i for i, m in enumerate(ms) if m["measure"] not in said), len(ms))
+
+
+def lead_in_bars(meta: dict) -> int:
+    """How many bars score_finalize puts in front of this score, if it ran: whole bars for its figure and a quarter of rest.
+    0 when the render does not begin with bar 1 or has no ticks."""
+    ms = meta["measures"]
+    if ms[0]["measure"] != 1 or any(not isinstance(m.get("tick"), int) for m in ms):
+        return 0
+    need = FIGURE_UNITS[-1] * figure_unit(meta) + 96
+    return next((i for i, m in enumerate(ms) if m["tick"] - ms[0]["tick"] >= need), 0)
+
+
+def figure_times(meta: dict, n: int) -> np.ndarray:
+    """Render seconds of the four onsets of the figure and of its end, for a lead-in of n bars."""
+    a, b = meta["measures"][0], meta["measures"][n]
+    return a["start_sec"] + np.array(FIGURE_UNITS) * figure_unit(meta) * (b["start_sec"] - a["start_sec"]) / (b["tick"] - a["tick"])
+
+
+def figure_onsets(render_wav: Path, start: float, end: float, unit: float) -> tuple[np.ndarray, np.ndarray]:
+    """(seconds after start, strength with the strongest = 1) of the note onsets in [start, end) of the render. The curve is
+    fine enough for notes a unit apart, and no window reaches past the end, where the music begins. A place where the sound
+    stops is no onset, however sharp the cut."""
+    import librosa
+
+    from .downbeat import HOP_FULL, pick_peaks
+
+    y, sr = io.load_mono(render_wav, offset=start, duration=end - start)
+    size, lag, lead = FIGURE_WINDOW, 4, sr // 4                              # the silence in front gives a note at the very start its onset
+    if y.size < size or not np.any(y):
+        return np.zeros(0), np.zeros(0)
+    mel = librosa.feature.melspectrogram(y=np.concatenate([np.zeros(lead, dtype=np.float32), y]), sr=sr, n_fft=size,
+                                         hop_length=HOP_FULL, n_mels=FIGURE_BANDS, center=False)
+    env = librosa.onset.onset_strength(S=librosa.power_to_db(mel, ref=np.max, top_db=FIGURE_FLOOR_DB), sr=sr,
+                                       hop_length=HOP_FULL, lag=lag, center=False)
+    t, s = pick_peaks(env / max(float(env.max()), 1e-9), sr, HOP_FULL, min(50.0, 500.0 * unit))
+    t = t + (0.5 * size - 0.5 * lag * HOP_FULL - lead) / sr
+
+    def power(x, z):
+        part = y[max(0, int(x * sr)):max(0, int(z * sr))]
+        return float(np.mean(part ** 2)) if part.size else 0.0
+
+    note = np.array([power(x + 0.015, x + 0.065) > 10 ** (-LEAD_IN_GAP_DB / 10) * power(x - 0.065, x - 0.015) for x in t], dtype=bool)
+    return t[note], s[note]
+
+
+def not_the_figure(render_wav: Path, meta: dict, n: int) -> str | None:
+    """None when the first n bars of the render hold the rhythm of the figure and nothing else, else what is against it (for
+    the reply). Heard in the render itself: an onset at each of its four notes, all by the same delay, and no other of some
+    strength up to the music: none as strong as the weakest of the four, which the wavering of a held note may be. An onset
+    where the long note ends is one more note like any other. The fourth note is held: measured against its own attack, for a
+    quiet mix is quiet throughout, and a short note may ring."""
+    at = figure_times(meta, n) - meta["measures"][0]["start_sec"]
+    unit = float(at[1])
+    if unit <= 2 * FIGURE_TOL_SEC:
+        return "음 사이가 너무 짧아 시그니처의 네 음을 가려 들을 수 없다"
+    start = meta["measures"][0]["start_sec"]
+    t, s = figure_onsets(render_wav, start, meta["measures"][n]["start_sec"], unit)
+    best = (0, 0.0, [0.0] * 4, 0.0, 0.0)
+    for late in np.arange(-0.01, FIGURE_LATE_SEC + 1e-6, 0.005):
+        off = t[:, None] - late - at[None, :4]
+        near = np.abs(off) <= FIGURE_TOL_SEC
+        note = [float(s[near[:, k]].max(initial=0.0)) for k in range(4)]
+        # an instrument that speaks later than the others repeats a note of theirs a little behind it
+        echo = near | ((off > 0) & (off <= min(FIGURE_LATE_SEC, unit - FIGURE_TOL_SEC)))
+        got = (sum(x > 0 for x in note), sum(note), note, float(s[~echo.any(axis=1)].max(initial=0.0)), float(late))
+        best = max(best, got, key=lambda g: g[:2])
+    note, other, late = best[2:]
+    heard = sum(x > FIGURE_WEAK * max(note) for x in note)
+    if heard < 4:
+        return f"시그니처의 네 음 가운데 {heard}개만 들린다"
+    if other >= min(FIGURE_STRAY * max(note), *note):
+        return "시그니처에 없는 음이 더 들린다"
+    y, sr = io.load_mono(render_wav, offset=start, duration=meta["measures"][n]["start_sec"] - start)
+    power = lambda x, z: float(np.mean(y[max(0, int(x * sr)):int(z * sr)].astype(float) ** 2))  # noqa: E731
+    attack = max(power(at[3] + late + x, at[3] + late + x + 0.04) for x in np.arange(0.0, 0.1, 0.01))
+    held = power(at[3] + 2.5 * unit, at[3] + 3.5 * unit)
+    return None if held > 0 and held >= attack * 10 ** (-FIGURE_HELD_DB / 10) else "넷째 음이 시그니처처럼 길게 이어지지 않는다"
+
+
+def is_figure(render_wav: Path, meta: dict, n: int) -> bool:
+    """Whether the first n bars of the render hold the figure of score_finalize (not_the_figure)."""
+    return not_the_figure(render_wav, meta, n) is None
+
+
+def music_span(cr: Chroma, meta: dict, skip: int = 0) -> tuple[float, float, int, int] | None:
+    """The part of the render that holds music: (from sec, to sec, first bar, last bar as indices). None when it is all of it.
+
+    Bars at both ends without music are left out, ``skip`` bars at the start whatever they hold, and in the first and last
+    bar with music a silence of a beat or more: a path has nothing to follow there and is pulled aside."""
+    from .chroma import SILENT_SHARE, seg_index
+
+    ms = meta["measures"]
+    beat = render_beat_sec(meta)[0]
+    at = [seg_index(cr.times, m["start_sec"], m["end_sec"]) for m in ms]
+    power = np.array([float(np.mean(cr.rms[i] ** 2)) if np.size(cr.rms[i]) else 0.0 for i in at])
+    if not (power > 0).any():
+        return None
+    floor = float(np.median(power[power > 0])) * 10 ** (-QUIET_BAR_DB / 10)
+    full = [k for k, i in enumerate(at) if k >= skip and power[k] >= floor and np.mean(cr.silent[i]) < SILENT_SHARE]
+    if not full:
+        return None
+    i, j = full[0], full[-1]
+    t = cr.times[(~cr.silent) & (cr.times >= ms[i]["start_sec"]) & (cr.times <= ms[j]["end_sec"])]
+    lead, rest = t[0] - ms[i]["start_sec"] >= beat, ms[j]["end_sec"] - t[-1] >= beat
+    if not (i or j < len(ms) - 1 or lead or rest):
+        return None
+    t0 = float(t[0]) if lead else ms[i]["start_sec"] if i else -math.inf
+    return t0, float(t[-1]) if rest else ms[j]["end_sec"] if j < len(ms) - 1 else math.inf, i, j
+
+
+def sounding_end(render_wav: Path, meta: dict, j: int) -> int:
+    """The last bar after bar j in which the render still sounds (its index; j when there is none): a soft ending, a last chord
+    that rings. Power is the mean of the channels, as the file has it."""
+    ms, sf = meta["measures"], io._sf()
+    if j >= len(ms) - 1:
+        return j
+    try:
+        with sf.SoundFile(str(render_wav)) as f:
+            sr, step = f.samplerate, max(1, f.samplerate // 100)
+            power = np.concatenate([np.zeros(0), *(np.mean(b[:len(b) // step * step].astype(np.float64) ** 2, axis=1).reshape(-1, step).mean(axis=1)
+                                                   for b in f.blocks(blocksize=1000 * step, dtype="float32", always_2d=True))])
+            second = np.convolve(power, np.ones(min(100, power.size)) / min(100, power.size), "valid") if power.size else power
+            floor = max(10 ** (TAIL_FLOOR_DBFS / 10), float(second.max(initial=0.0)) * 10 ** (-TAIL_UNDER_DB / 10))
+            size = max(1, round(TAIL_BLOCK_SEC * sr))
+            for k in range(len(ms) - 1, j, -1):
+                a, b = (min(f.frames, round(ms[k][x] * sr)) for x in ("start_sec", "end_sec"))
+                f.seek(a)
+                y = f.read((b - a) // size * size, dtype="float32", always_2d=True).astype(np.float64)
+                loud = np.mean(y ** 2, axis=1).reshape(-1, size).mean(axis=1) >= floor
+                if np.any(loud[1:] & loud[:-1]):
+                    return k
+    except (OSError, sf.LibsndfileError) as e:
+        raise EarError("AUDIO_READ_FAILED", f"오디오를 읽지 못했습니다: {render_wav}", {"path": str(render_wav), "reason": str(e)})
+    return j
+
+
+def path_frames(cr: Chroma, meta: dict, mapping: str, skip: int):
+    """(music_span, the frames of the render the path is made of). (None, all of them) with a straight line asked for, or when
+    the music is too short for a path of its own."""
+    music = None if mapping == "linear" else music_span(cr, meta, skip)
+    heard = slice(None) if music is None else (cr.times >= music[0]) & (cr.times <= music[1])
+    return (music, heard) if music is None or np.count_nonzero(heard) >= 8 else (None, slice(None))
+
+
+def head_line(cr: Chroma, co: Chroma, sec: tuple[float, float], a: float, b: float) -> tuple[float, float]:
+    """The straight line (a, b) on which the render between two times lies best in the recording, near a given one. In single
+    frames and on a grid that does not hang on the given line, so that lines a little apart lead to the same one."""
+    on = (cr.times >= sec[0]) & (cr.times < sec[1])
+    X, t, mid = cr.unit[:, on], cr.times[on], round(0.5 * (sec[0] + sec[1]), 3)
+    at = (a + b * mid, b)
+    for step, slope, wide, slopes, turns in ((0.04, 0.01, 16, 4, 4), (0.01, 0.0025, 4, 4, 1)):
+        for _ in range(turns):                                      # again from there when the best lies at the edge
+            i0, j0 = round(at[0] / step), round(at[1] / slope)
+            _, i, j = max((warp_score(X, t, co.unit, co.times, i * step - j * slope * mid, j * slope), i, j)
+                          for i in range(i0 - wide, i0 + wide + 1) for j in range(j0 - slopes, j0 + slopes + 1) if j * slope > 0.3)
+            at = (i * step, j * slope)
+            if abs(i - i0) < wide and abs(j - j0) < slopes:
+                break
+    return at[0] - at[1] * mid, at[1]
+
+
+def head_fit(cr: Chroma, co: Chroma, meta: dict, n: int, line: tuple[float, float], path: tuple[np.ndarray, np.ndarray]) -> str | None:
+    """How the notes of the figure in the first n bars fit the recording: "worse" than the first bars of the music, "alike",
+    or "nothing": the recording does not reach there or is silent, so that there is nothing to match.
+
+    The line and the path of the whole song only say where to look. The path of a long song is made of frames put together,
+    longer than a short note, and its costs depend on the length of the song; here the first bars get a line and a path of
+    their own in single frames. Each note counts the same, by the half of it at least that has sound beside it: one long note
+    that happens to fit must not outweigh three that do not."""
+    ms, (a, b), (t, v) = meta["measures"], line, path
+    until = [m["end_sec"] for m in ms[n:n + LEAD_IN_BARS]]
+    until = ([x for x in until if x - ms[0]["start_sec"] <= MAX_FRAMES * HOP / io.ANALYSIS_SR] or until[:1])[-1]
+    on = (t >= ms[n]["start_sec"]) & (t < until)
+    if np.count_nonzero(on) >= 4 and np.ptp(t[on]) > 1.0:
+        slope = float(np.clip(np.polyfit(t[on], v[on], 1)[0], 0.8 * b, 1.25 * b))
+        a, b = float(np.median(v[on] - slope * t[on])), slope
+    a, b = head_line(cr, co, (ms[n]["start_sec"], until), a, b)
+    at = figure_times(meta, n)
+    head = (cr.times >= ms[0]["start_sec"]) & (cr.times < until)
+    k = np.round((a + b * cr.times - co.times[0]) * io.ANALYSIS_SR / HOP).astype(int)      # the frame beside it on the line
+    sound = (k >= 0) & (k < co.n)
+    sound[sound] = ~co.silent[k[sound]]
+    there = [np.mean(sound[i]) >= 0.5 if (i := (cr.times >= x) & (cr.times < y)).any() else False for x, y in zip(at[:4], at[1:])]
+    if not any(there):
+        return "nothing"
+    try:
+        wp, cost, _ = banded_dtw(cr.unit[:, head], cr.times[head], co.unit, co.times, a, b)
+    except EarError:                                                # these bars lie outside the recording
+        return "nothing"
+    t = cr.times[head][wp[:, 0]]
+    part = lambda x, y: cost[(t >= x) & (t < y)]  # noqa: E731
+    rest = [float(c.mean()) for m in ms[n:n + LEAD_IN_BARS] if (c := part(m["start_sec"], m["end_sec"])).size]
+    note = [float(c.mean()) for x, y, ok in zip(at, at[1:], there) if ok and (c := part(x, y)).size]
+    if not rest or not note:
+        return "nothing"
+    return "worse" if float(np.mean(note)) > max(LEAD_IN_COST, LEAD_IN_TIMES * float(np.median(rest))) else "alike"
+
+
+def lead_in(cr: Chroma, co: Chroma, meta: dict, n: int, line: tuple[float, float], path: tuple[np.ndarray, np.ndarray],
+            render_wav: Path) -> dict | None:
+    """What is said of the first n bars of a render whose meta does not name its signature: set aside, or kept although they
+    look like one, with the reason (lead_in_block); None when they do not.
+
+    They are set aside when the render holds the figure of score_finalize and a rest there, and the recording has either
+    nothing beside it or something that fits clearly worse than the first bars of the music. A first bar of music in this
+    very rhythm stays when it matches."""
+    ms = meta["measures"]
+    edges = np.linspace(ms[0]["start_sec"], ms[n]["start_sec"], max(2, round((ms[n]["tick"] - ms[0]["tick"]) / 96)) + 1)
+    edges[-1] = max(edges[-1] - LEVEL_FRAME_SEC, 0.5 * (edges[-2] + edges[-1]))    # a level frame there hears the music already
+    power = [float(np.mean(cr.rms[s] ** 2)) if (s := (cr.times >= x) & (cr.times < y)).any() else 0.0 for x, y in zip(edges, edges[1:])]
+    rests = 0 < max(power) and power[-1] <= max(power) * 10 ** (-LEAD_IN_GAP_DB / 10)
+    why = not_the_figure(render_wav, meta, n)
+    if why and not rests:
+        return None
+    fit = head_fit(cr, co, meta, n, line, path)
+    if fit == "alike":
+        return None if why else lead_in_block(ms, n, "시그니처 리듬이 들리지만 뒤따르는 마디들만큼 원곡과 맞는다")
+    return lead_in_block(ms, n, why or ("" if rests else "시그니처 뒤의 쉼이 들리지 않는다"), fit)
+
+
+ONLY_THE_SIGNATURE = "시그니처 판정만 끈다. 끝마디 처리는 바뀌지 않는다"
+
+
+def lead_in_block(ms: list[dict], n: int, why: str = "", fit: str = "") -> dict:
+    """What the reply says of the first n bars. why: they stay in the song, for this reason. Else they are set aside, by the
+    meta, or (fit) by ear: not placed, while the path may still run through them (through_the_lead_in). The tools that read the
+    alignment compare the bars they are asked for, so the text names the bar to begin with."""
+    bars = [m["measure"] for m in ms[:n]]
+    name, again = f"{bars_text(bars)}마디는", f"keep_lead_in: true로 다시 정렬한다({ONLY_THE_SIGNATURE})"
+    begin = f"원곡에 놓지 않았다. 비교는 from_measure: {ms[n]['measure']}부터 한다"
+    by_ear = "렌더 메타에 시그니처 표시가 없어 소리로 판단했다. 이 판의 render_wav로 다시 렌더하면 메타가 알려 준다"
+    if why:
+        text = f"{name} 시그니처로 확인되지 않아 곡에 포함했다({why}). 시그니처면 from_measure: {ms[n]['measure']}부터 비교한다. {by_ear}"
+    elif fit:
+        text = (f"{name} 시그니처 리듬이 들리고 " + ("들어 본 원곡의 그 자리에는 견줄 소리가 없어" if fit == "nothing" else
+                                         "뒤따르는 마디들보다 원곡과 덜 맞아") + f" {begin}. 곡의 일부라면 {again}. {by_ear}")
+    else:
+        text = f"{name} 렌더 메타가 시그니처 마디로 표시해 {begin}. 곡의 마디로 놓으려면 {again}"
+    return {"measures": bars, "set_aside": not why, "source": "render" if fit or why else "meta", "text": text}
+
+
+def lead_in_placed(bars: list[int], why: str) -> dict:
+    """What the reply says of bars that the meta names as the signature's and that are placed all the same."""
+    return {"measures": bars, "set_aside": False, "source": "meta",
+            "text": f"{bars_text(bars)}마디는 렌더 메타가 시그니처 마디로 표시했지만 {why} 곡의 마디로 놓았다"}
+
+
+def through_the_lead_in(full: dict, alone: dict, n: int) -> bool:
+    """Whether the path that runs through the first n bars, a lead-in, stays the map of the music after them. The one made
+    without them takes its place only when the first bars of the music then lie no farther from the straight line, neither on
+    average nor the worst of them: a path that starts late on a held chord may do well on average.
+
+    The line is no exact measure, and lies some hundredths of a second beside an instrument that speaks slowly. So a path that
+    moves a bar by more than LEAD_IN_MOVED_SEC has to be nearer by more than a frame at the worst bar, and no farther at the
+    first. A map that fell back to the line (auto, a path of low confidence) would always win by the line, and is no path: the
+    other one stays when it is one."""
+    fell = [bool(x["mapping_decision"]["path_refused"]) for x in (full, alone)]
+    if fell[0] != fell[1]:
+        return fell[1]
+    was, now = (off_the_line(x, n, alone) for x in (full, alone))
+    moved = float(np.abs(was - now).max())
+    was, now = np.abs(was), np.abs(now)
+    if was.mean() < now.mean() or was.max() < now.max():
+        return True
+    return moved > LEAD_IN_MOVED_SEC and bool(was.max() <= now.max() + HOP / io.ANALYSIS_SR or was[0] < now[0])
+
+
+def off_the_line(res: dict, n: int, line: dict) -> np.ndarray:
+    """How far (sec) each of the first bars of the music begins after the straight line of a result."""
+    return np.array([m["orig_start_sec"] - line["offset_sec"] - line["tempo_ratio"] * m["render_start_sec"]
+                     for m in res["measures"][n:n + LEAD_IN_BARS]])
+
+
+def not_placed(ms: list[dict], span: tuple[float, float, int, int], held, line: bool = False, last: int = 0,
+               through: bool = False) -> dict | None:
+    """The bars outside the music, for the result; None when there are none. held: per bar, whether something else placed it.
+    line: the map is a straight line, which runs on through these bars. last: the last bar in which the render sounds, when that
+    is later than the music the path follows. through: the path runs through the bars before the music."""
+    before = [m["measure"] for m, h in zip(ms[:span[2]], held) if not h]
+    end = max(span[3], last) + 1
+    after = [m["measure"] for m, h in zip(ms[end:], held[end:]) if not h]
+    if not (before or after):
+        return None
+    return {"before": before, "after": after, "music_render_sec": [r(ms[span[2]]["start_sec"]), r(ms[span[3]]["end_sec"])],
+            "text": f"{bars_text([*before, *after])}마디는 원곡에 놓지 않았다: 곡의 음악이 없는 마디(앞의 시그니처나 앞뒤의 쉼)라 맞출 것이 없다. 표의 "
+                    f"원곡 시각은 {'직선을 그대로 이은' if line else '경로를 그대로 이은' if through and not after else '옆 마디의 빠르기로 이어 본'} 값이다"}
+
+
+def extrapolated_block(ms: list[dict], bars: list[int]) -> dict:
+    """The ``extrapolated`` entry of the result: bars at the end that sound, but too softly for the path; they have their place
+    from the map run on. Nothing when there are none."""
+    at = [m for m in ms if m["measure"] in set(bars)]
+    if not at:
+        return {}
+    return {"extrapolated": {
+        "measures": bars, "render_sec": [r(at[0]["start_sec"]), r(at[-1]["end_sec"])],
+        "text": f"{bars_text(bars)}마디는 렌더 끝부분까지 앞선 정렬을 연장해 원곡 시각을 추정했다. 원곡에 같은 대목이 있는지 먼저 들어 본다"}}
 
 
 def constant_tempo(meta: dict) -> bool:
@@ -1104,7 +1452,8 @@ def fixed_line(cr: Chroma, co: Chroma, span0: float, span1: float, fixed: dict, 
 
 def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping: str,
               tempo_ratio_range=DEFAULT_RATIO_RANGE, auto_median_beats: float = AUTO_MEDIAN_BEATS,
-              auto_max_beats: float = AUTO_MAX_BEATS, segments=None, fixed: dict | None = None) -> dict:
+              auto_max_beats: float = AUTO_MAX_BEATS, segments=None, fixed: dict | None = None,
+              keep_lead_in: bool = False, _lead: dict | None = None) -> dict:
     """tempo_ratio_range=(lo, hi): 비율을 그 범위로 제한(전역 탐색 + 띠 DTW). None: 예전 자유 DTW.
 
     mapping: 'auto'(경로 편차로 직선/경로 자동 선택), 'path', 'linear'.
@@ -1112,6 +1461,9 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
     마디·박·경로를 그 직선으로 옮긴다(mapping_used "segments", 구간 밖은 전역 결과). 비율 범위 제한일 때만.
     fixed: parse_fixed() 결과. 시작 위치·템포 비율 중 준 것은 그대로 쓰고 나머지만 찾는다. 둘 다 주면 탐색 없이 그 직선이고
     mapping 'auto'는 직선(linear)으로 정한다('path'를 주면 그 직선 ±1초 띠 DTW 경로). 언제나 띠 DTW 방식(자유 DTW 아님).
+    keep_lead_in: 앞머리의 시그니처도 곡의 마디로 둔다(메타의 표시도, 소리도 보지 않음). 끝마디 처리는 그대로다.
+    경로는 음악이 있는 곳만 따라간다(music_span). 시그니처를 빼면 경로를 그것 없이 다시 구하고, 첫 마디들이 전역 직선에서
+    더 멀어지지 않을 때만 그 경로를 쓴다(through_the_lead_in). _lead: 뺀 시그니처(lead_in_block, 스스로 다시 부를 때만).
     """
     t_start = time.perf_counter()
     if mapping not in MAPPINGS:
@@ -1145,11 +1497,14 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
     repeat_ambiguous = False
     alternatives = []
     banded = fixed is not None or rng is not None
+    # with the start given, bars before the recording or after its end are meant to be there: nothing measures them
+    recorded = (0.0, oinfo["duration_sec"]) if fixed is not None and fixed["anchor"] is not None else None
     if not banded:
         # ---- 자유 DTW(tempo_ratio_range: null)
         # 1차: 프레임이 많으면 묶는다
+        music, heard = path_frames(cr, meta, mapping, len(_lead["measures"]) if _lead else 0)
         k = max(1, math.ceil(max(cr.n, co.n) / MAX_FRAMES))
-        Xr, tr = group(cr.unit, k), group_times(cr.times, k)
+        Xr, tr = group(cr.unit[:, heard], k), group_times(cr.times[heard], k)
         Yo, to = group(co.unit, k), group_times(co.times, k)
         try:
             wp, cost, subseq = dtw(Xr, Yo)
@@ -1165,7 +1520,7 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
             sel = np.nonzero((co.times >= o_lo) & (co.times <= o_hi))[0]
             k2 = max(1, math.ceil(max(cr.n, sel.size) / MAX_FRAMES))
             if k2 < k and sel.size >= 8:
-                Xr2, tr2 = group(cr.unit, k2), group_times(cr.times, k2)
+                Xr2, tr2 = group(cr.unit[:, heard], k2), group_times(cr.times[heard], k2)
                 Yo2, to2 = group(co.unit[:, sel], k2), group_times(co.times[sel], k2)
                 try:
                     wp2, cost2, subseq2 = dtw(Xr2, Yo2)
@@ -1205,6 +1560,8 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
             fsel = np.ones_like(cr.times, dtype=bool)
         if fixed is not None:
             a, b, method, gfix = fixed_line(cr, co, span0, span1, fixed, (b_lo, b_hi))
+            if recorded is not None and (k := fsel & on_record(a, b, cr.times, recorded)).sum() >= 8:
+                fsel = k
             s_ref = warp_score(cr.unit[:, fsel], cr.times[fsel], co.unit, co.times, a, b)
             g = gfix if gfix is not None else {"second_peak": None, "score": s_ref, "alternatives": []}
         else:
@@ -1220,8 +1577,12 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
                                                         3),
                        "score_normalization": ("코사인 합 ÷ 렌더 프레임 수(원곡 구간이 렌더보다 길 때). 짧으면 겹친 프레임 평균"
                                                f"(겹침이 원곡 구간의 {MIN_OVERLAP:g} 미만인 위치는 뺌)")}
+        music, heard = path_frames(cr, meta, mapping, len(_lead["measures"]) if _lead else 0)
+        if recorded is not None and not (on := on_record(a, b, cr.times, recorded)).all():
+            at = np.arange(cr.n)[heard]
+            heard = at[on[at]] if on[at].sum() >= 8 else heard
         k = max(1, math.ceil(max(cr.n, co.n) / MAX_FRAMES))
-        Xr, tr = group(cr.unit, k), group_times(cr.times, k)
+        Xr, tr = group(cr.unit[:, heard], k), group_times(cr.times[heard], k)
         Yo, to = group(co.unit, k), group_times(co.times, k)
         try:
             wp, cost, binfo = banded_dtw(Xr, tr, Yo, to, a, b)
@@ -1253,6 +1614,17 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
                         for x in g.get("alternatives") or []]
         repeat_ambiguous = any(x["score_ratio"] is not None and x["score_ratio"] >= REPEAT_RATIO for x in alternatives)
         repeat_score = g["score"]
+    declared, head_note = declared_lead_in(meta), _lead
+    if _lead is None and declared:
+        first = [m["measure"] for m in ms[:declared]]
+        if keep_lead_in:
+            head_note = lead_in_placed(first, "keep_lead_in: true라")
+            head_note["text"] += f". {ONLY_THE_SIGNATURE}"
+        else:
+            head_note = lead_in_block(ms, declared) if declared < len(ms) else lead_in_placed(first, "렌더에 다른 마디가 없어")
+    elif _lead is None and declared is None and not keep_lead_in and mapping != "linear" and (n := lead_in_bars(meta)):
+        head_note = lead_in(cr, co, meta, n, (a, b), (ux, uy), render_wav)
+    n_lead = len(head_note["measures"]) if head_note and head_note["set_aside"] else 0
     place_at = len(warnings_)  # 위치에 관한 경고는 마디 표가 나온 뒤 여기에 넣는다
     t_dtw = time.perf_counter() - t_start - t_feat
 
@@ -1267,16 +1639,26 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
     # 서로 다른 줄이 되지 않게 단조 증가 유지
     uy_s = np.maximum.accumulate(a + b * ux + dev_s)
 
+    def pace(near):
+        """음악이 없는 쪽으로 지도를 잇는 빠르기: 그 끝에 가까운 경로의 기울기. 경로가 짧으면 전역 비율."""
+        x, y = ux[near], uy_s[near]
+        if x[-1] - x[0] < LOCAL_SLOPE_SEC / 2:
+            return b
+        return min(1.2 * b, max(b / 1.2, float(np.polyfit(x, y, 1)[0])))
+
+    b_before = b if music is None or music[0] == -math.inf else pace(ux <= ux[0] + LOCAL_SLOPE_SEC)
+    b_after = b if music is None or music[1] == math.inf else pace(ux >= ux[-1] - LOCAL_SLOPE_SEC)
+
     def path_map(t):
         t = np.asarray(t, dtype=float)
         v = np.interp(t, ux, uy_s)
         lo, hi = t < ux[0], t > ux[-1]
-        v = np.where(lo, uy_s[0] + (t - ux[0]) * b, v)
-        v = np.where(hi, uy_s[-1] + (t - ux[-1]) * b, v)
+        v = np.where(lo, uy_s[0] + (t - ux[0]) * b_before, v)
+        v = np.where(hi, uy_s[-1] + (t - ux[-1]) * b_after, v)
         return v
 
     # 경로가 직선에서 얼마나 벗어나는지(모든 mapping 에서 기록), auto 면 이것으로 고른다
-    decision = path_deviation_decision(meta, path_map, a, b, ux, auto_median_beats, auto_max_beats)
+    decision = path_deviation_decision(meta, path_map, a, b, ux, auto_median_beats, auto_max_beats, recorded)
     fully_fixed = fixed is not None and fixed["anchor"] is not None and fixed["b"] is not None
     mapping_used = decision["mapping_used"] if mapping == "auto" else mapping
     if fully_fixed and mapping == "auto":
@@ -1286,7 +1668,8 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
     # 건너뜀 찾기(비율 범위 제한일 때, 마디 8개 이상)와 구간별 정렬
     local_rows, jump_cands = ([], [])
     if rng is not None:
-        local_rows, jump_cands = local_offsets(cr, co, ms, a, b)
+        local_rows, jump_cands = local_offsets(cr, co, ms if recorded is None else [
+            m for m in ms if a + b * m["end_sec"] > recorded[0] + 0.001 and a + b * m["start_sec"] < recorded[1] - 0.001], a, b)
         for c in jump_cands[:3]:
             warnings_.append(f"렌더 {c['measures'][0]}~{c['measures'][1]}마디({sec_text(c['render_from_sec'])}~{sec_text(c['render_to_sec'])}초)는 "
                              f"전역 직선보다 원곡 {c['shift_sec']:+.1f}초 떨어진 곳(원곡 {c['orig_from_sec']:.1f}초~)과 더 잘 맞는다"
@@ -1446,8 +1829,23 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
         path_x = np.unique([*ux[::step], ux[-1], *(x for sp in spans for x in sp[:2] if math.isfinite(x))])
         path_y = to_orig(path_x)
     path = [[r(x), r(y)] for x, y in zip(path_x, path_y)]
+    # a bar inside a given segment has its place from that segment
+    held = piece_of([m["start_sec"] for m in ms], np.ones(len(ms)), bounds) >= 0
+    last = len(ms) - 1 if music is None else sounding_end(render_wav, meta, music[3])
+    span = music if not n_lead else (None if music is None else music_span(cr, meta, n_lead)) or (0.0, 0.0, n_lead, len(ms) - 1)
+    gone = None if span is None else not_placed(ms, span, held, base_used == "linear", last, bool(n_lead and _lead is None))
+    named = {*gone["before"], *gone["after"]} if gone else set()
+    if head_note and head_note["set_aside"] and not named.issuperset(head_note["measures"]):
+        # a given segment placed them all the same
+        inside = [m for m in head_note["measures"] if m not in named]
+        head_note = lead_in_placed(inside, "segments로 지정한 구간에 들어 있어") if declared else None
+    # by the line when the start was given: a path near its end may lie some hundredths of a second beside it
+    at = lambda m, k: m[f"orig_{k}"] if recorded is None else a + b * m[f"render_{k}"]  # noqa: E731
+    out = [m["measure"] for m in out_measures if m["measure"] not in named and (
+        at(m, "end_sec") <= 0.001 or at(m, "start_sec") >= oinfo["duration_sec"] - 0.001)]
+    soft = [] if music is None else [m["measure"] for m, h in zip(ms[music[3] + 1:last + 1], held[music[3] + 1:]) if not h and m["measure"] not in out]
     elapsed = time.perf_counter() - t_start
-    return {
+    res = {
         "offset_sec": r(a, 4), "tempo_ratio": r(b, 5), "fit_method": method, "ratio_at_bound": ratio_at_bound,
         "mapping_requested": mapping, "mapping_used": mapping_used,
         "path_deviation_sec": decision["path_deviation_sec"], "beat_sec": decision["beat_sec"],
@@ -1467,6 +1865,8 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
         "beat_repairs": repairs,
         "segment_candidates": jump_cands,
         "local_offsets": local_rows,
+        **({"not_placed": gone} if gone else {}), **({"lead_in": head_note} if head_note else {}),
+        **extrapolated_block(ms, soft), **outside_block(ranges(out)),
         "first_measure_orig_sec": out_measures[0]["orig_start_sec"],
         "confidence": {"level": level, "mean_path_cost": r(mean_cost, 4), "baseline_cost": r(base, 4),
                        "cost_ratio": r(ratio, 3), "text": text, "warnings": warnings_,
@@ -1491,6 +1891,12 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
         "orig_info": {"duration_sec": r(oinfo["duration_sec"]), "sample_rate": oinfo["sample_rate"],
                       "channels": oinfo["channels"]},
     }
+    if not (head_note and head_note["set_aside"]) or _lead is not None or mapping == "linear":
+        return res
+    # The path without the signature is not misled by it, but starts anew at the music, where a held chord may pull it aside.
+    alone = run_align(render_wav, meta, original, search_sec, mapping, tempo_ratio_range, auto_median_beats, auto_max_beats,
+                      segments, fixed, _lead=head_note)
+    return res if through_the_lead_in(res, alone, n_lead) else alone
 
 
 # ---------------------------------------------------------------- 정렬표 읽기(정렬을 쓰는 도구들이 함께 씀)
@@ -1732,6 +2138,16 @@ def align_doubts(al: dict, bars=None) -> dict:
                    + (f": 원곡에서 {', '.join(format(x['shift_sec'], '+.1f') for x in near)}초 옮긴 자리도 점수가 거의 같다" if near else ""))
     if out["ratio_at_bound"] and on_line:
         say.append("정렬의 템포 비율이 찾는 범위의 끝에 걸렸다. 뒤로 갈수록 원곡 시각이 밀릴 수 있다")
+    gone = table(al.get("not_placed"))
+    unplaced = [m for m in [*(gone.get("before") or []), *(gone.get("after") or [])] if want is None or m in want]
+    if unplaced:
+        out["not_placed"] = unplaced
+        say.append(f"쓰는 마디 가운데 {bars_text(unplaced)}마디는 정렬이 원곡에 놓지 않았다(곡의 음악이 없는 앞의 시그니처나 앞뒤의 쉼). 그 마디의 "
+                   "비교는 뜻이 없다")
+    soft = [m for m in (table(al.get("extrapolated")).get("measures") or []) if want is None or m in want]
+    if soft:
+        out["extrapolated"] = soft
+        say.append(f"쓰는 마디 가운데 {bars_text(soft)}마디의 원곡 시각은 앞선 정렬을 연장한 추정값이다. 같은 대목인지 듣고 비교한다")
     for k, s in doubted:
         say.append(f"쓰는 마디가 segments[{k}]({sec_text(bounds[k][0])}~{sec_text(bounds[k][1])}초)에 있는데 그 구간의 신뢰도가 "
                    f"{s.get('confidence') or '-'}이다" + (f"({', '.join(s['confidence_notes'])})" if s.get("confidence_notes") else ""))

@@ -172,15 +172,6 @@ def resolve_ours(entries: list, meta: dict, meta_path: Path, arg: str) -> list[P
 
 # ---------------------------------------------------------------- audio -> frame energies
 
-def _read(path: Path) -> tuple[np.ndarray, int]:
-    sf = io._sf()
-    try:
-        x, fs = sf.read(str(path), dtype="float32", always_2d=True)
-    except Exception as e:
-        raise EarError("AUDIO_READ_FAILED", f"오디오를 읽지 못했습니다: {path}", {"path": str(path), "reason": str(e)})
-    return x, int(fs)
-
-
 def _fit(x: np.ndarray, sr: int, fs: int, ch: int) -> np.ndarray:
     """Resample to fs (soxr) and play a mono file on every channel of the side."""
     if sr != fs and x.shape[0]:
@@ -214,7 +205,7 @@ class Side:
     def kweighted(self, path: Path) -> np.ndarray:
         from scipy.signal import sosfilt
 
-        x, sr = _read(path)
+        x, sr = io.read_audio(path)
         if not x.shape[0]:  # an empty file is a silent part (energy() reads it as zero power everywhere)
             return np.zeros((0, self.ch), dtype=np.float32)
         x = _fit(x, sr, self.fs, self.ch)
@@ -270,6 +261,15 @@ def load_side(name: str, pair_files: list[list[Path]], mix_path: Path | None) ->
             if io._norm(p) not in {io._norm(q) for q in distinct}:
                 distinct.append(p)
     side = Side(name, distinct, mix_path)
+    at = {io._norm(p): i for i, p in enumerate(distinct)}
+    how = tuple(tuple(at[io._norm(p)] for p in files) for files in pair_files), mix_path is not None
+    parts, mix_e = io.kept([*distinct, *([mix_path] if mix_path is not None else [])], ("energies", how),
+                           lambda: _energies(side, pair_files, mix_path))
+    return side, list(parts), mix_e, ["mix_file", str(mix_path)] if mix_path is not None else ["sum_of_files"] + [str(p) for p in distinct]
+
+
+def _energies(side: Side, pair_files: list[list[Path]], mix_path: Path | None) -> tuple[tuple[np.ndarray, ...], np.ndarray]:
+    """(the energy of every pair's part, that of the mix)."""
     cache: dict[str, np.ndarray] = {}
     shared = {io._norm(p) for i, a in enumerate(pair_files) for p in a
               if any(io._norm(p) in {io._norm(q) for q in b} for j, b in enumerate(pair_files) if j != i)}
@@ -298,14 +298,7 @@ def load_side(name: str, pair_files: list[list[Path]], mix_path: Path | None) ->
         parts.append(side.energy(acc))
         del acc
     cache.clear()
-    if mix_path is not None:
-        mix_e = side.energy(side.kweighted(mix_path))
-        mix_kind = ["mix_file", str(mix_path)]
-    else:
-        mix_e = side.energy(mix_acc)
-        mix_kind = ["sum_of_files"] + [str(p) for p in distinct]
-        del mix_acc
-    return side, parts, mix_e, mix_kind
+    return tuple(parts), side.energy(side.kweighted(mix_path) if mix_path is not None else mix_acc)
 
 
 # ---------------------------------------------------------------- time

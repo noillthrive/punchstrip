@@ -68,15 +68,15 @@ If you prefer, **you can pass a video or audio URL instead of a local recording.
 Anything drawn from a recording alone is a starting draft, and similarity scores measure how closely the score resembles the original rather than whether it sounds good. Character-limit reductions follow character rules only, so always listen to a render and check in-game after making changes.
 
 - Automated tests cover editing, comparison, rendering, and analysis, and the author confirmed two ensemble behaviours in game. Confirm other in-game behaviour by playing in game. Offline WAV renders may differ slightly from MabiIcco's WAV export, and the audible pitch table was checked against offline renders.
-- Checking the lead against a full mix can mark correct notes as wrong where the accompaniment is louder than the voice. Stem-based analysis requires stems you separate yourself, and audio analysis supports WAV, FLAC, and MP3 directly; other formats currently need to be converted by the agent first.
+- Checking the lead against a full mix can mark correct notes as wrong where the accompaniment is louder than the voice. Stem-based analysis requires stems you separate yourself, and audio analysis supports WAV, FLAC, MP3, and OGG directly; other formats currently need to be converted by the agent first.
 - Microphones and vocal instruments have a narrow audible range; notes outside it are silent and flagged during checks.
 - Sheet-music recognition cannot read guitar TAB, drum staves, or handwriting, and accuracy on scanned paper scores has not been verified. Even clean PDFs need a visual check of clefs and octave marks.
 
 ## Security update in 0.8.0
 
-**If you use 0.7.x or earlier, update to 0.8.0.** punchstrip now checks protected folders by file identity rather than path spelling, refuses network paths by default, and blocks sheet-music recognition options that could expose local environment information. Its launchers and Python programs also no longer load or run anything from the folder they are started in: an agent app may start them inside any project you open, and in 0.7.x a file planted there (for example a fake `java.bat` or `json.py`) could run. Unknown-source PDFs and images are opened directly by Audiveris, so treat them with the same caution as any untrusted file.
+**If you use 0.7.x or earlier, update to the latest version.** punchstrip now checks protected folders by file identity rather than path spelling, refuses network paths by default, and blocks sheet-music recognition options that could expose local environment information. Its launchers and Python programs also no longer load or run anything from the folder they are started in: an agent app may start them inside any project you open, and in 0.7.x a file planted there (for example a fake `java.bat` or `json.py`) could run. Unknown-source PDFs and images are opened directly by Audiveris, so treat them with the same caution as any untrusted file.
 
-If you are installing 0.8.0 fresh, nothing extra is needed. A project file (`mabibridge-project.properties`) that 0.7.x found in or above your work folder is no longer read automatically: if one is there, the servers say so and stop writing files until you set `MABIBRIDGE_PROJECT` to that file's full path (to keep it) or to `none` (to ignore it).
+If you are installing the latest version fresh, nothing extra is needed. A project file (`mabibridge-project.properties`) that 0.7.x found in or above your work folder is no longer read automatically: if one is there, the servers say so and stop writing files until you set `MABIBRIDGE_PROJECT` to that file's full path (to keep it) or to `none` (to ignore it).
 
 ## Signature sound
 

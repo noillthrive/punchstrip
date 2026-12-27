@@ -80,7 +80,9 @@ track that ends early, so all players finish together. Existing notes are never 
 - **Every tool that writes notes keeps what `score_finalize` made**: `score_put_notes`, `score_delete_notes`,
   `score_replace_range`, `score_copy_range`, `score_edit_notes`, `score_transform`, `score_merge_tracks` and
   `track_import_mml` answer `FINALIZED`, and change nothing, when a call would touch the signature or a silent end note, put
-  a note into the signature, move the common end or take a track off it.
+  a note into the signature, move the common end or take a track off it. `track_set` answers `FINALIZED` when it changes the
+  instrument that plays the signature or a tuning note, or leaves a part with notes unplayed. `track_import_mml` also refuses a
+  signature or a tuning note written for another instrument, in an unfinished score too.
 - **What they go by**: nothing in a score says that `score_finalize` ran. A silent end note is any note of velocity 0 and
   6–11 ticks that is the last of its track. It is protected **in a score that was never finalized too**, also when you wrote
   it yourself: changing it needs `change_finalized: true`. The end is common when two tracks end there and the score has the
@@ -90,6 +92,19 @@ track that ends early, so all players finish together. Existing notes are never 
 - **To change the signature or the end on purpose**, for example to shorten the longest track: the same call with
   `change_finalized: true`, then `score_finalize` again. A signature that is still there is not put in twice; only the ends
   are matched.
+- **An instrument change never changes a note.** With `change_finalized: true` the warning names the signature or tuning notes,
+  where they are and the written pitches the new instrument needs. Set them with `score_edit_notes` (`change_finalized: true`),
+  or change the instrument in the score from before `score_finalize` and finish that one. Do not call `score_finalize` first: it
+  repairs nothing. Where it still takes the old notes for a signature it answers `already_present` and the misfit stays; where
+  it takes none of them for one, it puts in a second signature and leaves the old notes behind it. Two cases need more than new
+  pitches; every call takes `change_finalized: true`:
+  - The notes are in a part the new instrument does not play (`이제 아무도 연주하지 않는 파트에 있음`; in `score_audit`,
+    `expected_part` is another part), as after a change to a voice or microphone. `score_edit_notes` moves no note to another
+    part: write them in `expected_part` with the pitches in `expected` (`score_put_notes`), then delete the old ones
+    (`score_edit_notes`, `delete: true`). The warning `part_unplayed` counts all the notes left in the old part: the song's
+    notes there have to move too.
+  - The new instrument has no pitch for them (`이 트랙에서는 낼 수 없음`; `expected` is empty): delete them, or choose another
+    instrument.
 - The calls `score_fit_suggest` recommends for a finished score can be made as returned, in their order: they carry that
   `from_measure`, and a `to_measure` where the end has to stay. A step that would lengthen a part is left out
   (`plan.skipped`).

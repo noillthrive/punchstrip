@@ -62,7 +62,7 @@ final class TrackTools {
 				"MML 글 \"MML@멜로디,화음1,화음2[,노래];\"로 트랙을 더한다(MabiIcco의 MML 가져오기와 같은 해석). mml, sheets(자브키엘 악보집의 장들을 순서대로 "
 						+ "이어 붙임), in_mml(파일)로 준다. 먼저 스냅샷을 남긴다. 글의 t 명령은 악보 전역 템포에 들어간다(tempo_changed, 경고 tempo_merged). "
 						+ "BAD_ARGUMENT: MML@로 시작하지 않음, MML에 없는 글자, 파트 4개 넘음, 음이 하나도 없음, 노래 파트에 음이 있는데 노래 악기(V/C)도 "
-						+ "song_program도 없음. 24트랙이 차 있으면 TOO_MANY_TRACKS. 마무리한 악보에서는 머리 마디에 다른 음이 있거나 공통 끝을 넘으면 FINALIZED, 한도를 "
+						+ "song_program도 없음. 24트랙이 차 있으면 TOO_MANY_TRACKS. 시그니처나 조율음이 이 악기에 맞지 않거나, 마무리한 악보에서 머리 마디에 다른 음이 있거나 공통 끝을 넘으면 FINALIZED(change_finalized: true면 글 그대로 더하고 warnings로 알림), 한도를 "
 						+ "넘으면 OVER_LIMIT(글의 템포로 길어지는 다른 트랙도 본다). 응답: track(새 번호), parts, rank_limits, fits, parse_warnings(건너뛴 토큰), "
 						+ "renumbered(insert_at 뒤 트랙).",
 				props()

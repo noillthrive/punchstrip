@@ -58,7 +58,7 @@ Full arguments, replies and rules: `bridge/README.md` and `analysis/README.md` i
 | `compare_set_mapping` | `mapping` | compare가 쓸 대응표(악보 트랙 ↔ 참조 트랙)를 통째로 바꾼다 |
 | `compare` | `from_measure`, `to_measure` | 악보를 참조와 마디 범위로 비교한다(읽기만): 멜로디 일치(compare_set_mapping의 매핑이 있는 트랙만), 빠진 화음 음, 겹침, 음역 이탈, 글자 수, 참고로 성부 교차 |
 | `compare_suggest_mapping` | `from_measure`, `to_measure` | 매핑을 모르는 악보(남의 편곡 등)에서 악보 트랙마다 참조의 어느 트랙을 따르는지 제안한다(읽기만) |
-| `render_wav` | — | 지금 악보(또는 마디·트랙·파트 일부)를 WAV(44.1kHz/16bit/스테레오)로 렌더하고, 옆에 같은 이름의 메타 JSON(마디·박 시각표, 트랙 설정)을 쓴다 |
+| `render_wav` | — | 지금 악보(또는 마디·트랙·파트 일부)를 WAV(44.1kHz/16bit/스테레오)로 렌더하고, 옆에 같은 이름의 메타 JSON(마디·박 시각표, 트랙 설정, 파일별 시그니처 머리 마디 목록 lead_in_measures)을 쓴다 |
 | `score_profile` | — | 악보 하나의 '편곡 모양'을 수치로 뽑는다(읽기만, 원곡 불필요): 악기 조합과 역할, 트랙·파트별 음 수·음역·세기·길이·밀도, 동시 발음, 화음 간격, 저음역 겹침, 글자 수 사용률, 템포·박자, 무음 구간 음 |
 <!-- end of tool table mabiicco -->
 
@@ -67,8 +67,8 @@ Full arguments, replies and rules: `bridge/README.md` and `analysis/README.md` i
 
 | Tool | Required arguments | Does (first sentence of the server's description) |
 |---|---|---|
-| `audio_info` | `path` | 오디오 파일(WAV/FLAC/MP3) 길이(초)·샘플레이트·채널·peak/RMS(dBFS) |
-| `align` | `render_wav`, `render_meta`, `original_audio` | 렌더 WAV(+메타 JSON의 마디 표)를 원곡 녹음에 크로마 DTW로 정렬 |
+| `audio_info` | `path` | 오디오 파일(WAV/FLAC/MP3/OGG) 길이(초)·샘플레이트·채널·peak/RMS(dBFS) |
+| `align` | `render_wav`, `render_meta`, `original_audio` | 렌더 WAV(+메타 JSON)를 원곡에 크로마 DTW로 정렬 |
 | `chroma_compare` | `render_wav`, `render_meta`, `original_audio`, `align_json` | 정렬 결과(align_json)로 마디·박 단위 12음 크로마 코사인 유사도를 렌더와 원곡에서 비교 |
 | `onset_compare` | `render_wav`, `render_meta`, `original_audio`, `align_json` | 온셋(음 시작) 비교: 원곡 온셋을 정렬표(align_json)로 렌더 시각으로 옮겨 마디별 허용 오차 tolerance_ms(50) F-점수, 어긋난 박 목록, 온셋 강도 곡선 상관 |
 | `richness_compare` | `render_wav`, `render_meta`, `original_audio`, `align_json` | 풍성함 비교: 정렬표로 마디마다 음 시작 수 렌더/원곡과 비율 onset_ratio, 저·중·고 대역 세기 차, 가장 빈 마디 top_n |
@@ -77,14 +77,14 @@ Full arguments, replies and rules: `bridge/README.md` and `analysis/README.md` i
 | `compare_renders` | `a_wav`, `a_meta`, `b_wav`, `b_meta` | 두 렌더(A, B)를 마디끼리(DTW 없이) 비교: 마디별 크로마 유사도와 RMS 차(B−A dB) |
 | `report` | — | 분석 JSON(align/chroma/onset/richness/balance/ab 중 하나 이상)을 묶어 한국어 마크다운 보고서 |
 | `stem_drum_hits` | `drum_stem_path`, `bpm`, `first_downbeat_sec` | 드럼 스템(WAV)의 타격을 찾아 킥·스네어·고스트·사이드 스틱·닫힌/오픈 하이햇·크래시·라이드·탐(로우/미들/하이)으로 나누고 MabiIcco 격자(bpm, first_downbeat_sec = measure_offset 마디 시작(초), grid 16\|32, 4분음표 = 96틱)에 놓는다 |
-| `stem_bass_notes` | `bass_stem_path`, `bpm`, `first_downbeat_sec` | 베이스 스템(WAV)의 음을 pyin으로 찾아(들리는 MIDI 음, range_low\~range_high) MabiIcco 격자(bpm, first_downbeat_sec = measure_offset 마디 시작(초), grid 16\|32, 4분음표 = 96틱)에 놓고 같은 음 이어짐을 합친다 |
+| `stem_bass_notes` | `bass_stem_path`, `bpm`, `first_downbeat_sec` | 베이스 스템(WAV)의 음을 pyin으로 찾아(들리는 MIDI 음, range_low\~range_high) MabiIcco 격자(bpm, first_downbeat_sec = measure_offset 마디 시작(초), grid 16\|32, 4분음표 = 96틱)에 놓는다 |
 | `stem_melody_notes` | `stem_path`, `bpm`, `first_downbeat_sec` | 노래·리드 스템(WAV)의 멜로디를 한 줄(단선율)로 뽑아 MabiIcco 격자(bpm, first_downbeat_sec = measure_offset 마디 시작(초), grid 16\|32, 4분음표 = 96틱)에 놓는다 |
 | `stem_chords` | `paths`, `bpm`, `first_downbeat_sec` | 화음 스템에서 박·마디마다 화음 추정: 근음, 종류, confidence 0\~1, 대안 2개 |
 | `structure_repeats` | `paths`, `bpm`, `first_downbeat_sec` | 반복 구조: 믹스 하나 또는 스템 목록을 고정 마디 격자로 잘라 min_run_measures마디 이상 이어지는 반복을 찾는다: exact, harmony, transposed |
 | `phone_version` | `wav` | 폰용 파일: WAV 하나를 모노 PCM_16(sample_rate Hz), peak(0\~1)로 맞춰 쓴다(normalize false면 peak보다 클 때만 줄임, 1.0 넘게 키우지 않음) |
 | `excerpt_ab` | `render_wav`, `measures` | A/B 듣기 발췌: A = 렌더, B = 원곡을 같은 마디 구간으로 잘라 같은 길이(앞 lead_in_sec + 구간 + 뒤 tail_sec초, 끝을 넘으면 무음)로 쓴다 |
 | `downbeat_check` | `audio`, `bpm` | 다운비트 위상 확인: 드럼 스템에서 온셋 피크를 찾아, 1마디 시작 후보마다 예측 다운비트 ±window_ms 안의 강한 피크 수 hits, 적중 비율 share, 1·3박 share, 모든 박 share, 중앙 어긋남 ms |
-| `lead_check` | `original_audio`, `notes_json` | 악보 리드 음마다 원곡 대조(음 단위): 그 음이 울리는 동안 원곡에 있는 음이름을 찾아 agree / wrong(들린 음 heard_note) / uncertain(소리 약함·슬라이드·두 탐색이 엇갈림)으로 판정하고 확신 0\~1을 단다 |
+| `lead_check` | `original_audio`, `notes_json` | 악보 리드 음마다 원곡 대조: 울리는 동안 원곡에 있는 음이름을 찾아 agree / wrong(들린 음 heard_note) / uncertain(소리 약함·슬라이드·두 탐색 엇갈림)으로 판정(확신 0\~1) |
 | `vocal_agreement` | `transcription_path`, `notes_json` | 노래 전사(GAME 등이 쓴 파일: CSV onset,offset,pitch 또는 같은 세 칸의 탭 구분 TXT; 초·실수 MIDI)와 악보 리드 음의 양방향 일치 |
 <!-- end of tool table mabi-ear -->
 
@@ -96,7 +96,8 @@ Full arguments, replies and rules: `bridge/README.md` and `analysis/README.md` i
   [fitting and review copy](correcting-and-finishing.md#fitting-a-track-and-exporting-a-review-copy).
 - `project_new`, `project_set`: title and author. `MML@`, line breaks and control characters are refused, in track names
   too. `project_set_tempos` takes 32–255.
-- `track_add`, `track_set`: `program`, `song_program`, `panpot`, `volume`; `song_rule` in `track_set`. `track_list` gives
+- `track_add`, `track_set`: `program`, `song_program`, `panpot`, `volume`; `song_rule`, `rank` and `change_finalized` in
+  `track_set` ([a finished score](correcting-and-finishing.md#editing-a-finalized-score)). `track_list` gives
   note counts and the `sounding_range` in note names. `track_delete`: later numbers and compare pairs shift; automatic
   snapshot.
 - `track_import_mml`: from `MML@...;` text (`mml`, `sheets`) or text files (`in_mml`); `insert_at`.
@@ -111,6 +112,8 @@ Full arguments, replies and rules: `bridge/README.md` and `analysis/README.md` i
 - `reference_regrid` lays a drifting MIDI on a fixed-tempo grid. `reference_cleanup` cleans one reference track
   (`quantize`, `dedupe_ticks`, `min_length_ticks`, `max_polyphony`, `top_line`, `fold_to_range`).
 - `score_notes`: part `all` shares the 150-note default and reports `count_by_part` and `truncated_parts` when cut.
+  `role` marks notes that are no part of the song (`opening_cue`, `tuning_mark`, `end_padding`; counts in `marked`). It goes by their
+  shape: a tune of that shape near the start can carry the mark too.
 - `score_put_notes` takes `notes` or `in_json` (with `in_pick`); `score_replace_range` takes `parts` or `in_json` with
   `in_pick`.
 - `score_edit_notes`: change, split or delete single notes by position; automatic snapshot. `score_diff`: two `.mmi` files, or
@@ -122,26 +125,31 @@ Full arguments, replies and rules: `bridge/README.md` and `analysis/README.md` i
   every note and duration. `score_close_gaps` keeps the starts and changes lengths only (`drum_fill` for drums).
   `score_split_sheets` makes several sheets that fit (자브키엘).
 - `score_merge_tracks`: tracks of one instrument into melody/chord1/chord2.
-- `score_audit` finds velocities inaudible in game, microphone notes over 3 s, silent notes, stray notes, unison clashes and
+- `score_audit` finds velocities inaudible in game, microphone notes over 3 s, notes written longer than their instrument
+  sounds, silent notes, a signature or tuning note that does not fit its instrument, stray notes, unison clashes and
   characters to save, each with its `fix_tool`.
 - `score_finalize`: lead-in with the tuning signature, silent end padding; once:
   [signature and end padding](correcting-and-finishing.md#signature-and-end-padding-score_finalize).
 - `compare`: notes, chords and range per measure. `compare_suggest_mapping`: highest `rank_score` first, `octave_shift` per
   candidate; `compare_set_mapping` stores the pairs.
-- `render_wav`: 44.1 kHz WAV and a meta JSON, offline; `split` writes one file per track or part. `score_profile`: the shape
+- `render_wav`: 44.1 kHz WAV and a meta JSON, offline; `split` writes one file per track or part; `lead_in_measures` in the
+  meta names the signature's measures for `align`. `score_profile`: the shape
   of an arrangement (range, velocity, density, voicing, roles).
 
 ## What a first sentence does not say: mabi-ear
 
-- `audio_info` reads WAV, FLAC and MP3, not m4a.
+- `audio_info` reads WAV, FLAC, MP3 and OGG, not m4a.
 - `align`: a time map render <-> original. Known values can be fixed (`offset_sec` or `first_downbeat_sec`, `tempo_ratio` or
   `orig_bpm`); `detail: true` puts the measure table into the reply.
+  It places no signature measure; `keep_lead_in` turns that off.
 - `chroma_compare` (pitch-class profile), `onset_compare` (beats and hits), `richness_compare` (fullness): per measure, all from
   the same four files.
 - `balance`: loudness per track or part, lead margin, buried parts, low-end crowding.
 - `loudness_compare`: `pairs` is `[{name, ours, original}]`; each track's loudness inside its own mix against the same
   instrument's stem inside the original mix (LU).
 - `compare_renders`: two renders measure by measure. `report`: one Markdown file from the JSON files above.
+- `stem_bass_notes`: notes with `second_look: true` are ones that its pitch tracker missed, less certain: listen to them;
+  `min_confidence: 0.5` leaves every uncertain note out.
 - `stem_melody_notes`: `method: "ridge"` for instrument solos. `stem_chords`: a chord per beat. `structure_repeats`: groups of
   measures that repeat.
 - `phone_version` writes next to its input (`폰용\`). `excerpt_ab` writes next to the render (`변형\폰용\`): the same measures of
@@ -149,6 +157,9 @@ Full arguments, replies and rules: `bridge/README.md` and `analysis/README.md` i
   it warns when the two are not on the same beat or a side is silent.
 - `downbeat_check`: the phase of measure 1.
 - `lead_check`: the pitch of every lead note, agree / wrong (with the heard pitch) / uncertain; on a stem also agreeing notes
-  that are doubtful in time. The time map is `bpm` with `first_downbeat_sec`, or `render_meta` with `align_json`.
-- `vocal_agreement`: both ways against a singing transcription (GAME CSV); the same time map, `key`, `exclude_measures`.
+  that are doubtful in time. `mode: "accompaniment"` for chord and accompaniment notes: evidence per note, no verdict. A
+  signature or tuning note that `score_notes` marked at the start is left out (`keep_marked: true` compares it). The time map is `bpm` with
+  `first_downbeat_sec`, or `render_meta` with `align_json`.
+- `vocal_agreement`: both ways against a singing transcription (GAME CSV); the same time map, marked notes and `keep_marked`; `key`,
+  `exclude_measures`.
 - How to read the results: [comparing with the recording](listening.md).

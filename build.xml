@@ -16,9 +16,9 @@
 
 	<property environment="env" />
 
-	<property name="version" value="0.8.0" />
-	<property name="bridge.version" value="0.8.0" />
-	<property name="ear.version" value="0.8.0" />
+	<property name="version" value="0.8.1" />
+	<property name="bridge.version" value="0.8.1" />
+	<property name="ear.version" value="0.8.1" />
 
 	<property name="src" location="src-bridge" />
 	<property name="test.src" location="test-bridge" />

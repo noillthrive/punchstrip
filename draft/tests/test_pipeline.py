@@ -29,7 +29,9 @@ def _write_mix(path):
     y = click_track(BEATS, DUR) + tone_seq(MEL, total=DUR) + tone_seq(TWO, total=DUR) + \
         tone_seq(BASS, total=DUR, decay=0.15)
     y = (0.5 * y / np.max(np.abs(y))).astype(np.float32)
-    sf.write(str(path), np.c_[y, y], SR)
+    y = np.c_[y, y]
+    y[-1, 1] += 2 / 32768                # one sample apart: a stereo recording, if only just (nothing is said of a mono one)
+    sf.write(str(path), y, SR)
     return path
 
 
@@ -86,7 +88,8 @@ def mocked(monkeypatch, tmp_path):
                     "octave": [{"t0": a, "pitch": p, "lower": False} for a, _, p in job["notes"]],
                     "octave_reasons_interp": [[] for _ in job["notes"]]}
         if job["task"] == "stereo":               # nothing cancels between the channels
-            return {"roles": {role: None for role in job["signals"]}}
+            nothing = {role: None for role in job["signals"]}
+            return {"roles": nothing, "ask": {"loss_db": -job["ask_db"], "roles": dict(nothing), "unresolved_sec": {}, "whole": {}}}
         raise AssertionError(job["task"])
 
     monkeypatch.setattr(models, "separate", separate)

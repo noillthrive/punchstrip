@@ -1,7 +1,11 @@
 """분석 JSON 들을 묶어 한국어 마크다운 보고서를 만든다(report)."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+
+from . import io
+from .stereo import damage_text, measures_of
 
 CAUTION = "유사도는 '원곡과 닮았나'이고 '좋게 들리나'가 아니다."
 
@@ -69,6 +73,23 @@ def scored_part(total: int, scored: int) -> str:
     return f", {total}마디 중 {scored}마디" if scored < total else ""
 
 
+def _damaged(docs: dict[str, dict]) -> list[dict]:
+    """The damaged files of all results, each once with all that was done about it, under names that tell them apart from every file of
+    the same name whose path stands anywhere in a result (its inputs, the parts of a balance)."""
+    def strings(x):
+        return [x] if isinstance(x, str) else [s for v in (x.values() if isinstance(x, dict) else x if isinstance(x, list) else []) for s in strings(v)]
+
+    at: dict[tuple, dict] = {}
+    for x in (x for d in docs.values() for x in d.get("damaged") or []):
+        path = x.get("path") or x["file"]
+        same = at.setdefault((path.lower(), repr(x["seconds_at"])), {"path": Path(path), "seconds_at": x["seconds_at"], "handled": set()})
+        same["handled"] |= set(x.get("handled") or [])
+    found = [*at.values()]
+    names = {x["path"].name.lower() for x in found}
+    given = {Path(s) for s in strings(docs) if len(s) < 1000 and Path(s).is_absolute() and Path(s).name.lower() in names} if found else set()
+    return [{**x, "file": name} for x, name in zip(found, io.names_apart([*(x["path"] for x in found), *given]))]
+
+
 def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int = 5,
           b_offset: int = 0) -> tuple[str, dict]:
     """docs 키: align, chroma, onset, balance, ab, richness(A 쪽과 A/B) + b_chroma, b_onset, b_balance(B 쪽, 선택).
@@ -89,6 +110,9 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
     if off:
         L.append(f"- 마디 짝: A의 n마디 ↔ B의 n{off:+d}마디(b_measure_offset {off}). 표의 마디 번호는 A 기준, "
                  "괄호 안이 B 번호")
+    hurt = _damaged(docs)
+    if hurt:
+        L.append(f"- 경고: {damage_text(hurt)}")
     L.append("")
     summary: dict[str, Any] = {}
     if off:
@@ -106,6 +130,8 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
             L.append(f"- 마디·박 경계 옮기기: {md['text']}")
         for w in c.get("warnings") or []:
             L.append(f"- 경고: {w}")
+        if al.get("stereo"):
+            L.append(f"- {al['stereo']['warning']}.")
         L.append("")
         summary["offset_sec"] = al.get("offset_sec")
         if al.get("mapping_used"):
@@ -219,6 +245,13 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
     def who(side: str) -> str:
         return "" if not has_b else ("A: " if side == "a" else "B: ")
 
+    def silent(name: str, ms: list, lost: list, start: str, side: str) -> None:
+        """The measures in which one side alone is silent, and those that only read as silent because left and right cancel."""
+        for head, note, got in ((f"{name}만 무음인 마디", "", ms), (f"좌우 상쇄로 무음처럼 읽힌 {name} 마디", "왼쪽과 오른쪽에는 소리가 있다, ", lost)):
+            if got:
+                L.append(f"{start}{head} {len(got)}개({note}크로마 점수와 따로 봄): " + ", ".join(own(m, side) for m in got[:12])
+                         + (" …" if len(got) > 12 else ""))
+
     L.append("## 하위 마디")
     L.append("")
     for doc, side, pre in ((ch, "a", ""), (bch, "b", "b_")):
@@ -232,10 +265,8 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
         summary[pre + "chroma_bottom"] = [x["measure"] for x in doc.get("bottom", [])[:top_n]]
         sil = doc.get("one_sided_silence") or []
         for nm, side_name in (("render", "렌더"), ("original", "원곡")):
-            ms = [x["measure"] for x in sil if x["silent"] == nm]
-            if ms:
-                L.append(f"{who(side)}{side_name}만 무음인 마디 {len(ms)}개(크로마 점수와 따로 봄): "
-                         + ", ".join(own(m, side) for m in ms[:12]) + (" …" if len(ms) > 12 else ""))
+            ms, gone = [x["measure"] for x in sil if x["silent"] == nm], measures_of(doc.get("stereo"), nm)
+            silent(side_name, [m for m in ms if m not in gone], [m for m in ms if m in gone], who(side), side)
         summary[pre + "one_sided_silence"] = len(sil)
         if doc.get("stereo"):
             L.append(f"{who(side)}{doc['stereo']['warning']}.")
@@ -256,6 +287,8 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
             from .onset import left_out_line
             L.append(f"{who(side)}{left_out_line({**gone, 'measures': [own(m, side) for m in gone['measures']]})}")
             summary[pre + "onset_nothing_to_compare"] = gone["count"]
+        if doc.get("stereo"):
+            L.append(f"{who(side)}{doc['stereo']['warning']}.")
         summary[pre + "onset_mean_f"] = doc.get("mean_f")
         L.append("")
     if ab:
@@ -268,10 +301,12 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
             L.append(f"(B에 짝이 없어 건너뛴 A 마디 {len(sk)}개: " + ", ".join(str(v) for v in sk[:10])
                      + (" …" if len(sk) > 10 else "") + ")")
         for nm in ("a", "b"):
-            ms = [x["measure"] for x in (ab.get("one_sided_silence") or []) if x["silent"] == nm]
-            if ms:
-                L.append(f"{nm.upper()}만 무음인 마디 {len(ms)}개(크로마 점수와 따로 봄): "
-                         + ", ".join(own(m, "a") for m in ms[:12]) + (" …" if len(ms) > 12 else ""))
+            ms = [(x["measure"], x.get("b_measure", x["measure"]) if nm == "b" else x["measure"])
+                  for x in (ab.get("one_sided_silence") or []) if x["silent"] == nm]
+            gone = measures_of(ab.get("stereo"), nm)
+            silent(nm.upper(), [m for m, at in ms if at not in gone], [m for m, at in ms if at in gone], "", "a")
+        if ab.get("stereo"):
+            L.append(f"{ab['stereo']['warning']}.")
         summary["ab_mean"] = ab.get("mean_score")
         summary["ab_one_sided_silence"] = len(ab.get("one_sided_silence") or [])
         summary["ab_skipped_count"] = len(sk)
@@ -289,16 +324,22 @@ def build(title: str, docs: dict[str, dict], paths: dict[str, str], top_n: int =
         L.append(f"- 대역 세기 차(렌더−원곡, 전체 세기 차 {_f(sm.get('level_offset_db'), 1)}dB를 뺀 값): "
                  f"저(<{_f(lo, 0)}Hz) {_f(rel.get('low'), 1)}dB, 중 {_f(rel.get('mid'), 1)}dB, "
                  f"고(≥{_f(hi, 0)}Hz) {_f(rel.get('high'), 1)}dB")
-        sil = sm.get("silent_measures") or []
-        if sil:
-            L.append(f"- 렌더나 원곡이 무음이라 세기 차에서 뺀 마디 {len(sil)}개: "
-                     + ", ".join(own(x["measure"], "a") for x in sil[:12]) + (" …" if len(sil) > 12 else ""))
+        gone = {side: measures_of(ri.get("stereo"), side) for side in ("render", "original")}
+        lost = {x["measure"] for x in sm.get("silent_measures") or []
+                if any(x["measure"] in gone[side] for side in gone if x["silent"] in (side, "both"))}
+        for head, note, got in (("렌더나 원곡이 무음이라 세기 차에서 뺀 마디", "", [x for x in sm.get("silent_measures") or [] if x["measure"] not in lost]),
+                                ("좌우 상쇄로 무음처럼 읽혀 세기 차에서 뺀 마디", "(왼쪽과 오른쪽에는 소리가 있다)",
+                                 [x for x in sm.get("silent_measures") or [] if x["measure"] in lost])):
+            if got:
+                L.append(f"- {head} {len(got)}개{note}: " + ", ".join(own(x["measure"], "a") for x in got[:12]) + (" …" if len(got) > 12 else ""))
+        if ri.get("stereo"):
+            L.append(f"- {ri['stereo']['warning']}.")
         L += ["", "가장 빈 마디(음 시작 비율 낮은 순):"]
         for i, x in enumerate((ri.get("emptiest") or [])[:top_n], start=1):
             br = x.get("band_db_rel") or {}
             L.append(f"{i}. {own(x['measure'], 'a')} — 음 시작 {x.get('render_onsets')}/{x.get('orig_onsets')}개"
                      f"(비율 {_f(x.get('onset_ratio'), 2)}), "
-                     + ("무음이라 세기 차 없음" if x.get("silent") else
+                     + ("좌우 상쇄라 세기 차 없음" if x["measure"] in lost else "무음이라 세기 차 없음" if x.get("silent") else
                         f"대역 모양 차 저 {_f(br.get('low'), 1)} / 중 {_f(br.get('mid'), 1)} / 고 "
                         f"{_f(br.get('high'), 1)}dB"))
         L.append("")

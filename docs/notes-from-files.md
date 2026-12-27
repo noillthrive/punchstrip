@@ -29,7 +29,8 @@ beyond the voices asked for are listed in `dropped`. A pitched note that rings p
 - **`in_pick`**: in `score_put_notes` one value: a reference track number, a voice number (1 = the first) or a part name.
   In `score_replace_range` an object: score part -> voice, track or part of the file; `{"melody": "notes"}` for a file with one list.
 - **`pitch_mode`** works as for inline notes: `"sounding"` for anything that came from the reference. With a `score_notes`
-  file it reads `sounding_pitch`, and silent notes are left out (`skipped_silent`).
+  file it reads `sounding_pitch`, and silent notes are left out (`skipped_silent`). The marks of `score_notes` (`role`) are not
+  read: a signature in the file is written as ordinary notes.
 - **Reply**: counts, not notes. Per part `read`, `written`, `first`, `last`, `chars_before`, `chars`, `limit`, `over_by`.
   Check `written`: an empty list in the file is not an error, and `score_replace_range` then empties the part. A file
   that `max` cut short gives the warning `in_json_truncated`: write it again without `max`.

@@ -30,10 +30,12 @@ from __future__ import annotations
 
 import csv
 import logging
+import math
 from pathlib import Path
 
 from . import io
 from .io import EarError, r
+from .stereo import ranges
 
 log = logging.getLogger("mabiear.vocal")
 
@@ -100,9 +102,42 @@ def _name(p: int) -> str:
     return io.PITCH_NAMES[p % 12] + str(p // 12 - 1)
 
 
+def check_inside(notes: list[dict], tmap, trans: list[dict], whole) -> None:
+    """Refuses a score that cannot be compared because the time map places it outside the recording.
+
+    The recording starts at second 0. Its end is not known here, only the last note sung: a score note after that may belong to
+    an ending without a voice. Those are refused only when no note of the whole file (whole() -> notes) meets the singing."""
+    sung = max(g["off"] for g in trans)
+
+    def meets(rows):
+        return any(b > 0 and a < sung for a, b in (tmap.span(n["tick"], n["len"]) for n in rows))
+
+    starts, ends = zip(*(tmap.span(n["tick"], n["len"]) for n in notes))
+    info = {"first_note_sec": r(min(starts)), "last_note_end_sec": r(max(ends)), "transcription_end_sec": r(sung)}
+    if max(ends) <= 0:
+        raise EarError("BAD_ARGUMENT", f"악보의 음이 모두 녹음이 시작하기 전에 놓였습니다(마지막 음이 {max(ends):.2f}초에 끝남). "
+                       "시간 지도를 확인하세요(first_downbeat_sec는 초 단위).", info)
+    if not meets(notes) and not meets(whole()):
+        raise EarError("BAD_ARGUMENT", f"악보의 음이 노래 구간과 겹치지 않습니다(악보 {min(starts):.2f}~{max(ends):.2f}초, 전사 끝 {sung:.2f}초). "
+                       "시간 지도를 확인하세요(first_downbeat_sec는 초 단위).", info)
+
+
+def remarks(t: dict) -> list[str]:
+    """What the reader of the two shares has to know about the totals t: why nothing was compared, what else a share counts."""
+    out = []
+    if not t["voice_heard"]:
+        out.append("고른 악보 음과 같은 때에 들린 노래가 하나도 없어 견준 음이 없다. 시간 지도(first_downbeat_sec는 초 단위)와 "
+                   "마디 범위(from_measure·to_measure)를 확인한다")
+    if t.get("sung_outside_range"):
+        out.append(f"녹음→악보는 고른 마디 밖에서 부른 음 {t['sung_outside_range']}개도 악보에 없는 음으로 센 값이다")
+    return out
+
+
 def run_vocal_agreement(trans: list[dict], notes: list[dict], tmap, sections: list[dict], key_pcs: set | None,
                         key_name: str | None, min_note_sec: float = 0.12, slide_cents: float = 40.0,
-                        head_sec: float = 1.0, tol_ticks: int = 24, exclude: list | None = None) -> dict:
+                        head_sec: float = 1.0, tol_ticks: int = 24, exclude: list | None = None,
+                        measures: tuple[int | None, int | None] = (None, None)) -> dict:
+    """measures: the range (first, last) the notes were chosen from. It changes no count: it names the sung notes outside it."""
     import bisect
 
     import numpy as np
@@ -126,9 +161,12 @@ def run_vocal_agreement(trans: list[dict], notes: list[dict], tmap, sections: li
     ons = [g["on"] for g in kept]
 
     # score -> recording
-    s2r = []
+    s2r, before = [], []
     for n in notes:
         t0, t1n = tmap.span(n["tick"], n["len"])
+        if t1n <= 0:                                        # over before the recording starts: no voice could be heard there
+            before.append(tmap.pos(n["tick"])[1])
+            continue
         t1 = t0 + min(t1n - t0, head_sec)
         i = bisect.bisect_left(ons, t0 - 5.0)
         cands = []
@@ -192,6 +230,8 @@ def run_vocal_agreement(trans: list[dict], notes: list[dict], tmap, sections: li
                     "recording_to_score_pct": r(100 * sum(x["covered"] for x in b) / len(b), 1) if b else None})
     heard = [x for x in s2r if x["voice_heard"]]
     offs = [x["onset_offset_ms"] for x in s2r if x["onset_offset_ms"] is not None]
+    lo, hi = (d if m is None else m for m, d in zip(measures, (-math.inf, math.inf)))
+    beyond = sum(not x["covered"] and not lo <= x["measure"] <= hi for x in r2s)
     octs = {}
     for x in s2r:
         if x["octave_relation"] is not None:
@@ -204,7 +244,9 @@ def run_vocal_agreement(trans: list[dict], notes: list[dict], tmap, sections: li
              "transcribed_notes": len(trans), "ignored_short": ign_short, "ignored_out_of_key_slides": ign_slide,
              "excluded_measures": exclude,
              "onset_offset_ms_median": r(float(np.median(offs)), 0) if offs else None,
-             "octave_relation_score_minus_sung": octs}
+             "octave_relation_score_minus_sung": octs,
+             **({"sung_outside_range": beyond} if beyond else {}),
+             **({"outside_recording": {"notes": len(before), "measures": ranges(sorted(set(before)))}} if before else {})}
     for x in s2r:
         x["section"] = sec_of(x["measure"])
     for x in r2s:
@@ -225,6 +267,8 @@ def markdown(doc: dict) -> str:
              f"악보→녹음 **{t['agree']}/{t['voice_heard']}** ({t['score_to_recording_pct']}%, 목소리가 들린 음 중 같은 음이름), "
              f"녹음→악보 **{t['covered']}/{t['sung_notes']}** ({t['recording_to_score_pct']}%). 짧은 음 {t['ignored_short']}개·"
              f"조 밖 슬라이드 {t['ignored_out_of_key_slides']}개는 뺐다(조: {doc['key']['used']}).", "",
+             *(x for s in remarks(t) for x in (s + ".", "")),
+             *([doc["marked"]["text"] + ".", ""] if doc.get("marked") else []),
              "## 구간별", "", "| 구간 | 마디 | 악보→녹음 | % | 녹음→악보 | % |", "|---|---|---:|---:|---:|---:|"]
     for s in doc["sections"]:
         lines.append(f"| {s['name']} | {s['from_measure']}–{s['to_measure']} | {s['agree']}/{s['voice_heard']} | "

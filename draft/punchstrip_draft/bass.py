@@ -3,14 +3,16 @@
 mabi-ear's `stem_bass_notes` joins same-pitch notes that touch. That is right for a held note that pYIN broke up, and
 wrong for an eighth-note bass line on one pitch, where the merge loses a large part of the notes.
 Rule here (split_repeats): two touching same-pitch notes stay two notes when the passage around them is re-struck
-(most touching same-pitch pairs there show a level rise at the later note); otherwise they are one held note, exactly
+(most touching same-pitch pairs there show a level rise at the later note), or when the odd partials of the lower octave
+come or go there, on the grid (an octave leap that the tracker read as one pitch); otherwise they are one held note, exactly
 as mabi-ear merges them. On the songs it was measured on, the rule is never worse than merging everything and far better
 where the bass repeats one pitch in eighths. It does not always decide right, so the report asks about long
 runs of one bass pitch, and the manifest's bass.repeats sets split / merge / none per bar range.
 
 Flags (per note and per bar, for the report):
 - LOW_NOTE: written pitch <= B1 (MIDI 35): pYIN is unreliable this low (octave errors, 5-string low B).
-- OCTAVE_AMBIGUOUS: mabi-ear's spectral octave check.
+- OCTAVE_AMBIGUOUS: mabi-ear's spectral octave check, or a note the octave detector listed or moved. OCTAVE_MOVED_ONLY
+  beside it: moved, and nothing else in doubt; the report's warning leaves those out.
 - BASS_UNTRACKED: the bass stem is loud in a bar but few frames carry a pitch (very low or distorted bass).
 """
 from __future__ import annotations
@@ -63,6 +65,11 @@ STYLE_SHARE = 0.4      # share of re-attacking pairs that marks a passage as re-
 STYLE_WIN = 5.0        # seconds each side: the passage the style is judged on
 STRICT_RISE = None     # None: in a held passage every repeat merges; a number (dB) would keep those with a detected onset
                        # that rises this much, which is no better on any song measured
+LEAP_DB = 14.0         # dB: the odd partials stand this much higher on one side of the later note's start than on the other
+                       # (features.tone_changes): a leap of an octave, where other such leaps are near
+LEAP_FULL_DB = -2.0    # ... and one that needs no other: they are all there on one side (this or more over the weaker of
+LEAP_BARE_DB = -18.0   # their neighbours) and gone on the other (this or less)
+ON_GRID = 0.35         # cells: a leap further than this from the nearest grid cell is none
 
 
 def split_repeats(raw: list[dict], level_db=None, hop: float = 0.05, mode: str = "split",
@@ -73,21 +80,39 @@ def split_repeats(raw: list[dict], level_db=None, hop: float = 0.05, mode: str =
     Split rule: for every touching same-pitch pair, the re-attack strength is the level rise at the later note
     (_rise, 11.6 ms envelope). The passage around it (+-5 s) is 're-struck' when >= 40 % of its touching pairs rise
     >= 1.5 dB (in an eighth-note bass line about three pairs in four do, among held notes about one in ten). In a
-    re-struck passage every repeat stays; in a held passage the repeats merge (STRICT_RISE)."""
+    re-struck passage every repeat stays; in a held passage the repeats merge (STRICT_RISE).
+    A leap of an octave that pYIN read as one pitch is a touching same-pitch pair too, often at an even level. So a pair
+    also stays when the odd partials of the lower octave come or go at the later note (its `tone_change`): when they are
+    plainly there on one side and gone on the other (LEAP_FULL_DB, LEAP_BARE_DB), or when they differ by LEAP_DB and the
+    passage is one of such leaps: the same share of its other measured pairs, in the same window. A pair is no evidence
+    for itself. A held note whose tone changes without that merges, and so does a change off the grid (`off_grid`, the
+    later note's distance to the nearest cell, in cells: ON_GRID)."""
     raw = sorted(raw, key=lambda x: x["t0"])
     pairs = []
     for a, b in zip(raw[:-1], raw[1:]):
         if a["pitch"] == b["pitch"] and b["t0"] - a["t1"] <= gap:
-            pairs.append((b["t0"], _rise(level_db, hop, b["t0"])))
-    pt = np.array([t for t, _ in pairs]) if pairs else np.zeros(0)
-    pr = np.array([r for _, r in pairs]) if pairs else np.zeros(0)
-    song_share = float(np.mean(pr >= STYLE_RISE)) if len(pr) else 0.0
+            pairs.append((b["t0"], _rise(level_db, hop, b["t0"]), b.get("tone_change")))
 
-    def restruck(t):
-        m = np.abs(pt - t) <= STYLE_WIN
-        if m.sum() < 5:
-            return song_share >= STYLE_SHARE
-        return float(np.mean(pr[m] >= STYLE_RISE)) >= STYLE_SHARE
+    def style(rows, limit):
+        """Is the passage around t one where the pairs [(t, value)] often reach the limit?"""
+        pt, pv = np.array([t for t, _ in rows]), np.array([v for _, v in rows])
+
+        def at(t, itself=True):
+            """itself: the pair at t counts too"""
+            use = np.full(len(pt), True) if itself else pt != t
+            m = use & (np.abs(pt - t) <= STYLE_WIN)
+            m = m if m.sum() >= 5 else use                 # too few near it: the whole song's
+            return bool(m.any()) and float(np.mean(pv[m] >= limit)) >= STYLE_SHARE
+        return at
+    restruck = style([(t, r) for t, r, _ in pairs], STYLE_RISE)
+    leaps_near = style([(t, c[0] - c[1]) for t, _, c in pairs if c is not None], LEAP_DB)
+
+    def leap(x):
+        if not x.get("tone_change") or x.get("off_grid", 0.0) > ON_GRID:
+            return False
+        full, bare = x["tone_change"]
+        return (full >= LEAP_FULL_DB and bare <= LEAP_BARE_DB
+                or full - bare >= LEAP_DB and leaps_near(x["t0"], itself=False))
 
     out: list[dict] = []
     merged = kept = 0
@@ -96,7 +121,7 @@ def split_repeats(raw: list[dict], level_db=None, hop: float = 0.05, mode: str =
         if out and out[-1]["pitch"] == x["pitch"] and x["t0"] - out[-1]["t1"] <= gap:
             r = _rise(level_db, hop, x["t0"])
             md = next((m for a, b, m in overrides if a <= x["t0"] < b), mode)
-            if restruck(x["t0"]):
+            if restruck(x["t0"]) or leap(x):
                 attack = True
             else:
                 attack = STRICT_RISE is not None and bool(x.get("onset")) and r >= STRICT_RISE
@@ -114,11 +139,19 @@ def split_repeats(raw: list[dict], level_db=None, hop: float = 0.05, mode: str =
     return out, merged, kept
 
 
+def _off_grid(grid: Grid, t: float) -> float:
+    """Distance from t to the nearest grid cell, in cells."""
+    i, c = grid.snap(t)
+    b = grid.bars[i]
+    return abs(t - grid.cell_time(i, c)) * b.cells / (b.end - b.start)
+
+
 def build(grid: Grid, raw: dict, level_db=None, hop: float = 0.05, mode: str = "split",
           overrides=()) -> tuple[list[Note], dict]:
     """overrides: [(t0, t1, 'split' | 'merge' | 'none')] (manifest bass.repeats, in seconds)."""
     gap = 60.0 / grid.quarter_bpm / 8          # a 32nd note
-    notes_raw, merged, kept = split_repeats(raw.get("notes", []), level_db, hop, mode, gap, overrides)
+    timed = [{**n, "off_grid": _off_grid(grid, n["t0"])} for n in raw.get("notes", [])]
+    notes_raw, merged, kept = split_repeats(timed, level_db, hop, mode, gap, overrides)
     placed = []
     for x in notes_raw:
         tags = []
@@ -156,6 +189,8 @@ def one_pitch_runs(grid: Grid, notes: list[Note], min_bars: int = 2) -> list[tup
     return runs
 
 
+MOVED_ONLY = "OCTAVE_MOVED_ONLY"      # beside OCTAVE_AMBIGUOUS: the note is on that count because it was moved, nothing else
+                                      # puts its octave in doubt
 DOUBTS = {"listed_19": "THIRD_HARMONIC_SUSPECT", "listed_12": "OCTAVE_HIGH_SUSPECT"}      # list of apply_detectors -> tag
 
 
@@ -188,7 +223,8 @@ def below_game(notes: list[Note]) -> list[Note]:
 
 
 def bar_flags(grid: Grid, notes: list[Note], raw: dict, feats: dict | None, answered=None) -> list[dict]:
-    """Per bar: n notes, low-note share, octave-ambiguous share, repeats kept (counted at the later note of a pair) and
+    """Per bar: n notes, low-note share, octave-ambiguous notes (`amb`; `amb_moved` = those among them that are there only
+    because the octave detector moved them: they are counted, and raise no warning), repeats kept (counted at the later note of a pair) and
     'repeat_pair' (either note of such a pair is in the bar, or the earlier one lasts through it), and 'untracked'
     (loud bass stem, few pitched frames). A kept repeat whose earlier note is not on the line any more (two notes on one
     tick, a detector or the manifest) is no repeat, whatever pitch the note now before it was moved to: the two were
@@ -202,7 +238,7 @@ def bar_flags(grid: Grid, notes: list[Note], raw: dict, feats: dict | None, answ
     those ranges, and as low notes those whose pitch an entry gave. Without it the flags describe the line as written."""
     asked = answered is not None
     told = lambda a, b: asked and any(x <= a + 1e-6 and b <= y + 1e-6 for x, y in answered)        # noqa: E731
-    out = [{"bar": b.n, "notes": 0, "low": 0, "amb": 0, "repeats": 0, "repeats_octave_apart": 0,
+    out = [{"bar": b.n, "notes": 0, "low": 0, "amb": 0, "amb_moved": 0, "repeats": 0, "repeats_octave_apart": 0,
             "repeat_pair": False, "level_db": None,
             "voiced_share": None, "sub_share": None, "untracked": False, "one_pitch": False} for b in grid.bars]
     for a, b in one_pitch_runs(grid, notes):
@@ -214,6 +250,7 @@ def bar_flags(grid: Grid, notes: list[Note], raw: dict, feats: dict | None, answ
             out[k]["notes"] += 1
             out[k]["low"] += "LOW_NOTE" in n.tags and not (asked and PITCH_GIVEN in n.tags)
             out[k]["amb"] += "OCTAVE_AMBIGUOUS" in n.tags
+            out[k]["amb_moved"] += "OCTAVE_AMBIGUOUS" in n.tags and MOVED_ONLY in n.tags
     seq = sorted(notes, key=lambda n: n.tick)
     near = lambda p, n: n.tick - p.end <= 2 * grid.bars[0].cell_ticks  # noqa: E731
     for i, n in enumerate(seq):
@@ -319,8 +356,9 @@ def beside_lowered(notes, lowered, both, room) -> list[bool]:
 def apply_detectors(grid: Grid, notes: list[Note], raw: dict, det: dict | None, voiced: list, on) -> tuple[list[Note], dict]:
     """Bass detectors (both on by default; `--no-try bass` omits the added attacks, `--no-try bass-octave` the octave
     correction).
-    voiced: per bar the pYIN voiced share among loud frames (bar_flags), None when the bar is quiet. Only bars with a
-    share under 0.5 are touched (pYIN lost the bass there). det: the bass_detect stage result (None: skipped).
+    voiced: per bar the pYIN voiced share among loud frames (bar_flags), None when the bar is quiet. Notes are added
+    and moved down only in bars with a share under 0.5 (pYIN lost the bass there); bass-octave moves notes up in any bar.
+    det: the bass_detect stage result (None: skipped).
     - bass: a cell with no note start whose signal tests found a low re-struck note gets a one-cell note (velocity 85,
       tag ATTACK_ADDED); the note before it is cut there.
     - bass-octave: a note whose waveform repeats more clearly at twice its period moves down an octave (tag
@@ -337,10 +375,14 @@ def apply_detectors(grid: Grid, notes: list[Note], raw: dict, det: dict | None, 
       later, its test `both` = the waveform repeats at both periods) is listed the same way (tag OCTAVE_HIGH_SUSPECT,
       `listed_12`, `listed_12_at` with the pitch an octave lower). It is not moved either: a true high note reads the
       same.
+      A note whose partials refute the written octave (the stage's `higher`: only its even partials sound) moves an
+      octave up (tag OCTAVE_RAISED, counted as `raised`), in any bar: the test needs no voiced share. A note whose
+      partials show a low note with its first partial lost (`low_body`) is lowered as one its period lowers.
     The would-be counts are reported also when a detector is off (the report's suggestion)."""
     on = [d for d in on if d in ("bass", "bass-octave")]
     info = {"on": on, "bass": {"ran": False, "added": 0, "would_add": 0, "sign": False},
-            "bass-octave": {"ran": False, "lowered": 0, "would_lower": 0, "followed_late": 0, "would_follow_late": 0,
+            "bass-octave": {"ran": False, "lowered": 0, "would_lower": 0, "raised": 0, "would_raise": 0,
+                            "followed_late": 0, "would_follow_late": 0,
                             "listed_19": 0, "would_list_19": 0, "listed_19_at": [],
                             "listed_12": 0, "would_list_12": 0, "listed_12_at": [], "sign": False}}
     if not det:
@@ -372,10 +414,11 @@ def apply_detectors(grid: Grid, notes: list[Note], raw: dict, det: dict | None, 
         same = {float(m.raw_sec) for m in notes if m.pitch == n.pitch and float(n.raw_sec) < float(m.raw_sec) < t1}
         return next_onset([t for t in onsets if t not in same], n.raw_sec)
     rows = [usable_row(_row(octs, row_of[id(n)]), n.raw_sec, next_of(n)) for n in seq]
-    test = [(bool(o.get("lower")), bool(o.get("lean") or o.get("lean_late")),
+    test = [(bool(o.get("lower") or o.get("low_body")), bool(o.get("lean") or o.get("lean_late")),
              bool(o) and poor(n.bar) and 35 <= n.pitch <= 47) for n, o in zip(seq, rows)]
     low = follow_lowered([(n.sec, n.sec_end, n.pitch) for n in seq], *zip(*test)) if seq else []
     lows = [n for n, x in zip(seq, low) if x]
+    highs = [n for n, o, x in zip(seq, rows, low) if o.get("higher") and not x]
     late = sum(1 for o, x in zip(rows, low) if x and o.get("lean_late"))
     thirds = [n for n, x, (_, _, el), o in zip(seq, low, test, rows) if not x and el and o.get("third")]
     line = {id(n): (n.pitch, x, el and bool(o.get("both"))) for n, x, (_, _, el), o in zip(seq, low, test, rows)}
@@ -383,6 +426,10 @@ def apply_detectors(grid: Grid, notes: list[Note], raw: dict, det: dict | None, 
         for n in lows:
             n.pitch -= 12
             n.tags = n.tags + ["OCTAVE_LOWERED"]
+            update_low_tag(n)
+        for n in highs:
+            n.pitch += 12
+            n.tags = n.tags + ["OCTAVE_RAISED"]
             update_low_tag(n)
         for n in thirds:                 # listed, left as written
             n.tags = n.tags + ["THIRD_HARMONIC_SUSPECT"]
@@ -392,8 +439,9 @@ def apply_detectors(grid: Grid, notes: list[Note], raw: dict, det: dict | None, 
                 continue
             amb = bool(interp[k]) or "pyin_octave_jumps" in (raws[k].get("octave_reasons") or [])
             tags = [t for t in n.tags if t != "OCTAVE_AMBIGUOUS"]
-            flagged = "OCTAVE_LOWERED" in tags or "THIRD_HARMONIC_SUSPECT" in tags
-            n.tags = tags + (["OCTAVE_AMBIGUOUS"] if amb or flagged else [])
+            doubt = amb or "THIRD_HARMONIC_SUSPECT" in tags
+            moved = "OCTAVE_LOWERED" in tags or "OCTAVE_RAISED" in tags
+            n.tags = tags + (["OCTAVE_AMBIGUOUS"] if doubt or moved else []) + ([MOVED_ONLY] if moved and not doubt else [])
     if "bass" in on and adds:
         for i, c, p in adds:
             t = grid.cell_time(i, c)
@@ -418,13 +466,14 @@ def apply_detectors(grid: Grid, notes: list[Note], raw: dict, det: dict | None, 
     info["bass"] = {"ran": "bass" in on, "added": len(adds) if "bass" in on else 0, "would_add": len(adds),
                     "sign": "bass" not in on and _sign(len(adds), total)}
     info["bass-octave"] = {"ran": "bass-octave" in on, "lowered": len(lows) if "bass-octave" in on else 0,
-                           "would_lower": len(lows), "followed_late": late if "bass-octave" in on else 0,
+                           "would_lower": len(lows), "raised": len(highs) if "bass-octave" in on else 0,
+                           "would_raise": len(highs), "followed_late": late if "bass-octave" in on else 0,
                            "would_follow_late": late,
                            "listed_19": len(thirds) if "bass-octave" in on else 0, "would_list_19": len(thirds),
                            "listed_19_at": listing(thirds, THIRD_SEMITONES) if "bass-octave" in on else [],
                            "listed_12": len(beside) if "bass-octave" in on else 0, "would_list_12": len(beside),
                            "listed_12_at": listing(beside, 12) if "bass-octave" in on else [],
-                           "sign": "bass-octave" not in on and _sign(len(lows), total)}
+                           "sign": "bass-octave" not in on and _sign(len(lows) + len(highs), total)}
     return notes, info
 
 
@@ -471,7 +520,7 @@ def next_onset(onsets: list[float], t: float) -> float:
 def usable_row(o: dict, t0: float, end: float) -> dict:
     """The stage's test row of a note detected at t0 without the results whose window runs past `end` (where the
     note's sound ends in the draft): the onset window (lower, lean, third, both) ends at win_end, the later window
-    (lean_late) at late_end."""
+    (lean_late) at late_end, the body (higher, low_body) at body_end."""
     if not o:
         return o
     o = dict(o)
@@ -480,6 +529,8 @@ def usable_row(o: dict, t0: float, end: float) -> dict:
         o.update(lower=False, lean=False, third=False, both=False)
     if o.get("lean_late") and float(o.get("late_end") or t0 + LATE_END_SEC) > end + 5e-4:
         o["lean_late"] = False
+    if float(o.get("body_end") or t0) > end + 5e-4:
+        o.update(higher=False, low_body=False)
     return o
 
 

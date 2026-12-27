@@ -642,6 +642,12 @@ public final class Project {
 		return l;
 	}
 
+	/** Start tick → what the note there is recognised as, for the notes of the whole part that are no part of the music ({@link NoteRole}). */
+	public Map<Integer, NoteRole> noteRoles(int track, String part) {
+		track(track); // refuses a number that is no track
+		return NoteRole.of(this, track, Part.of(part));
+	}
+
 	private static long[] range(MeasureMap map, int from, int to) {
 		if (from < 1 || to < from) {
 			throw new EngineException(BAD_ARGUMENT, "마디 범위가 틀림: " + from + "~" + to + " (1 이상, from ≤ to)",
@@ -698,12 +704,16 @@ public final class Project {
 		return idx[0];
 	}
 
-	/** 트랙 값을 바꾼다. 악기가 바뀌면 MML(템포 배치)이 바뀔 수 있어 다시 생성한다. */
-	public TrackSummary setTrack(int track, TrackChanges c) {
+	/** {@code track_set}: the track after the change and what the caller should know about it. */
+	public record TrackSet(TrackSummary track, List<String> warnings) {}
+
+	/**
+	 * 트랙 값을 바꾼다. 악기가 바뀌면 MML(템포 배치)이 바뀔 수 있어 다시 생성한다. 마무리한 악보에서 시그니처를 내는 악기를 바꾸는 것은
+	 * 허락(changeFinalized)이 있어야 한다({@link FinishedGuard}). 음은 어느 쪽이든 그대로다.
+	 */
+	public TrackSet setTrack(int track, TrackChanges c, String rank, boolean changeFinalized) {
 		track(track);
-		if (c == null) {
-			return summary(track);
-		}
+		CharLimits.rank(rank);
 		if (c.name() != null) {
 			checkName(c.name());
 		}
@@ -724,8 +734,11 @@ public final class Project {
 		}
 		boolean scoreChange = c.name() != null || c.program() != null || c.songProgram() != null || c.panpot() != null
 				|| c.volume() != null;
+		List<String> warnings = new ArrayList<>();
 		if (scoreChange) {
-			mutate(() -> {
+			// with a song_rule of its own the call is judged by that one, before and after
+			WriteOptions options = new WriteOptions(rank, c.songRule(), changeFinalized);
+			warnings.addAll(writeNotes(new FinishedGuard(this, List.of(track), options), Write.plain(), () -> {
 				MMLTrack t = score.getTrack(track - 1);
 				if (c.name() != null) {
 					t.setTrackName(c.name());
@@ -742,12 +755,12 @@ public final class Project {
 				if (c.volume() != null) {
 					t.setVolume(c.volume());
 				}
-			});
+			}).warnings());
 		}
 		if (c.songRule() != null) {
 			trackSongRule.put(track, c.songRule());
 		}
-		return summary(track);
+		return new TrackSet(summary(track), warnings);
 	}
 
 	private static void checkName(String name) {
@@ -1376,9 +1389,11 @@ public final class Project {
 		Integer sMin = null;
 		Integer sMax = null;
 		int silent = 0;
+		int velocity0 = 0;
 		for (Part p : Part.values()) {
 			int prog = soundingProgram(t, p);
 			for (MMLNoteEvent e : t.getMMLEventAtIndex(p.index()).getMMLNoteEventList()) {
+				velocity0 += e.getVelocity() == 0 ? 1 : 0;
 				int s = SoundingPitch.soundingOf(prog, e.getNote() + 12);
 				if (s == SoundingPitch.SILENT) {
 					silent++;
@@ -1390,7 +1405,8 @@ public final class Project {
 		}
 		return new TrackStats(n, t.getTrackName(), t.getProgram(), chars, limits, ruleOf(n),
 				rankText, t.getPlayTime(), SoundingPitch.summary(t.getProgram()), sMin,
-				sMin == null ? null : NoteSpec.pitchName(sMin), sMax, sMax == null ? null : NoteSpec.pitchName(sMax), silent);
+				sMin == null ? null : NoteSpec.pitchName(sMin), sMax, sMax == null ? null : NoteSpec.pitchName(sMax), silent,
+				velocity0, FinishedGuard.padding(t).size());
 	}
 
 	/** {@code rank.properties}의 RANK_1(멜로디, 화음1, 화음2). */
@@ -2201,10 +2217,11 @@ public final class Project {
 		}
 	}
 
-	/** cut: warnings of {@link #mutate}; over, fewerRanks: {@link FinishedGuard.Checked}; snapshot: null when none was asked for. */
-	record Written(List<String> cut, List<String> over, List<String> fewerRanks, Snapshots.SnapshotInfo snapshot) {
+	/** cut: warnings of {@link #mutate}; over, fewerRanks, touched: {@link FinishedGuard.Checked}; snapshot: null when none was asked for. */
+	record Written(List<String> cut, List<String> over, List<String> fewerRanks, List<String> touched, Snapshots.SnapshotInfo snapshot) {
 		List<String> guarded() {
-			List<String> l = new ArrayList<>(over);
+			List<String> l = new ArrayList<>(touched);
+			l.addAll(over);
 			l.addAll(fewerRanks);
 			return l;
 		}
@@ -2231,7 +2248,7 @@ public final class Project {
 			}
 			FinishedGuard.Checked c = guard.check(w.origin(), w.strict(), w.reportOnly());
 			String label = w.snapshot().get();
-			return new Written(cut, c.over(), c.fewerRanks(), label == null ? null : engine.snapshots().snapshot(state, label, sides));
+			return new Written(cut, c.over(), c.fewerRanks(), c.touched(), label == null ? null : engine.snapshots().snapshot(state, label, sides));
 		} catch (RuntimeException e) {
 			backTo(before);
 			throw e;

@@ -16,6 +16,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import mabibridge.engine.EditResult;
+import mabibridge.engine.NoteRole;
 import mabibridge.engine.NoteSpec;
 import mabibridge.engine.NoteView;
 import mabibridge.engine.Project;
@@ -41,7 +42,8 @@ final class ScoreTools {
 	static void register(ToolRegistry r) {
 		r.add("score_notes",
 				"악보 한 트랙·한 파트의 음표를 마디 범위로 본다(시작 틱이 범위 안인 음). part \"all\"이면 그 트랙에 있는 파트 모두를 parts로 나눠 준다. silent true "
-						+ "= 소리 나지 않는 음(무음 구간에 적었거나 세기 0). 기본 " + DEFAULT_SCORE_NOTES
+						+ "= 소리 나지 않는 음(무음 구간에 적었거나 세기 0). role = 곡의 음이 아니라고 본 표시(opening_cue 시그니처, tuning_mark 조율음, "
+						+ "end_padding 끝 맞춤; 개수는 marked) — 시그니처는 모양으로 알아보므로 앞쪽 16마디(또는 첫 음)의 닮은 가락에도 붙을 수 있다. 기본 " + DEFAULT_SCORE_NOTES
 						+ "음까지고 넘으면 앞에서부터 잘라 truncated: true. out_json을 주면 모든 음을 파일에 쓰고 요약만 돌려준다 — mabi-ear "
 						+ "lead_check·vocal_agreement의 notes_json과 score_put_notes의 in_json이 그대로 읽는다.",
 				props()
@@ -164,7 +166,8 @@ final class ScoreTools {
 		r.add("score_stats",
 				"트랙의 글자 수, 한도, 연주 시간을 본다. track을 생략하면 모든 트랙. rank_limits = rank·song_rule 기준으로 파트마다 "
 						+ "chars·limit·over_by. warnings = unison_clash(한 트랙의 다른 파트끼리 같은 음이 겹침 — 게임에서는 뒤 음이 앞 음을 끊음), "
-						+ "tempo_mid_note(음이 울리는 중간에 템포가 바뀜). score_warnings = tempo_end_differs(마지막 템포 ≠ 처음 템포).",
+						+ "tempo_mid_note(음이 울리는 중간에 템포가 바뀜). score_warnings = tempo_end_differs(마지막 템포 ≠ 처음 템포). "
+						+ "silent_notes = 소리 없는 음높이에 적은 음, velocity_zero_notes = 세기 0 음(그중 곡 끝 맞춤은 end_padding_notes); score_notes는 둘 다 silent.",
 				Reply.args(props().add("track", track()).add("rank", FitTools.rankArg()).add("song_rule", FitTools.songRuleArg())).object(),
 				(s, a) -> {
 					Integer t = a.optInt("track");
@@ -219,7 +222,7 @@ final class ScoreTools {
 		for (JsonElement e : o.getAsJsonArray("tracks")) {
 			JsonObject t = e.getAsJsonObject();
 			JsonObject c = Reply.pick(t, List.of("track", "name", "program", "chars", "default_rule", "rank_text", "play_time_sec",
-					"sounding", "sounding_name_min", "sounding_name_max", "silent_notes"));
+					"sounding", "sounding_name_min", "sounding_name_max", "silent_notes", "velocity_zero_notes", "end_padding_notes"));
 			if (t.has("rank_limits") && t.get("rank_limits").isJsonObject()) {
 				JsonObject rl = t.getAsJsonObject("rank_limits");
 				c.add("fits", rl.get("fits"));
@@ -371,6 +374,9 @@ final class ScoreTools {
 		for (String k : new String[] { "track", "part", "range", "count" }) {
 			sum.add(k, o.get(k));
 		}
+		if (o.has("marked")) {
+			sum.add("marked", o.get("marked"));
+		}
 		if (o.has("parts")) {
 			JsonObject per = new JsonObject();
 			for (Map.Entry<String, JsonElement> e : o.getAsJsonObject("parts").entrySet()) {
@@ -461,16 +467,18 @@ final class ScoreTools {
 			List<String> keys = s.project().partsOf(track);
 			JsonObject parts = new JsonObject();
 			int count = 0;
+			Map<NoteRole, Integer> marked = new java.util.EnumMap<>(NoteRole.class);
 			for (String k : keys) {
 				List<NoteView> l = only(s.project().notes(track, k, from, to), pitches);
 				count += l.size();
-				parts.add(k, Json.tree(l));
+				parts.add(k, noteList(s.project(), track, k, l, marked));
 			}
 			JsonObject o = new JsonObject();
 			o.addProperty("track", track);
 			o.addProperty("part", PART_ALL);
 			o.add("range", ReferenceTools.rangeJson(from, to));
 			o.addProperty("count", count);
+			addMarked(o, marked);
 			o.add("parts", parts);
 			return o;
 		}
@@ -480,8 +488,38 @@ final class ScoreTools {
 		o.addProperty("part", part);
 		o.add("range", ReferenceTools.rangeJson(from, to));
 		o.addProperty("count", l.size());
-		o.add("notes", Json.tree(l));
+		Map<NoteRole, Integer> marked = new java.util.EnumMap<>(NoteRole.class);
+		JsonArray notes = noteList(s.project(), track, part, l, marked);
+		addMarked(o, marked);
+		o.add("notes", notes);
 		return o;
+	}
+
+	/** The notes as score_notes writes them: {@code role} only on a note that has one, so any other note reads as it always did. */
+	private static JsonArray noteList(Project p, int track, String part, List<NoteView> l, Map<NoteRole, Integer> marked) {
+		Map<Integer, NoteRole> roles = p.noteRoles(track, part);
+		JsonArray a = new JsonArray();
+		for (NoteView v : l) {
+			JsonObject n = Json.tree(v).getAsJsonObject();
+			NoteRole role = roles.get(v.tick());
+			if (role != null) {
+				n.addProperty("role", role.key());
+				marked.merge(role, 1, Integer::sum);
+			}
+			a.add(n);
+		}
+		return a;
+	}
+
+	/** How many of the counted notes have each role; nothing when none has one. */
+	private static void addMarked(JsonObject o, Map<NoteRole, Integer> marked) {
+		if (!marked.isEmpty()) {
+			JsonObject m = new JsonObject();
+			for (NoteRole role : NoteRole.values()) {
+				m.addProperty(role.key(), marked.getOrDefault(role, 0));
+			}
+			o.add("marked", m);
+		}
 	}
 
 	private static List<NoteView> only(List<NoteView> l, java.util.Set<Integer> pitches) {

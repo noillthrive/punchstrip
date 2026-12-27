@@ -381,12 +381,14 @@ def run_balance(meta: dict, meta_path: Path, mix_wav: Path | None, measures: lis
     mix_k = k_weight(mix, sr)
     sos = butter(4, low_hz, btype="lowpass", fs=sr, output="sos")
     lows = [sosfiltfilt(sos, y.astype(np.float64)) if y.size > 30 else y.astype(np.float64) for y in sigs]
-    cents, cent_t = [], None
-    for y in sigs:
+
+    def centroid(y):
         c = librosa.feature.spectral_centroid(y=y, sr=sr, hop_length=512)[0]
         e = librosa.feature.rms(y=y, hop_length=512)[0]
         k = min(c.size, e.size)
-        cents.append((c[:k], e[:k]))
+        return c[:k], e[:k]
+
+    cents = [io.kept([f["path"]], ("centroid",), lambda: centroid(y)) for f, y in zip(files, sigs)]
     low_idx = [i for i, f in enumerate(files) if f["pitched"] is not False]  # 저음 뭉침에서 세는 파트
     rows, warnings = [], []
     active_total = 0

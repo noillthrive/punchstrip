@@ -16,7 +16,8 @@ report suggests running without that --no-try; about the lead ones it then says 
                on that hit's tick, quieter the sooner its wash dies and never louder than a snare or kick written
                there (one crash per tick)
   bass         low re-struck bass notes the pitch tracker leaves out: adds one-cell notes in poorly tracked bars
-  bass-octave  low bass notes read an octave high: moves them down an octave in poorly tracked bars; a note whose test
+  bass-octave  bass notes read an octave off, by the period of the wave and by the partials over the note's body. Read
+               low: moved up an octave in any bar. Read high: moved down in poorly tracked bars; a note whose test
                only leans that way follows a lowered same-pitch note right next to it, and so does a note whose
                test at the onset was taken by its attack when the test 60 ms later leans; a note that may have
                been read on the third partial of a note 19 semitones lower stays as written and is listed in the
@@ -56,7 +57,7 @@ SIGN_KO = {
     "hats": "오픈 하이햇(길게 '츠-' 하고 울리는 소리)이 닫힌 하이햇으로 적힌 것 같습니다. hats 기능을 끈 --no-try 옵션을 빼고 다시 돌려 들어 보세요.",
     "crash": "크래시(쏴- 하고 퍼지는 심벌)가 덜 적힌 것 같습니다. crash 기능을 끈 --no-try 옵션을 빼고 다시 돌려 들어 보세요.",
     "bass": "아주 낮은 베이스를 여러 번 치는 곳에서 음이 빠진 것 같습니다. bass 기능을 끈 --no-try 옵션을 빼고 다시 돌려 들어 보세요.",
-    "bass-octave": "낮은 베이스 음이 실제보다 높게 적힌 것 같습니다. bass-octave 기능을 끈 --no-try 옵션을 빼고 다시 돌려 들어 보세요.",
+    "bass-octave": "베이스 음의 옥타브가 실제와 다르게 적힌 것 같습니다. bass-octave 기능을 끈 --no-try 옵션을 빼고 다시 돌려 들어 보세요.",
 }
 
 # hats and crash on a recording without usable stereo: a plain note, not an error (they are on by default, so every
@@ -353,7 +354,8 @@ def report_lines(drums: dict | None, bass: dict | None, lead: dict | None = None
             sug.append(SIGN_KO["bass"])
         x = bass.get("bass-octave") or {}
         if x.get("ran"):
-            ran.append(f"bass-octave: 한 옥타브 내린 음 {x.get('lowered', 0)}")
+            up = f", 올린 음 {x['raised']}" if x.get("raised") else ""
+            ran.append(f"bass-octave: 한 옥타브 내린 음 {x.get('lowered', 0)}{up}")
             for key, what in (("listed_19_at", "더 낮은 음의 배음을 읽었을 수 있는 음"),
                               ("listed_12_at", "바로 앞의 같은 음은 한 옥타브 내렸지만 이 음도 내릴지 확실하지 않은 음")):
                 at = x.get(key) or []

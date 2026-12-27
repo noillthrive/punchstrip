@@ -31,7 +31,8 @@ import com.google.gson.JsonObject;
  */
 public class FinishedScoreUnchangedTest {
 
-	private record Note(long tick, long len, int pitch, int vel) {
+	/** program: the instrument where it counts, under a sounding note of the signature; else 0. */
+	private record Note(long tick, long len, int pitch, int vel, int program) {
 		long end() {
 			return tick + len;
 		}
@@ -79,13 +80,16 @@ public class FinishedScoreUnchangedTest {
 
 	private List<List<Note>> read() {
 		List<List<Note>> l = new ArrayList<>();
-		int n = m.ok("track_list", obj()).getAsJsonArray("tracks").size();
-		for (int t = 1; t <= n; t++) {
+		JsonArray tracks = m.ok("track_list", obj()).getAsJsonArray("tracks");
+		for (int t = 1; t <= tracks.size(); t++) {
+			int program = tracks.get(t - 1).getAsJsonObject().get("program").getAsInt();
 			List<Note> notes = new ArrayList<>();
 			for (String part : new String[] { "melody", "chord1", "chord2" }) {
 				for (JsonElement e : m.ok("score_notes", obj("track", t, "part", part, "from_measure", 1, "to_measure", 60, "max", 2000)).getAsJsonArray("notes")) {
 					JsonObject o = e.getAsJsonObject();
-					notes.add(new Note(o.get("tick").getAsLong(), o.get("len").getAsLong(), o.get("pitch").getAsInt(), o.get("vel").getAsInt()));
+					boolean counts = signed && o.get("tick").getAsLong() < SIGNATURE && o.get("vel").getAsInt() > 0;
+					notes.add(new Note(o.get("tick").getAsLong(), o.get("len").getAsLong(), o.get("pitch").getAsInt(), o.get("vel").getAsInt(),
+							counts ? program : 0));
 				}
 			}
 			l.add(notes);
@@ -217,6 +221,10 @@ public class FinishedScoreUnchangedTest {
 				l.add(new Call("score_transform", obj("track", t, "op", "drop_below_vel", "params", obj("v", 0), "from_measure", from)));
 				l.add(new Call("score_transform", obj("track", t, "op", "length_grid", "params", obj("ticks", 24), "from_measure", from)));
 			}
+			for (JsonObject set : new JsonObject[] { obj("program", 21), obj("program", 0), obj("song_program", 100), obj("panpot", 30, "name", "n") }) {
+				set.addProperty("track", t);
+				l.add(new Call("track_set", set));
+			}
 			l.add(new Call("score_transform", obj("track", t, "op", "length_scale", "params", obj("ratio", 0.5), "from_measure", 2, "to_measure", lastBar - 1)));
 			l.add(new Call("score_swap_parts", obj("track", t, "a", "melody", "b", "chord1")));
 			l.add(new Call("score_swap_parts", obj("track", t, "a", "chord1", "b", "chord2")));
@@ -341,6 +349,9 @@ public class FinishedScoreUnchangedTest {
 		assertEquals("every writing tool has a call that passes", new TreeSet<>(WritingToolsGuardTest.writers()), passed);
 		Set<String> can = new TreeSet<>(WritingToolsGuardTest.writers());
 		can.removeIf(t -> !m.tools.get(t).propertyNames().contains("change_finalized"));
+		if (!signed) {
+			can.remove("track_set"); // only the signature is written for an instrument
+		}
 		assertEquals("and, where it can touch them, one that is refused", can, refused);
 	}
 
