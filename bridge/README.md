@@ -1,4 +1,4 @@
-# punchstrip — mabiicco 브리지, 도구 47개 (브리지 0.8.1)
+# punchstrip — mabiicco 브리지, 도구 47개 (브리지 0.8.2)
 
 `run-bridge.cmd`를 인자 없이 실행하면 표준입출력(stdio) MCP 서버가 뜬다. 설치·등록(환경 변수 `MABIICCO_APP`·`MABI_DLS`, 프로젝트 파일, `smoke-test.cmd`, `claude mcp add`)은 `INSTALL.md`, 빌드는 `BUILD.md`, 소리 분석 서버 mabi-ear의 도구는 `analysis/README.md`. 아래 예의 경로 `C:\mabi-mcp\…`는 압축을 푼 곳의 예다.
 

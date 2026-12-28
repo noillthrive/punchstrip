@@ -5,9 +5,9 @@ compare rendered audio with the original recording. It is two MCP servers over s
 
 | Server | Language | Tools | Version | What it does |
 |---|---|---|---|---|
-| `mabiicco` (the bridge) | Java 17 | 47 | 0.8.1 | scores (`.mmi`): create, open, save as, edit tracks and notes, compare two versions, MML size and rank limits, note-preserving size fixes, audit, reference MIDI / MusicXML / sheet-music PDF, comparison, offline WAV render, ensemble finishing |
-| `mabi-ear` | Python 3.11 | 19 | 0.8.1 | renders vs. the original recording: alignment, chroma, onsets, richness, balance, loudness inside the mix against the original stems, reports, stem extraction (drums, bass, melody, chords, repeats), listening excerpts, note-by-note lead check, agreement with a singing transcription |
-| punchstrip-draft (optional, no server) | Python 3.11 | — | 0.8.1 | one recording to a role-split reference MIDI and a check report |
+| `mabiicco` (the bridge) | Java 17 | 47 | 0.8.2 | scores (`.mmi`): create, open, save as, edit tracks and notes, compare two versions, MML size and rank limits, note-preserving size fixes, audit, reference MIDI / MusicXML / sheet-music PDF, comparison, offline WAV render, ensemble finishing |
+| `mabi-ear` | Python 3.11 | 19 | 0.8.2 | renders vs. the original recording: alignment, chroma, onsets, richness, balance, loudness inside the mix against the original stems, reports, stem extraction (drums, bass, melody, chords, repeats), listening excerpts, note-by-note lead check, agreement with a singing transcription |
+| punchstrip-draft (optional, no server) | Python 3.11 | — | 0.8.2 | one recording to a role-split reference MIDI and a check report |
 
 punchstrip contains no MabiIcco code. The bridge loads the installed MabiIcco's `MabiIcco.jar` (from `MABIICCO_APP`) and
 stops with a message saying so when it is missing. MabiIcco is its author's program:

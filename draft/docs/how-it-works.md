@@ -33,7 +33,8 @@ relative to the `draft` folder unless stated otherwise; `<punchstrip>` is the fo
    `lead-alternatives`), the **two-pitch salience** test, and the **channel check** (stage `stereo`, mabi-ear
    `stereo.cancelling`): bars where left and right cancel in the stem of the lead (`vocals`, or `other` for an
    instrumental), of the bass and of the chords (`other`), measured twice: at 6 dB (the detail in the JSON) and at 12 dB
-   (what the report asks about). If it fails, only this notice is lost: one `알림:` line, no `ROLE_SKIPPED`. A mono
+   (what the report asks about; a signal 12 dB weaker has about a quarter of its amplitude left). If it fails, only this
+   notice is lost: one `알림:` line, no `ROLE_SKIPPED`. A mono
    recording (both channels of the decode hold the same samples) is not measured, and what a tool says of its stems is not
    taken up, because what they differ left and right comes from the separation: no bars, question, two-channel excerpt or
    line, and no `stereo` stage in `timing`.

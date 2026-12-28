@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "punchstrip-draft"
-version = "0.8.1"
+version = "0.8.2"
 description = "A recording alone -> a role-based reference MIDI and an honest per-section report (optional front end of punchstrip)"
 requires-python = ">=3.11"
 license = { text = "PolyForm-Noncommercial-1.0.0" }

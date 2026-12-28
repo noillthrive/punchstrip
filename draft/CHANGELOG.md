@@ -5,12 +5,20 @@ For people who change the code. No run needs this file: what the tool does now i
 `punchstrip_draft/drums.py`). "Six songs" are the six recordings with a human transcription that the rules were
 measured on.
 
+## 0.8.2
+
+- The question about left and right that cancel says in words what is lost ("일부 음역에서 소리가 서로 크게 지워진"). Its limit did
+  not change: 12 dB stands in the `에이전트용:` line and in `draft_report.json` (`roles.<role>.stereo.ask.loss_db`). A listener
+  does not need the number to answer; the agent and a program read it there.
+- Corrected below, under 0.8.1: the sentence about the invented 5/8 or 3/4 bar claimed more than the rule does.
+
 ## 0.8.1
 
 ### Tempo and bars
 
-- A band that speeds up or slows down a little no longer gets an invented 5/8 or 3/4 bar: the tempo segments follow evenly
-  spaced downbeats. The grid changes only where it contradicts a stretch of 8 even bars or more. Following every downbeat
+- Where a band speeds up or slows down a little and the detected downbeats stay evenly spaced for 8 bars or more, an invented
+  5/8 or 3/4 bar inside that stretch is taken out: the tempo segments follow those downbeats. Where one is still left,
+  `grid.meter_holds` takes it out. The grid changes only where it contradicts such a stretch. Following every downbeat
   would be simpler, but would carry each slip of the tracker into the barlines and hide the real short bars.
 - New manifest entry `grid.meter_holds`: "the meter holds from bar a to bar b". Naming one bar in `meter_changes` could move
   the odd bar a few bars on. A range whose bars may be miscounted is named in the report (`manifest_hold`) and not refused:

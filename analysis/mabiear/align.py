@@ -63,7 +63,11 @@ LEAD_IN_COST = 0.3       # the notes of a lead-in figure match the recording wor
 LEAD_IN_TIMES = 1.5      # ... and worse than the middle bar by this factor
 LEAD_IN_GAP_DB = 12.0    # its last quarter is this much quieter than its loudest one
 LEAD_IN_BARS = 8         # "the other bars" are the first ones of the music, so that the length of the song decides nothing
-LEAD_IN_MOVED_SEC = 0.04  # a path without the lead-in that moves one of these bars further than this has to be clearly the better one
+LEAD_IN_NEARER_SEC = 0.01  # a map without the lead-in brings one of these bars nearer to where it is heard by this much more than it takes any other away
+LEAD_IN_LOOK_SEC = 1.5    # where these bars are heard is sought this far around the places the two maps give them
+PLACE_APART_SEC = 0.3     # two places where they may be heard are two when they lie this far apart
+PLACE_SAME = 0.004        # ... and cannot be told apart when their scores differ by this or less: the same music laid down twice scores up to 0.003 apart
+PLACE_COARSE = 0.015      # a place this far below the best one before refining is no rival: refining adds up to 0.008
 FIGURE_UNITS = (0, 1, 2, 3, 8)   # the figure of score_finalize: three short notes and a long one, in units of its short note
 FIGURE_TOL_SEC = 0.035   # an onset this near to a note of the figure is that note
 FIGURE_WEAK = 0.1        # each of its notes begins at least this strongly (share of the strongest)
@@ -174,6 +178,7 @@ def fit_frames(tr: np.ndarray, to: np.ndarray, b: float) -> float:
 FREE_REFINE = ((0.5, 0.02, 0.03, 0.0025), (0.04, 0.002, 0.003, 0.00025))
 # 전역 탐색 뒤 다듬기: 전역 격자(오프셋 = 원곡 1프레임 약 23ms, 비율 RATIO_STEP)보다 조금 넓게
 RANGE_REFINE = ((0.05, 0.005, 0.005, 0.0005), (0.006, 0.001, 0.0006, 0.00005))
+OFFSET_REFINE = ((0.05, 0.005, 0.0, 1.0), (0.006, 0.0005, 0.0, 1.0))  # 비율을 고정했을 때
 
 
 def refine_linear(Xr, tr, Yo, to, a0, b0, stages=FREE_REFINE, b_lo: float = 0.3,
@@ -200,6 +205,7 @@ def refine_linear(Xr, tr, Yo, to, a0, b0, stages=FREE_REFINE, b_lo: float = 0.3,
 # ---------------------------------------------------------------- 비율 범위 제한 정렬
 
 DEFAULT_RATIO_RANGE = (0.9, 1.1)
+FREE_RATIO_RANGE = (0.5, 2.0)  # what an alignment without a range accepts
 RATIO_STEP = 0.005   # 전역 탐색의 비율 격자
 ALT_MAX = 3          # 반복 후보(다른 위치)를 이만큼까지 적는다
 REPEAT_RATIO = 0.95  # 다른 위치 점수가 최고점의 이 비율 이상이면 반복 경고 + 신뢰도 한 단계 낮춤
@@ -233,7 +239,7 @@ def global_search(Xr: np.ndarray, tr: np.ndarray, Yo: np.ndarray, to: np.ndarray
     원곡 구간이 렌더(× b, L 프레임)보다 짧으면 점수 = 겹친 프레임의 평균 코사인(겹침이 원곡 프레임 수의 MIN_OVERLAP
     미만인 오프셋은 뺀다). L 로 나누면 b 가 작을수록(L 이 작을수록) 점수가 커져 비율이 범위 아래 끝으로 쏠리고,
     원곡 프레임 수로 나누면 반대로 렌더를 늘려 원곡의 다른 소리(앞 무음 등)까지 덮는 쪽으로 쏠린다. L ≤ 원곡 프레임 수면
-    L 로 나눈다. 반환 window_shorter = 어떤 비율에서든 렌더가 원곡 구간보다 길었는가.
+    L 로 나눈다. 반환 window_shorter = 어떤 비율에서든 렌더가 원곡 구간보다 길었는가, curve = 고른 비율의 오프셋별 점수(원곡 1프레임 간격).
     """
     dt = float((to[-1] - to[0]) / max(1, to.size - 1))
     n_o = Yo.shape[1]
@@ -288,7 +294,7 @@ def global_search(Xr: np.ndarray, tr: np.ndarray, Yo: np.ndarray, to: np.ndarray
                     taken.append(int(jj))
                     alts.append({"offset_sec": float(to[0] + (int(jj) - (L - 1)) * dt - b * ts[0]),
                                  "score": float(sc[jj])})
-            best = {"score": float(sc[i]), "a": a, "b": float(b), "second_peak": second, "alternatives": alts}
+            best = {"score": float(sc[i]), "a": a, "b": float(b), "second_peak": second, "alternatives": alts, "curve": sc}
     best["ratios_tried"] = int(ratios.size)
     best["window_shorter"] = bool(shorter)
     best["score_by_ratio"] = [[r(b, 4), r(v, 4)] for b, v in per_ratio]
@@ -739,30 +745,108 @@ def lead_in_placed(bars: list[int], why: str) -> dict:
             "text": f"{bars_text(bars)}마디는 렌더 메타가 시그니처 마디로 표시했지만 {why} 곡의 마디로 놓았다"}
 
 
-def through_the_lead_in(full: dict, alone: dict, n: int) -> bool:
-    """Whether the path that runs through the first n bars, a lead-in, stays the map of the music after them. The one made
-    without them takes its place only when the first bars of the music then lie no farther from the straight line, neither on
-    average nor the worst of them: a path that starts late on a held chord may do well on average.
+def music_line(cr: Chroma, co: Chroma, ms: list[dict], n: int, maps: tuple[dict, ...], rng, fixed: dict | None) -> tuple[float, float] | None:
+    """The straight line (a, b) on which the first bars of the music, those after a lead-in of n bars, lie best in the recording.
+    None when the recording holds nothing there.
 
-    The line is no exact measure, and lies some hundredths of a second beside an instrument that speaks slowly. So a path that
-    moves a bar by more than LEAD_IN_MOVED_SEC has to be nearer by more than a frame at the worst bar, and no farther at the
-    first. A map that fell back to the line (auto, a path of low confidence) would always win by the line, and is no path: the
-    other one stays when it is one."""
-    fell = [bool(x["mapping_decision"]["path_refused"]) for x in (full, alone)]
-    if fell[0] != fell[1]:
-        return fell[1]
-    was, now = (off_the_line(x, n, alone) for x in (full, alone))
-    moved = float(np.abs(was - now).max())
+    It is what the maps are held against, so it is heard anew and taken from none of them: the line that they carry was fitted
+    with the lead-in, which the recording does not hold, and may lie half a second off; a map that is that line would be
+    measured by itself. The maps say where to listen and nothing else, their ratios neither: a limit made of them is one that a
+    wrong map moves. Only the bars that are judged are heard, so that neither the length of the song nor a tempo that changes
+    later decides anything. A range, a start or a ratio that the caller gave holds here too.
+
+    Music that repeats is heard at several places, and which of them scores best is chance (PLACE_SAME). They agree on where in
+    the bar the music lies and on nothing else. So the line is the one of them that both maps lie nearest to, and None when each
+    map lies at another. One case is told apart there: music begins with the first of its repeats, so when the second map, the one
+    made without the lead-in, lies at the earlier place, has every bar on it within a frame and is a path that was not refused,
+    the line is that place and the first map came in late."""
+    head = [m[n:n + LEAD_IN_BARS] for m in (ms, *(x["measures"] for x in maps))]
+    t0, t1 = head[0][0]["start_sec"], head[0][-1]["end_sec"]
+    at = [m[k] for x in head[1:] for m in x for k in ("orig_start_sec", "orig_end_sec")]
+    lo, hi = rng if rng is not None else FREE_RATIO_RANGE
+    # what lies farther off is muted and not cut away, up to the length of these bars at the highest ratio: beside a recording that
+    # is the shorter one a score counts only the frames inside it (warp_score), and a line gains by leaving bars outside
+    far = LEAD_IN_LOOK_SEC + max(0.0, hi * (t1 - t0) - (max(at) - min(at)))
+    if lo < DEFAULT_RATIO_RANGE[0] or hi > DEFAULT_RATIO_RANGE[1]:
+        co = reaching(co, min(at) - far, max(at) + far)
+    around = lambda sec: (co.times >= min(at) - sec) & (co.times <= max(at) + sec)  # noqa: E731
+    heard, there = around(LEAD_IN_LOOK_SEC), around(far)
+    on = (cr.times >= t0) & (cr.times <= t1)
+    if np.count_nonzero(heard & ~co.silent) < 8 or np.count_nonzero(on) < 8:
+        return None
+    near = Chroma((co.unit * heard)[:, there], co.raw[:, there], co.times[there], co.rms[there], co.sr, co.silent[there])
+    if fixed is not None and fixed["anchor"] is not None:
+        return fixed_line(cr, near, t0, t1, fixed, rng)[:2]
+    found = heard_at(cr, near, t0, t1, lo, hi, None if fixed is None else fixed["b"])
+    best = max(found)
+    alike = [x for x in found if best[0] - x[0] <= PLACE_SAME]
+    starts = np.array([m["start_sec"] for m in head[0]])
+    beside = lambda x, bars: np.array([abs(m["orig_start_sec"] - x[1] - x[2] * t) for m, t in zip(bars, starts)])  # noqa: E731
+    first, second = (min(alike, key=lambda x: float(np.median(beside(x, bars)))) for bars in head[1:])
+    if first is not second and (maps[1]["mapping_decision"]["path_refused"] or second[1] + second[2] * t0 >= first[1] + first[2] * t0
+                                or beside(second, head[2]).max() > HOP / io.ANALYSIS_SR):
+        return None
+    return second[1:]
+
+
+def heard_at(cr: Chroma, co: Chroma, t0: float, t1: float, lo: float, hi: float, b: float | None = None) -> list[tuple[float, float, float]]:
+    """Where the render from t0 to t1 can be heard in the recording: (score, a, b) of the best line and of its rivals at the same
+    ratio, each refined, since the grid alone may put the wrong one first. b: a ratio that was given."""
+    g = global_search(cr.unit, cr.times, co.unit, co.times, t0, t1, *((lo, hi) if b is None else (b, b)))
+    sc, dt = g["curve"], float((co.times[-1] - co.times[0]) / max(1, co.times.size - 1))
+    taken = [int(np.argmax(sc))]
+    peaks = 1 + np.flatnonzero((sc[1:-1] >= sc[:-2]) & (sc[1:-1] >= sc[2:]) & (sc[1:-1] >= sc[taken[0]] - PLACE_COARSE))
+    for k in peaks[np.argsort(-sc[peaks], kind="stable")]:
+        if all(abs(k - x) * dt > PLACE_APART_SEC for x in taken):
+            taken.append(int(k))
+    on = (cr.times >= t0) & (cr.times <= t1)
+    refine = (RANGE_REFINE, lo, hi) if b is None else (OFFSET_REFINE, 0.3, math.inf)
+    return [refine_linear(cr.unit[:, on], cr.times[on], co.unit, co.times, g["a"] + (k - taken[0]) * dt, g["b"], *refine, tc=0.5 * (t0 + t1))
+            for k in taken]
+
+
+def reaching(co: Chroma, lo: float, hi: float) -> Chroma:
+    """The recording made to reach from lo to hi sec. Where it holds nothing every pitch class is equally loud, which is somewhat
+    like every bar and tells none from another. Left out, these frames count as bars that do not match, and in a wide range of
+    ratios the line of a recording that begins within the song squeezes the bars into it, or stretches them past its ends. The
+    default range leaves little room for that. There it changes no choice for the better, and some for the worse where a bar
+    repeats."""
+    dt = (co.times[-1] - co.times[0]) / max(1, co.times.size - 1)
+    before, after = (max(0, math.ceil(x / dt)) for x in (co.times[0] - lo, hi - co.times[-1]))
+    fill = lambda x, value: np.pad(x, [(0, 0)] * (x.ndim - 1) + [(before, after)], constant_values=value)  # noqa: E731
+    times = np.concatenate([co.times[0] - dt * np.arange(before, 0, -1), co.times, co.times[-1] + dt * np.arange(1, after + 1)])
+    return Chroma(fill(co.unit, 12 ** -0.5), fill(co.raw, 0.0), times, fill(co.rms, 0.0), co.sr, fill(co.silent, True))
+
+
+def through_the_lead_in(full: dict, alone: dict, n: int, line: tuple[float, float] | None) -> bool:
+    """Whether the map made through the first n bars, a lead-in, stays the map of the music after them. Of the two maps the one
+    nearer to where the first bars of the music are heard (music_line) is taken, and nothing goes before that: a bar that begins
+    before the recording does is right when the recording was cut within it.
+
+    A bar counts by how much nearer the one map has it than the other, so a bar on which they agree says nothing, however far off
+    it lies. No straight line is an exact measure, and the map through the lead-in stays in doubt. The other one is taken when the
+    bar it brings nearest gains more, by LEAD_IN_NEARER_SEC, than any bar loses, the first bar does not go farther by a frame, and
+    of the bars that differ the worst does not grow worse: a path that starts late on a held chord may do well on the others. Maps
+    that differ by less than a frame at every bar are told apart by the average and the worst.
+
+    Where nothing is heard the map through the lead-in stays, unless it alone fell back to the line (auto, a path of low
+    confidence), which rests on no evidence."""
+    if line is None:
+        fell = [bool(x["mapping_decision"]["path_refused"]) for x in (full, alone)]
+        return fell[1] or not fell[0]
+    was, now = (off_the_line(x, n, line) for x in (full, alone))
+    frame = HOP / io.ANALYSIS_SR
+    differ = np.abs(was - now) > frame
     was, now = np.abs(was), np.abs(now)
-    if was.mean() < now.mean() or was.max() < now.max():
-        return True
-    return moved > LEAD_IN_MOVED_SEC and bool(was.max() <= now.max() + HOP / io.ANALYSIS_SR or was[0] < now[0])
+    if not differ.any():
+        return bool(was.mean() < now.mean() or was.max() < now.max())
+    gain = np.where(differ, was - now, 0.0)
+    return bool(gain[0] < -frame or now[differ].max() > was[differ].max() or gain.max() < max(0.0, -gain.min()) + LEAD_IN_NEARER_SEC)
 
 
-def off_the_line(res: dict, n: int, line: dict) -> np.ndarray:
-    """How far (sec) each of the first bars of the music begins after the straight line of a result."""
-    return np.array([m["orig_start_sec"] - line["offset_sec"] - line["tempo_ratio"] * m["render_start_sec"]
-                     for m in res["measures"][n:n + LEAD_IN_BARS]])
+def off_the_line(res: dict, n: int, line: tuple[float, float]) -> np.ndarray:
+    """How far (sec) each of the first bars of the music begins after the straight line (a, b)."""
+    return np.array([m["orig_start_sec"] - line[0] - line[1] * m["render_start_sec"] for m in res["measures"][n:n + LEAD_IN_BARS]])
 
 
 def not_placed(ms: list[dict], span: tuple[float, float, int, int], held, line: bool = False, last: int = 0,
@@ -1432,8 +1516,7 @@ def fixed_line(cr: Chroma, co: Chroma, span0: float, span1: float, fixed: dict, 
         return anchor[1] - b * anchor[0], b, "fixed", None
     if b is not None:  # offset only: global search at one ratio, then refine the offset
         g = global_search(cr.unit, cr.times, co.unit, co.times, span0, span1, b, b)
-        stages = ((0.05, 0.005, 0.0, 1.0), (0.006, 0.0005, 0.0, 1.0))
-        _, a, _ = refine_linear(X, tx, co.unit, co.times, g["a"], b, stages, 0.3, math.inf, tc=0.5 * (span0 + span1))
+        _, a, _ = refine_linear(X, tx, co.unit, co.times, g["a"], b, OFFSET_REFINE, 0.3, math.inf, tc=0.5 * (span0 + span1))
         return a, b, "fixed_ratio+offset_search", g
     lo, hi = rng if rng is not None else DEFAULT_RATIO_RANGE
     ar, ao = anchor
@@ -1462,8 +1545,9 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
     fixed: parse_fixed() 결과. 시작 위치·템포 비율 중 준 것은 그대로 쓰고 나머지만 찾는다. 둘 다 주면 탐색 없이 그 직선이고
     mapping 'auto'는 직선(linear)으로 정한다('path'를 주면 그 직선 ±1초 띠 DTW 경로). 언제나 띠 DTW 방식(자유 DTW 아님).
     keep_lead_in: 앞머리의 시그니처도 곡의 마디로 둔다(메타의 표시도, 소리도 보지 않음). 끝마디 처리는 그대로다.
-    경로는 음악이 있는 곳만 따라간다(music_span). 시그니처를 빼면 경로를 그것 없이 다시 구하고, 첫 마디들이 전역 직선에서
-    더 멀어지지 않을 때만 그 경로를 쓴다(through_the_lead_in). _lead: 뺀 시그니처(lead_in_block, 스스로 다시 부를 때만).
+    경로는 음악이 있는 곳만 따라간다(music_span). 시그니처를 빼면 경로를 그것 없이 다시 구하고, 음악의 첫
+    마디들이 그 마디들만 듣고 새로 찾은 직선(music_line)에 더 가까울 때만 그 결과를 쓴다(through_the_lead_in).
+    _lead: 뺀 시그니처(lead_in_block, 스스로 다시 부를 때만).
     """
     t_start = time.perf_counter()
     if mapping not in MAPPINGS:
@@ -1896,7 +1980,7 @@ def run_align(render_wav: Path, meta: dict, original: Path, search_sec, mapping:
     # The path without the signature is not misled by it, but starts anew at the music, where a held chord may pull it aside.
     alone = run_align(render_wav, meta, original, search_sec, mapping, tempo_ratio_range, auto_median_beats, auto_max_beats,
                       segments, fixed, _lead=head_note)
-    return res if through_the_lead_in(res, alone, n_lead) else alone
+    return res if through_the_lead_in(res, alone, n_lead, music_line(cr, co, ms, n_lead, (res, alone), rng, fixed)) else alone
 
 
 # ---------------------------------------------------------------- 정렬표 읽기(정렬을 쓰는 도구들이 함께 씀)

@@ -36,9 +36,11 @@ last two were run for the first time after the rules were fixed.
   most of 162 real repeats, so the bass question matters.
 - The bass figures above were measured without the second look at weak notes, the upward octave corrections and the rule
   for octave leaps. The gain from these three was measured on the recordings the rules were made on, so it promises
-  nothing for others. On four recordings that nobody had tuned on, scored afterwards, the exact bass F1 moved by +0.003
-  and -0.013 on the two whose reference octave can be trusted, and between -0.004 and +0.064 with octaves folded on the
-  four.
+  nothing for others. On recordings that nobody had tuned on, scored afterwards: on the one whose reference octave can
+  be trusted the exact bass F1 moved by +0.002 to +0.003, on a second whose reference is an octave off for about 40 % of
+  its notes by -0.013; with octaves folded between -0.004 and +0.064 on three recordings (the upper end is +0.032 or
+  +0.064, depending on how the bars are placed), and by +0.016 on a fourth whose reference had to be moved by a semitone
+  and was cut short.
 - Run time for one song of about 4 min 45 s without `lead-alternatives`: about 2 minutes on a 16 GB VRAM class NVIDIA
   GPU, about 12 minutes on CPU only. Its extra GAME run took 11 to 14 s on that GPU and 104 s on the CPU for a song of
   3 min 29 s. A whole CPU run with it was not measured; 2 to 3 minutes more for the longer song is an estimate.

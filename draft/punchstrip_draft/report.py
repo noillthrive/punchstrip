@@ -38,10 +38,11 @@ class Ask(NamedTuple):
 
 
 # The loss of a semitone band in the mean of left and right from which the report asks: about a quarter of the amplitude is
-# left (25.1 %), so the sentences name the limit itself. mabi-ear's own limit (6 dB, about half the amplitude) is passed
-# somewhere in most bars of an ordinary stereo recording; what it finds is in the JSON and is not asked about.
+# left (25.1 %). The listener's sentences say it in words; the number is in the agents' line and in the JSON (ask.loss_db).
+# mabi-ear's own limit (6 dB, about half the amplitude) is passed somewhere in most bars of an ordinary stereo recording;
+# what it finds is in the JSON and is not asked about.
 STEREO_ASK_DB = 12.0
-STEREO_LOST = f"좌우를 평균하면서 소리가 서로 지워져 일부 음역의 신호가 {STEREO_ASK_DB:g} dB 넘게 약해진"
+STEREO_LOST = "좌우를 평균하면서 일부 음역에서 소리가 서로 크게 지워진"
 
 
 def _stereo_agent(role: str) -> str:

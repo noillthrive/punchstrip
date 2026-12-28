@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-__version__ = "0.8.1"
+__version__ = "0.8.2"
 
 ANALYSIS_DIR = Path(__file__).resolve().parent.parent
 CACHE_DIR = ANALYSIS_DIR / ".cache"

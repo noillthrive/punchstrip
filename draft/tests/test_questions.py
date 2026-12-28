@@ -160,11 +160,11 @@ CLAIMS = {
     "HAT_DENSE": ("하이햇·라이드 심벌 소리가 합쳐서 한 박(4분음표)에 평균 4번 넘게 잡혔습니다.",
                   lambda: _drums("ride", 65, 0.0, 65 / 16 > 4)),
     "CHORDS_LOW_CONF": ("화음을 또렷하게 읽지 못했습니다.", _chords),
-    "LEAD_STEREO_CANCEL": ("멜로디를 뽑을 때 좌우를 평균하면서 소리가 서로 지워져 일부 음역의 신호가 12 dB 넘게 약해진 곳입니다.",
+    "LEAD_STEREO_CANCEL": ("멜로디를 뽑을 때 좌우를 평균하면서 일부 음역에서 소리가 서로 크게 지워진 곳입니다.",
                            lambda: _cancels("lead")),
-    "BASS_STEREO_CANCEL": ("베이스를 뽑을 때 좌우를 평균하면서 소리가 서로 지워져 일부 음역의 신호가 12 dB 넘게 약해진 곳입니다.",
+    "BASS_STEREO_CANCEL": ("베이스를 뽑을 때 좌우를 평균하면서 일부 음역에서 소리가 서로 크게 지워진 곳입니다.",
                            lambda: _cancels("bass")),
-    "CHORDS_STEREO_CANCEL": ("화음을 읽을 때 좌우를 평균하면서 소리가 서로 지워져 일부 음역의 신호가 12 dB 넘게 약해진 곳입니다.",
+    "CHORDS_STEREO_CANCEL": ("화음을 읽을 때 좌우를 평균하면서 일부 음역에서 소리가 서로 크게 지워진 곳입니다.",
                              lambda: _cancels("chords")),
 }
 

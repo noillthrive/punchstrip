@@ -18,6 +18,11 @@ Part of the agent reference; the front page is [`AGENTS.md`](../AGENTS.md). File
   and `vocal_agreement` `keep_marked: true`. When the reply says that it judged by sound (the render's meta JSON has no
   `lead_in_measures`), render the score again first. `not_placed` lists silent measures before and after the music,
   `extrapolated` measures after it that still sound: listen whether the recording has them.
+- **Where the song starts behind a signature.** With `auto` and `path`, `align` runs once with the signature and once without it,
+  and keeps the result that lies nearer to where the first measures of the song (up to eight) are heard in the recording. This can
+  be wrong: listen to the first measure, with drums that repeat one measure to the first repeat, and to the measures after a change
+  of tempo. If the start is known, give it as `first_downbeat_sec` with `measure_offset` = the first measure of the song
+  (without `measure_offset` it is taken as the start of the signature). Measured cases: `analysis/README.md`, section 6.
 - `excerpt_ab` with `grid`: also pass `render_meta`, so B follows the score's own bars, and `grid.measure_offset: 2` when
   the score has one lead-in measure that the recording has not. `windows[].heard.result` `elsewhere` (with `shift_sec`)
   or `unclear` means that B may start on another beat. An excerpt across a cut of a segmented alignment is refused;

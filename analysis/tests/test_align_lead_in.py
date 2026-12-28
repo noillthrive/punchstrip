@@ -340,21 +340,23 @@ def test_a_signature_that_matches_the_recording_stays(tmp_path):
 
 
 MS = 0.001
-#             how far (ms) the first bars of the music lie off the line, by the path through the signature and by the one without
+#             how far (ms) the first bars of the music lie off the line they are heard on, by the map through the signature and by the one without
 FITS = {"nearer_by_a_hair": ([0, 40, -40], [0, 40, -41], "full"), "as_near": ([0, 40, -40], [0, 40, -40], "alone"),
         "further": ([120, 90, 0], [20, 10, 0], "alone"),
         "late_on_a_held_chord": ([151, 344, 60, 60], [451, 30, 30, 30], "full"),       # nearer on average, not at the worst
-        "a_little_further_at_the_worst": ([0, 90, 90], [0, 95, 0], "full"),
-        "moved_for_less_than_a_frame": ([78, 8, 9], [-62, 8, 9], "full"), "a_small_move": ([50, 8, 9], [30, 8, 9], "alone"),
-        "moved_for_the_same_worst": ([98, 129, 20], [17, 129, 20], "full"),
-        "further_at_the_first": ([216, 391, 60], [324, 0, 0], "full")}
+        "a_hair_further_at_one_bar": ([0, 90, 90], [0, 95, 0], "alone"),
+        "moved_and_as_far_at_the_worst": ([70, 8, 9], [-62, 8, 9], "full"), "moved_and_nearer_at_the_worst": ([78, 8, 9], [-62, 8, 9], "alone"), "a_small_move": ([50, 8, 9], [30, 8, 9], "alone"),
+        "both_far_off_at_another_bar": ([98, 129, 20], [17, 129, 20], "alone"), "as_far_on_the_other_side": ([90, -80, 9], [0, 80, 9], "alone"),
+        "as_much_lost_as_gained": ([0, 200, 0, 50], [0, 20, 0, 230], "full"), "the_worst_grows_at_another_bar": ([0, 200, 150], [0, 0, 210], "full"),
+        "further_at_the_first": ([216, 391, 60], [324, 0, 0], "full"), "a_frame_at_the_first": ([4, -289, 98], [24, 21, 18], "alone")}
 
 
 @pytest.mark.parametrize("lead", [0.675, 6.0], ids=["begins_within", "begins_before"])
 @pytest.mark.parametrize("fit", FITS)
 def test_the_path_without_the_signature_has_to_be_the_better_one(tmp_path, monkeypatch, lead, fit):
-    """Not further from the line on average nor at the worst of the first bars, and clearly nearer when it moves one of them
-    far; else the path that runs through the signature stays. The bar is set aside and named in both."""
+    """Some bar gains more than any loses, the first does not go further away and the worst of those that differ grows no worse;
+    else the path that runs through the signature stays. A bar on which the two agree decides nothing. The bar of the
+    signature is set aside and named in both."""
     full, alone, want = FITS[fit]
     monkeypatch.setattr(align, "off_the_line", lambda res, n, line: MS * np.array(full if res["path"][0][0] < BAR / 2 else alone))
     for says in (None, [1]):
@@ -362,13 +364,16 @@ def test_the_path_without_the_signature_has_to_be_the_better_one(tmp_path, monke
         assert (doc["path"][0][0] < BAR / 2) == (want == "full") and doc["not_placed"]["before"] == [1] and doc["lead_in"]["set_aside"] is True
 
 
-@pytest.mark.parametrize("fell,want", [((False, True), True), ((True, False), False), ((True, True), False), ((False, False), False)])
+@pytest.mark.parametrize("fell,want", [((False, True), True), ((True, False), False), ((True, True), True), ((False, False), True)])
 def test_a_map_that_fell_back_to_the_line_is_no_path(fell, want):
-    """By the line it is perfect: that says nothing. The path stays, whichever of the two it is; of two maps alike, the one without."""
+    """It rests on no evidence. Where nothing is heard the path stays, whichever of the two it is; of two maps alike, the one
+    through the signature. Where the music is heard the nearer one is taken, whatever it rests on."""
     def res(off, back):
         return {"offset_sec": 1.0, "tempo_ratio": 1.0, "mapping_decision": {"path_refused": {"confidence": "낮음"} if back else None},
                 "measures": [{"render_start_sec": 2.0 * i, "orig_start_sec": 1 + 2.0 * i + off} for i in range(10)]}
-    assert align.through_the_lead_in(res(0.0 if fell[0] else 0.3, fell[0]), res(0.0, fell[1]), 2) is want
+    assert align.through_the_lead_in(res(0.0, fell[0]), res(0.0, fell[1]), 2, None) is want
+    assert align.through_the_lead_in(res(0.0, fell[0]), res(0.3, fell[1]), 2, (1.0, 1.0)) is True
+    assert align.through_the_lead_in(res(0.3, fell[0]), res(0.0, fell[1]), 2, (1.0, 1.0)) is False
 
 
 def test_a_path_is_not_given_up_for_the_line(tmp_path, monkeypatch):
@@ -388,7 +393,294 @@ def test_a_path_is_not_given_up_for_the_line(tmp_path, monkeypatch):
 
 def test_the_distance_from_the_line():
     ms = [{"render_start_sec": 2.0 * i, "orig_start_sec": 2.0 * i + x} for i, x in enumerate([9, .1, -.3, *[0.0] * 6, 5])]
-    assert align.off_the_line({"measures": ms}, 1, {"offset_sec": 0.0, "tempo_ratio": 1.0}) == pytest.approx([.1, -.3, *[0] * 6])
+    assert align.off_the_line({"measures": ms}, 1, (0.0, 1.0)) == pytest.approx([.1, -.3, *[0] * 6])
+
+
+SCALE = [[60, 64, 67], [57, 60, 64], [53, 57, 60], [55, 59, 62], [52, 56, 59], [57, 61, 64], [50, 53, 57], [58, 62, 65], [51, 55, 58], [56, 60, 63], [54, 57, 61], [59, 63, 66]]
+
+
+def ensemble(tones, fade, up) -> np.ndarray:
+    """Twelve bars at 120, a chord each on every beat, a running line over them, a cymbal on the first beat, and one low tone
+    held throughout, which makes neighbouring bars alike. tones: strength of the overtones; fade: seconds; up: the line this many semitones higher."""
+    y = np.zeros(int(12 * BAR * synth.SR))
+
+    def put(sec, pitch, long, amp, dies=True):
+        t = np.arange(int(long * synth.SR)) / synth.SR
+        x = sum(a * np.sin(2 * np.pi * 440 * 2 ** ((pitch - 69) / 12) * (i + 1) * t) for i, a in enumerate(tones if dies else (1, .5, .3)))
+        a = int(sec * synth.SR)
+        y[a:a + t.size] += (amp * x * (np.exp(-t / fade) * np.minimum(1, t / .004) if dies else 1))[:y.size - a]
+    for m, chord in enumerate(SCALE):
+        for q in range(4):
+            for p in chord:
+                put(BAR * m + .5 * q, p, .47, .1)
+        for k in range(8):
+            put(BAR * m + .25 * k, chord[k % 3] + up + 12 * (k % 4 == 3), .25, .12)
+    put(0, 45, 12 * BAR, .5, dies=False)
+    n = 4 * synth.SR
+    y[:n] += .1 * np.random.default_rng(3).standard_normal(n) * np.exp(-np.arange(n) / synth.SR / .9)
+    return y
+
+
+def ensemble_files(d, wait, total=26.9):
+    """A finished score of 13 bars, its first the signature, and a recording of the music on other instruments that begins after
+    ``wait`` seconds of silence and is only a little longer than the 26 s of the score: there the straight line of the whole
+    song comes out too steep, some 0.7 s early at the start and right near the end."""
+    wav = synth.write_wav(d / "r.wav", np.concatenate([signature_bar(sound="pluck"), ensemble((1, .5, .25), .5, 0), synth.silence(1)]).astype(np.float32))
+    orig = synth.write_wav(d / "o.wav", np.concatenate([synth.silence(wait), ensemble((1, .2), .25, 12), synth.silence(total - wait - 12 * BAR)]).astype(np.float32))
+    return wav, synth.write_json(d / "r.json", {**synth.meta_for(120, 13, wav=str(wav)), "lead_in_measures": [1]}), orig
+
+
+@pytest.mark.parametrize("wait", [0.1, 0.16, 0.8, 1.0])
+def test_the_song_is_not_put_early_by_a_wrong_line(tmp_path, monkeypatch, wait):
+    """auto, a signature named by the meta, a short silence before the recorded music. Through the signature auto takes the path,
+    which is right; without it the line, which is half a second early at the start. Behind 0.1 s that puts the first bar before
+    the recording, behind 0.8 s it does not. The limit of auto is set between what it measures in the two."""
+    wav, meta, orig = ensemble_files(tmp_path / "in", wait)
+    choose, both = align.through_the_lead_in, []
+    monkeypatch.setattr(align, "through_the_lead_in", lambda full, alone, *a: both.append((full, alone)) or choose(full, alone, *a))
+    ask = lambda name, limit: server.tool_align(str(wav), str(meta), str(orig), out_dir=str(tmp_path / "out"), name=name, auto_median_beats=limit, auto_max_beats=10.0)  # noqa: E731
+    ask("first", 0.5)
+    median = [x["mapping_decision"]["path_deviation_beats"]["median"] for x in both[0]]
+    assert median[0] > median[1] + 0.005, median
+    res = ask("between", sum(median) / 2)
+    full, alone = both[1]
+    assert (full["mapping_used"], alone["mapping_used"]) == ("path", "linear") and full["offset_sec"] == alone["offset_sec"]
+    late = lambda x: np.array([m["orig_start_sec"] - wait - BAR * i for i, m in enumerate(x["measures"][1:])])  # noqa: E731
+    assert late(alone)[0] < -0.5 and (alone["measures"][1]["orig_start_sec"] < 0) == (wait < 0.5)
+    doc = json.loads(Path(res["out_path"]).read_text(encoding="utf-8"))
+    assert doc["mapping_used"] == "path" and abs(late(doc)[0]) < 0.05 and np.abs(late(doc)).max() < 0.15, late(doc).round(3)
+    assert doc["lead_in"]["set_aside"] is True and doc["not_placed"]["before"] == [1]
+
+
+def forged(ms, line, off, used="path"):
+    """A result whose map lies ``off`` (sec, per bar) beside the true places, with a global line of its own."""
+    return {"offset_sec": line[0], "tempo_ratio": line[1], "mapping_used": used, "mapping_decision": {"path_refused": None},
+            "measures": [{**{f"render_{k}": m[k] for k in ("start_sec", "end_sec")}, "orig_start_sec": m["start_sec"] + x, "orig_end_sec": m["end_sec"] + x}
+                         for m, x in zip(ms, off)]}
+
+
+@pytest.mark.parametrize("ratio", [(0.9, 1.1), None], ids=["range", "free"])
+@pytest.mark.parametrize("linear", ["full", "alone"])
+def test_a_wrong_line_does_not_win_by_being_the_line(tmp_path, linear, ratio):
+    """Both results carry one global line, half a second early and still inside the recording. The one whose map is that line
+    has no distance from it at all. What they are held against is heard in the music, so the path wins from either side; and a
+    line that is right wins against a path that strays."""
+    wav, meta, orig = ensemble_files(tmp_path, 1.0)
+    ms = json.loads(meta.read_text(encoding="utf-8"))["measures"]
+    cr, co = align.for_file(wav), align.for_file(orig, offset=0.0, duration=26.9)
+    true, wrong, stray = -1.0, (-1.5, 1.0), [0, .03, -.05, .02, 0, .04, -.02, 0, .03, 0, 0, 0, 0]
+    path, line = forged(ms, wrong, [true + x for x in stray]), forged(ms, wrong, [wrong[0]] * 13, "linear")
+    assert np.abs(align.off_the_line(line, 1, wrong)).max() < 1e-9 and line["measures"][1]["orig_start_sec"] == 0.5
+    full, alone = (line, path) if linear == "full" else (path, line)
+    heard = align.music_line(cr, co, ms, 1, (full, alone), ratio, None)
+    assert abs(heard[0] + heard[1] * BAR - 1.0) < 0.03 and abs(heard[1] - 1) < 0.005
+    assert align.through_the_lead_in(full, alone, 1, heard) is (linear == "alone")
+    right = (true, 1.0)
+    path, line = forged(ms, right, [true + 6 * x for x in stray]), forged(ms, right, [true] * 13, "linear")
+    full, alone = (line, path) if linear == "full" else (path, line)
+    assert align.through_the_lead_in(full, alone, 1, align.music_line(cr, co, ms, 1, (full, alone), ratio, None)) is (linear == "full")
+
+
+def test_the_line_the_music_is_heard_on(tmp_path):
+    """Neither the global lines nor bars that are not judged change it; a start or a ratio that was given does; and where the
+    recording holds nothing there is none, and the map through the signature stays."""
+    wav, meta, orig = ensemble_files(tmp_path, 1.0)
+    ms = json.loads(meta.read_text(encoding="utf-8"))["measures"]
+    cr, co = align.for_file(wav), align.for_file(orig, offset=0.0, duration=26.9)
+    at = lambda line: forged(ms, line, [-1.0] * 9 + [-1.4] * 4)  # noqa: E731
+    ask = lambda maps, fixed=None: align.music_line(cr, co, ms, 1, maps, (0.9, 1.1), fixed)  # noqa: E731
+    heard = ask((at((-1.0, 1.0)), at((-1.0, 1.0))))
+    assert heard == ask((at((-1.9, 1.05)), at((-0.3, 0.95)))) and heard == pytest.approx((-1.0, 1.0), abs=0.03)
+    free = lambda *b: align.music_line(cr, co, ms, 1, [at((-1.0, x)) for x in b], None, None)  # noqa: E731
+    assert free(1.0, 1.0) == free(0.7, 0.8) == free(1.3, 1.9) == pytest.approx((-1.0, 1.0), abs=0.03)
+    cut = align.for_file(orig, offset=4.0, duration=22.9)  # a bar and a half of the music is missing
+    assert align.music_line(cr, cut, ms, 1, [at((-1.0, 1.0))] * 2, (0.9, 1.1), None) == pytest.approx((-1.0, 1.0), abs=0.15)
+    fixed = lambda **kw: align.parse_fixed({"measures": ms, "tempo_map": [{"tick": 0, "bpm": 120}]}, **kw)  # noqa: E731
+    given = ask((at((-1.0, 1.0)),) * 2, fixed(first_downbeat_sec=1.2, measure_offset=2))
+    assert given[0] + given[1] * BAR == pytest.approx(1.2)
+    given = ask((at((-1.0, 1.0)),) * 2, fixed(tempo_ratio=1.01))
+    assert given[1] == 1.01 and given[0] + 1.01 * 10 == pytest.approx(9.0, abs=0.15)
+    assert ask((at((-1.0, 1.0)),) * 2, fixed(offset_sec=-0.9, tempo_ratio=1.0)) == (-0.9, 1.0)
+    far = forged(ms, (-60.0, 1.0), [-60.0] * 13)
+    assert ask((far, far)) is None and align.through_the_lead_in(far, forged(ms, (-60.0, 1.0), [-60.3] * 13), 1, None) is True
+
+
+#         first start of the music (sec) through the signature and without it, where it is heard, and whether the first stays
+STARTS = {"early_and_heard_inside": (0.05, -0.46, 0.03, True), "cut_within_the_first_bar": (0.227, -0.214, -0.213, False),
+          "a_hair_early": (0.078, -0.006, 0.0, False), "a_slow_instrument": (0.171, -0.068, -0.068, False),
+          "both_early_and_the_first_is_right": (-3.0, -3.3, -3.0, True), "both_early_and_the_second_is_right": (-3.3, -3.0, -3.0, False),
+          "the_first_early_too": (-0.3, -0.06, -0.06, False), "early_through_the_signature": (-0.3, 0.05, 0.05, False)}
+
+
+@pytest.mark.parametrize("case", STARTS)
+def test_music_before_the_start_of_the_recording(case):
+    """A first bar before the start of the recording is right when the recording was cut within it, and wrong when the music is
+    heard to begin inside: what is heard decides, and the start of the recording is no measure of its own."""
+    first, second, line, stays = STARTS[case]
+    ms = synth.meta_for(120, 13)["measures"]
+    full, alone = (forged(ms, (line - BAR, 1.0), [x - BAR] * 13) for x in (first, second))
+    assert align.through_the_lead_in(full, alone, 1, (line - BAR, 1.0)) is stays
+
+
+def voice(n, sound, keys, amp=.13):
+    """n samples of the notes ``keys`` at once: bell and pluck die away, pipe and reed swell, organ is held."""
+    t = np.arange(n) / synth.SR
+    parts, shape = {"pipe": (((1, 1), (3, .24), (5, .13)), np.minimum(t / .077, 1)), "bell": (((1, 1), (2.01, .52), (3, .21)), np.exp(-5 * t)),
+                    "pluck": (((1, 1), (2, .22), (4, .12)), np.exp(-10 * t)), "reed": (((1, 1), (2, .33), (3, .19)), np.minimum(t / .108, 1))}[sound]
+    x = np.zeros(n)
+    for key in keys:
+        u = 2 * np.pi * 440 * 2 ** ((key - 69) / 12) * t + (.19 * np.sin(2 * np.pi * 5 * t) if sound == "reed" else 0)
+        x += amp * shape * sum(a * np.sin(k * u) for k, a in parts)
+    return (x * np.clip(np.minimum(t, n / synth.SR - t) / .006, 0, 1)).astype(np.float32)
+
+
+def tune(bpm, sound, shape) -> np.ndarray:
+    """Twelve bars. riff: eighths, the first four bars on one chord; chord: a chord a bar; hold: one chord for two bars, then by turns."""
+    p, rand = 240 * synth.SR / bpm, np.random.default_rng(2747)
+    y = np.zeros(round(12 * p), np.float32)
+    for j in range(12):
+        root, third = int(rand.integers(47, 63)), int(rand.integers(3, 5))
+        if j < 4 and shape == "riff":
+            root, third = 56, 3
+        chord = [root, root + third, root + 7]
+        if shape == "hold" and j < 2:
+            if j == 0:
+                y[:round(2 * p)] = voice(round(2 * p), sound, chord)
+        elif shape == "chord" or (shape == "hold" and j % 2):
+            a, b = round(j * p), round((j + 1) * p)
+            y[a:b] = voice(b - a, sound, chord)
+        else:
+            for q in range(8):
+                a, b = round((j + q / 8) * p), round((j + (q + .91) / 8) * p)
+                y[a:b] = voice(b - a, sound, [chord[q % 3] + (12 if q % 4 == 2 else 0), root - 12], .18)
+    return np.concatenate([y, synth.silence(.73)])
+
+
+def two_tempos(bpm, bars, first, then) -> np.ndarray:
+    """Bars of four notes over a low one: eight at ``first`` times the length of a bar at bpm, the others at ``then`` times."""
+    rand, out = np.random.default_rng(329), []
+    for i in range(bars):
+        n = round(synth.SR * 240 / bpm * (first if i < 8 else then))
+        y, root = np.zeros(n, np.float32), int(rand.integers(48, 62))
+        keys = [root, root + int(rand.integers(3, 5)), root + 7, root + 12]
+        for j in range(4):
+            a, b = round(n * j / 4), round(n * (j + .9) / 4)
+            y[a:b] = voice(b - a, "bell", [keys[j], root], .16)
+        out.append(y)
+    return np.concatenate([*out, synth.silence(.25)])
+
+
+def off_the_truth(d, bpm, music, record, truth, **kw) -> np.ndarray:
+    """The public call: the music behind a signature that the meta names, against the recording. How late (ms) its first 12 bars are."""
+    bar = round(240 * synth.SR / bpm)
+    head = np.zeros(bar, np.float32)
+    for j, k in enumerate((71, 74, 79, 88)):
+        a, n = round(j * bar / 16), round(bar / 16 * (5 if j == 3 else 1))
+        head[a:a + n] = voice(n, "bell", [k], .31)
+    wav, orig = synth.write_wav(d / "in" / "r.wav", np.concatenate([head, music])), synth.write_wav(d / "in" / "o.wav", record)
+    bars = 1 + int(music.size / bar)
+    meta = synth.write_json(d / "in" / "r.json", {**synth.meta_for(bpm, bars, wav=str(wav)), "lead_in_measures": [1]})
+    res = server.tool_align(str(wav), str(meta), str(orig), out_dir=str(d / "out"), **kw)
+    doc = json.loads(Path(res["out_path"]).read_text(encoding="utf-8"))
+    assert doc["lead_in"]["set_aside"] is True and doc["not_placed"]["before"] == [1]
+    return np.array([1000 * (m["orig_start_sec"] - x) for m, x in zip(doc["measures"][1:13], truth, strict=True)])
+
+
+@pytest.mark.parametrize("bpm,played,recorded,cut", [(144, "bell", "reed", 247), (156, "pluck", "pluck", 134)], ids=["bell", "pulse"])
+def test_a_recording_cut_within_the_first_bar(tmp_path, bpm, played, recorded, cut):
+    """The first bar begins before the recording, by as much as was cut. The map that says so is not turned away for it."""
+    n = round(cut * synth.SR / 1000)
+    late = off_the_truth(tmp_path, bpm, tune(bpm, played, "riff"), tune(bpm, recorded, "riff")[n:], [i * 240 / bpm - n / synth.SR for i in range(12)], mapping="path")
+    assert np.abs(late).max() < 60, late.round()
+
+
+@pytest.fixture
+def heard(monkeypatch) -> list:
+    """The lines on which the first bars were heard, one for each alignment."""
+    lines, hear = [], align.music_line
+    monkeypatch.setattr(align, "music_line", lambda *a: lines.append(hear(*a)) or lines[-1])
+    return lines
+
+
+@pytest.mark.parametrize("cut,limits,most", [(3.0, None, 300), (5.01, None, 900), (5.01, (0.5, 2.0), 900), (5.01, (0.8, 1.25), 900), (5.01, (0.9, 1.4), 900)])
+def test_a_recording_that_begins_within_the_song(tmp_path, heard, cut, limits, most):
+    """More than a bar is cut off, and the range of tempo is wide or not given. The part that the recording does not hold says
+    nothing; counted as bars that do not match, it would draw the bars into the recording, seconds away. The case of three seconds
+    is a control of that padding: a version that hears no line may have it right."""
+    n = round(cut * synth.SR)
+    late = off_the_truth(tmp_path, 92, tune(92, "pluck", "chord"), tune(92, "pluck", "chord")[n:], [i * 240 / 92 - n / synth.SR for i in range(12)], mapping="path", tempo_ratio_range=limits)
+    assert abs(late[0]) < most, late.round()
+    (a, b), = heard
+    assert abs(a + b * 240 / 92 + cut) < 0.1 and b == pytest.approx(1, abs=0.01)
+
+
+def looped(d, bpm, seed, half, repeats, front, **kw) -> np.ndarray:
+    """off_the_truth of twelve times one bar of drums (half: its first half twice), recorded ``repeats`` times behind other music."""
+    bar = round(240 * synth.SR / bpm)
+    hit = synth.drum_stem(bpm=bpm, first=0, measures=1, crashes=[], seed=seed, tail=0)[0][::2][:bar]
+    hit = np.tile(hit[:bar // 2], 2) if half else np.pad(hit, (0, bar - hit.size))
+    drums = lambda times: np.tile(hit, times).astype(np.float32)  # noqa: E731
+    record = np.concatenate([front, drums(repeats), synth.silence(.46)])
+    return off_the_truth(d, bpm, drums(12), record, [(front.size + i * bar) / synth.SR for i in range(12)], **kw)
+
+
+EVEN = 240 * synth.SR / (70 * 512)       # a bar of exactly 70 frames: every repeat scores the same
+
+
+@pytest.mark.parametrize("mapping", ["path", "auto"])
+@pytest.mark.parametrize("bpm,seed,repeats,front,silent", [(EVEN, 11, 14, 4.27, True), (140, 11, 13, 3.1, True), (150, 7395, 14, 3.1, True), (100, 7395, 12, 2.62, False)],
+                         ids=["equal", "a_bar_off", "half_a_bar_off", "one_place"])
+def test_a_bar_that_repeats_does_not_say_which_one_it_is(tmp_path, heard, mapping, bpm, seed, repeats, front, silent):
+    """One bar of drums over and over behind other music, recorded more often than it is written. It is heard as well a bar later
+    or half a bar, and which place scores best is chance. Where the two maps lie at different ones nothing is heard, and the map
+    through the signature stays; where they lie at the same one (recorded as often as written) the nearer map is taken."""
+    late = looped(tmp_path, bpm, seed, False, repeats, two_tempos(163, 6, 1, 1)[:round(front * synth.SR)], mapping=mapping)
+    assert np.abs(late).max() < 40, late.round()
+    assert [x is None for x in heard] == [silent]
+
+
+@pytest.mark.parametrize("mapping", ["path", "auto"])
+@pytest.mark.parametrize("repeats", [13, 14])
+def test_music_begins_with_the_first_of_its_repeats(tmp_path, heard, mapping, repeats):
+    """No range of tempo is given. The two maps lie at different repeats, and the one made without the signature lies on the earlier
+    one at every bar: it is taken, and not the map that comes in half a bar or more late."""
+    late = looped(tmp_path, 140, 11, True, repeats, tune(163, "pluck", "riff")[:round(4.22 * synth.SR)], mapping=mapping, tempo_ratio_range=None)
+    assert np.abs(late).max() < 40, late.round()
+    assert heard != [None]
+
+
+@pytest.mark.parametrize("mapping", ["path", "auto"])
+@pytest.mark.parametrize("repeats,front,silent", [(14, 5.413, True), (12, 2.62, False)], ids=["a_bar_off", "one_place"])
+def test_the_map_through_the_signature_stays_at_the_first_repeat(tmp_path, heard, mapping, repeats, front, silent):
+    """The other way round: the map without the signature lies at the later repeat, so nothing is heard and the first map stays."""
+    late = looped(tmp_path, 150, 7395, False, repeats, tune(137, "bell", "chord")[:round(front * synth.SR)], mapping=mapping)
+    assert np.abs(late).max() < 40, late.round()
+    assert [x is None for x in heard] == [silent]
+
+
+@pytest.mark.parametrize("mapping", ["path", "auto"])
+def test_a_bar_that_both_maps_miss_hides_nothing(tmp_path, mapping):
+    """Behind two seconds of other music both maps miss the eighth bar by the same 0.4 s; they differ at the first bar alone, and
+    the one that has it nearer is taken."""
+    n = round(2.098 * synth.SR)
+    record = np.concatenate([tune(144, "reed", "riff")[7 * synth.SR:][:n], tune(172, "pluck", "chord")])
+    late = off_the_truth(tmp_path, 172, tune(172, "bell", "chord"), record, [n / synth.SR + i * 240 / 172 for i in range(12)], mapping=mapping)
+    assert abs(late[0]) < 150 and np.abs(late).max() < 220, late.round()
+
+
+def test_a_bar_that_both_maps_miss_by_a_second(tmp_path):
+    late = off_the_truth(tmp_path, 58, tune(58, "pipe", "hold"), tune(58, "pipe", "hold"), [i * 240 / 58 for i in range(12)], mapping="path")
+    assert np.abs(late).max() > 900 and abs(late[0]) < 30, late.round()
+
+
+def test_where_the_music_is_heard_is_not_for_the_maps_to_say(tmp_path):
+    """No range of tempo is given, and the recording is slower than the score for eight bars and then faster, so that neither map
+    has the ratio of the first bars. Limits made of theirs keep the line from it, and the farther map wins."""
+    bpm, first, then, pad = 176, 1.18, .9, round(1.35 * synth.SR)
+    p, q = (round(synth.SR * 240 * x / bpm) / synth.SR for x in (first, then))
+    record = np.concatenate([np.zeros(pad, np.float32), two_tempos(bpm, 20, first, then)])
+    late = off_the_truth(tmp_path, bpm, two_tempos(bpm, 20, 1, 1), record, [pad / synth.SR + min(i, 8) * p + max(i - 8, 0) * q for i in range(12)], mapping="path", tempo_ratio_range=None)
+    assert np.abs(late).max() < 45, late.round()
 
 
 @pytest.mark.parametrize("mapping", ["path", "auto"])

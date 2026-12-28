@@ -115,6 +115,8 @@ come more than once; `codes` tells them apart. The codes that raise a question a
   again. Missing notes are written in the score later. If the ear cannot decide, save each channel of the original as a
   mono file, run the tool on both and compare those bars. More than half of the song's bars: no question, but a "곡 전체:"
   sentence under that role's line. "확인하지 못했습니다" means not measured at 12 dB, not that there is no such place.
+  - The report asks about bars that lose more than 12 dB. The sentence for the listener says so in words ("서로 크게
+    지워진"); the `에이전트용:` line under it and the JSON (`roles.<role>.stereo.ask.loss_db`) carry the number.
   - The question, or that sentence, also gives a share: of all the energy measured for this role before left and right are
     averaged, how much lies in the moments and bands that cancel. It is not the energy lost, and it is a share of that
     role's sound, not of the song. It is given even when it is tiny ("0.1% 미만"). Where only the reading of the whole stem

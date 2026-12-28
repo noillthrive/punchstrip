@@ -1,6 +1,7 @@
 """When the report asks about channels that cancel: only where a band loses 12 dB in their mean, with how much of the role's
 sound that is. What loses 6 dB stays in the JSON. The measure is the mabi-ear of this tree, on stems made up here."""
 import re
+import types
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +24,7 @@ STEM = {"lead": "vocals", "bass": "bass", "chords": "other"}
 HZ = {"lead": (330, 494), "bass": (55, 82.4), "chords": (262, 392)}          # the steady tone, the one that cancels
 SHARE = re.compile(r"좌우를 합치기 전 (멜로디를 뽑은|베이스를 뽑은|화음을 읽은) 소리에서 잰 전체 에너지 중, 상쇄가 일어난 시간대와 음역에 해당하는 비율은 "
                    r"(0\.1% 미만|[\d.]+%)입니다\. ")
+LOST = "좌우를 평균하면서 일부 음역에서 소리가 서로 크게 지워진 "           # the limit in words; its number is for agents
 WHOLE = "마디로 나누지 않고 소리 파일 전체에서 잰 비율입니다. "       # after the share of a reading in seconds
 OF = {"lead": "멜로디를 뽑은", "bass": "베이스를 뽑은", "chords": "화음을 읽은"}
 
@@ -218,16 +220,68 @@ def test_the_share_of_the_seconds_is_taken_only_where_they_add_a_bar():
 
 @pytest.mark.parametrize("role", list(STEM))
 def test_the_sentences_are_true_just_above_the_limit(hear, role):
-    """12.02 dB leave 25.06 % of the amplitude, which is more than a quarter: the sentences say the limit itself."""
+    """12.02 dB leave 25.06 % of the amplitude, which is more than a quarter: the sentences name no part and no number, the
+    agents' line the limit itself."""
     few, most = hear(**{role: stem(role, {7: 12.02})}), hear(**{role: stem(role, dict.fromkeys(range(3, 24), 12.02))})
     q, = questions(few[0])
     line, = told(most[1])
     assert q["bars"] == [[7, 7]] and 10 ** (-12.02 / 20) > 0.25
     for text in (q["text"], line):
-        assert "12 dB 넘게 약해진" in text and "4분의 1" not in text
-    assert "6 dB 넘게" in q["agent"] and "절반" not in q["agent"]
+        assert LOST in text and "dB" not in text and "분의" not in text
+    assert "(6 dB 넘게" in q["agent"] and "(12 dB 넘게" in q["agent"] and "절반" not in q["agent"]
     # the two complete lists of bars come first; per_bar keeps the strongest bars only
     assert 0 < q["agent"].index(f"roles.{role}.stereo.bars") < q["agent"].index("stereo.ask.unresolved_bars") < q["agent"].index("per_bar")
+
+
+@pytest.mark.parametrize("most,few", [((), ("lead",)), ((), ("bass", "chords")), ((), ("lead", "bass", "chords")), (("lead",), ()),
+                                      (("chords",), ("lead", "bass")), (("lead", "bass", "chords"), ())])
+def test_the_listener_reads_no_number_and_the_agent_the_limit(hear, most, few):
+    """Under each question and each sentence on most of the song stands the agents' line with the limit, also when a report
+    has both."""
+    J, md = hear(**{r: stem(r, dict.fromkeys(range(3, 24) if r in most else (7,), 14)) for r in most + few})
+    L, lines = md.splitlines(), told(md)
+    assert len(lines) == len(most + few) and len(questions(J)) == len(few)
+    for role, line in zip(most + few, lines):
+        assert LOST + ("마디가" if role in most else "곳입니다. ") in line and not re.search(r"dB|진폭|[{}]|\S  ", line)
+        agent = next(x for x in L[L.index(line) + 1:] if not x.startswith("   - 구간: "))
+        assert agent.startswith("   - 에이전트용: ") and f"roles.{role}.stereo.ask.unresolved_bars(12 dB 넘게" in agent
+    for q in questions(J):
+        assert "dB" not in q["text"] and "(12 dB 넘게" in q["agent"]
+    assert {J["roles"][r]["stereo"]["ask"]["loss_db"] for r in most + few} == {-12.0}
+
+
+def with_limit(db):
+    """The report module as it would be with another STEREO_ASK_DB; the module in use stays as it is."""
+    src = Path(RP.__file__).read_text(encoding="utf-8")
+    line = f"\nSTEREO_ASK_DB = {RP.STEREO_ASK_DB}\n"
+    assert src.count(line) == 1
+    m = types.ModuleType(RP.__name__)
+    m.__package__ = RP.__package__
+    exec(compile(src.replace(line, f"\nSTEREO_ASK_DB = {db}\n"), RP.__file__, "exec"), m.__dict__)
+    return m
+
+
+@pytest.mark.parametrize("db", [12.0, 6.5, 20.0])
+def test_the_agents_line_follows_the_limit(db):
+    """It has no 12 of its own, and the listener's sentence is the same at every limit."""
+    m = with_limit(db)
+    asks = [q for q in m.ASKS if q.kind == "stereo"]
+    assert len(asks) == 3 and [q.text for q in asks] == [q.text for q in RP.ASKS if q.kind == "stereo"]
+    x = {"ask": {"bars": [[1, 9]], "bars_total": 9, "unresolved_bars": [[1, 9]], "whole_song": True, "affected_pct": 5.0}}
+    for role, q in zip(STEM, asks):
+        line, agent = m.stereo_lines(x, role, 10)
+        assert LOST + "마디가" in line and LOST + "곳입니다. " in q.text and "dB" not in line + q.text
+        assert agent == "   - 에이전트용: " + q.agent and f"unresolved_bars({db:g} dB 넘게 약해져" in agent
+        assert db == 12 or "12 dB" not in agent
+
+
+def test_the_documents_give_the_limit_and_what_it_leaves():
+    db, left = f"{RP.STEREO_ASK_DB:g} dB", 10 ** (-RP.STEREO_ASK_DB / 20)
+    assert left == pytest.approx(1 / 4, rel=0.02), "the documents say 'a quarter'"
+    for name, said in (("report.md", f"more than **{db}** below the channels (about a quarter of the amplitude is left)"),
+                       ("report.md", f"The report asks about bars that lose more than {db}. The sentence for the listener says so in words"),
+                       ("how-it-works.md", f"a signal {db} weaker has about a quarter of its amplitude left")):
+        assert said in " ".join((Path(__file__).parents[1] / "docs" / name).read_text(encoding="utf-8").split()), name
 
 
 def test_a_result_of_the_lower_limit_alone_is_not_measured():

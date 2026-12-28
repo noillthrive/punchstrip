@@ -245,10 +245,10 @@ def test_the_ranges_are_those_the_tools_of_this_tree_listen_to():
     assert [x.arg for x in cancelling.args.args][:5] == ["plus", "minus", "spans", "lo", "hi"]
     for name, more in (("cancelling", {"loss_db", "exact"}), ("open_block", {"loss_db", "exact"})):
         assert more <= {x.arg for f in stereo.body if isinstance(f, ast.FunctionDef) and f.name == name for x in f.args.args}
-    # the lower limit is named in the agents' line, and the one the report asks from in every sentence
+    # both limits are named in the agents' line, and neither in the listener's sentence
     own, = [ast.literal_eval(x.value) for x in stereo.body if isinstance(x, ast.Assign) and x.targets[0].id == "LOSS_DB"]
     asks = [q for q in RP.ASKS if q.kind == "stereo"]
-    assert len(asks) == 3 and all(f" {RP.STEREO_ASK_DB:g} dB 넘게" in q.text and f"({own:g} dB 넘게" in q.agent for q in asks)
+    assert len(asks) == 3 and all("dB" not in q.text and f"({x:g} dB 넘게" in q.agent for q in asks for x in (own, RP.STEREO_ASK_DB))
 
 
 # --------------------------------------------------------------------------------- not measured is not "clean"
